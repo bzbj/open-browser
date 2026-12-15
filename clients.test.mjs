@@ -27,7 +27,14 @@ async function runCli(method, params, env) {
 
 test('SDK, CLI and stdio MCP share the authenticated API and isolate host controls', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'ob-client-'));
-  const env = { ...process.env, OPEN_BROWSER_STATE_DIR: dir };
+  // Stdio transports inherit only a limited environment. Resolve the same
+  // isolated socket as the SDK and CLI, including when testing a Dev build.
+  const mcpEnv = {
+    OPEN_BROWSER_STATE_DIR: dir,
+    OPEN_BROWSER_BUILD_PROFILE: process.env.OPEN_BROWSER_BUILD_PROFILE || 'stable',
+    OPEN_BROWSER_PROFILE: process.env.OPEN_BROWSER_PROFILE || 'default',
+  };
+  const env = { ...process.env, ...mcpEnv };
   const locations = JSON.parse(execFileSync(process.execPath, [
     '--input-type=module', '-e',
     "import {socketPath,tokenPath} from './paths.mjs';console.log(JSON.stringify({socketPath,tokenPath}));",
@@ -71,7 +78,7 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
 
     await mcp.connect(new StdioClientTransport({
       command: process.execPath, args: [path.join(projectDir, 'mcp.mjs')],
-      env: { OPEN_BROWSER_STATE_DIR: dir },
+      env: mcpEnv,
     }));
     const pkg = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'));
     assert.equal(mcp.getServerVersion().version, pkg.version);
@@ -93,6 +100,7 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
     const filtered = {...handle, name:'Export', limit:20, frameControls:true,
       region:{x:0,y:0,width:400,height:300}};
     for (const [method, args] of [
+      ['capabilities', {probeBrowser:true}],
       ['observe', filtered], ['observe', {...handle, cursor:'next'}],
       ['listDownloads', {workspaceId:handle.workspaceId}],
       ['cancelDownload', {workspaceId:handle.workspaceId, downloadId:'file'}],
@@ -131,7 +139,7 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
     const fallbackMcp = new Client({ name: 'integration-client', version: '1.0.0' });
     try {
       await fallbackMcp.connect(new StdioClientTransport({
-        command: process.execPath, args: [path.join(projectDir, 'mcp.mjs')], env: { OPEN_BROWSER_STATE_DIR: dir },
+        command: process.execPath, args: [path.join(projectDir, 'mcp.mjs')], env: mcpEnv,
       }));
       const result = await fallbackMcp.callTool({ name: 'createWorkspace', arguments: { name: '回退任务' } });
       assert.equal(JSON.parse(result.content[0].text).echo.params.agentName, 'integration-client');

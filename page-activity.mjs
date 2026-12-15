@@ -140,13 +140,14 @@ export function pageActivity() {
       page.on('framenavigated',tab.navigated);
       tab.loaded = () => { if (tab.origin) render(tab, tab.origin, tab.edgeState, true); };
       page.on('domcontentloaded',tab.loaded);
-      tab.closed = () => tabs.delete(pageId);
+      tab.closed = () => { clearTimeout(tab.idleTimer); tabs.delete(pageId); };
       page.once('close',tab.closed);
     },
     async release(pageId) {
       const tab = tabs.get(pageId);
       if (!tab) return;
       tabs.delete(pageId);
+      clearTimeout(tab.idleTimer);
       tab.mode = 'released';
       tab.generation = null;
       tab.revision++;
@@ -161,7 +162,8 @@ export function pageActivity() {
       } finally { await tab.session.detach().catch(() => {}); }
     },
     update({ workspaceId, pages, mode, activity, controlGeneration }) {
-      const running = new Set((activity.running || [activity.current]).filter(job => mode === 'agent' && job?.state === 'running' &&
+      const jobs = activity.running || [activity.current];
+      const running = new Set(jobs.filter(job => mode === 'agent' && job?.state === 'running' &&
         job.kind !== 'captureVisual' && (job.kind !== 'act' || (job.stepKind && job.stepKind !== 'spatial'))).map(job => job.pageId));
       for (const [id, tab] of tabs) {
         if (tab.workspaceId !== workspaceId) continue;
@@ -174,6 +176,20 @@ export function pageActivity() {
         const page = pages.find(page => page.pageId === id);
         const origin = mode === 'agent' && /^https?:/.test(page?.origin) ? page.origin : null;
         const state = origin ? (running.has(id) ? 'running' : 'idle') : null;
+        // Keep the decorative edge steady between short operations. Input
+        // ownership and eligibility for new targets always change immediately.
+        tab.running = state === 'running';
+        if (!tab.running) tab.targetRevision++;
+        if (state === 'idle' && tab.edgeState === 'running' && origin === tab.origin && previous === controlGeneration &&
+            !jobs.some(job => job?.pageId === id && (job.kind === 'captureVisual' || job.stepKind === 'spatial'))) {
+          tab.idleTimer ??= setTimeout(() => {
+            tab.idleTimer = undefined;
+            render(tab, origin, 'idle');
+          }, 40);
+          continue;
+        }
+        clearTimeout(tab.idleTimer);
+        tab.idleTimer = undefined;
         render(tab, origin, state);
       }
     },
@@ -184,7 +200,7 @@ export function pageActivity() {
       const ticket = ++tab.targetRevision;
       tab.pending = tab.pending.then(() => paint(tab, paintTarget, [x, y, origin, actionLabels[actionKind] || t("Action")], () =>
         tab.generation === controlGeneration && tab.navigation === navigation && tab.mode === 'agent' &&
-        tab.origin === origin && tab.edgeState === 'running' && tab.targetRevision === ticket)).catch(() => {});
+        tab.origin === origin && tab.running && tab.targetRevision === ticket)).catch(() => {});
     },
     has(pageId) { return tabs.has(pageId); },
   };

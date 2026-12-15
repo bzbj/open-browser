@@ -37,6 +37,11 @@ export function workflowRequest(params) {
       case 'click':
         fields(step,['kind','target']);
         break;
+      case 'press':
+        fields(step,['kind','target','key']);
+        if (typeof step.key !== 'string' || !step.key.length || step.key.length > 80) invalid();
+        action.key = step.key;
+        break;
       case 'fillCredential':
       case 'upload': {
         fields(step,['kind','target','binding']);
@@ -79,12 +84,19 @@ export async function performWorkflow(service,ws,tab,params,op,fail) {
   receipt.phase='running';
   check();
   if(tab.documentId!==params.documentId) fail('stale_document');
-  for(const step of params.actions) {
+  for(let index=0; index<params.actions.length; index++) {
+    let step=params.actions[index];
+    const next=params.actions[index+1];
+    // Normalized locators include the scope. Share a fresh binding only between
+    // an assertion and its immediately following press, never across a write.
+    const pair=step.kind==='expect' && next?.kind==='press' &&
+      JSON.stringify(step.target)===JSON.stringify(next.target);
     const deadline=Date.now()+(step.timeoutMs ?? 0);
-    let view,element;
+    let view,element,probe;
     for(;;) {
       check();
-      view=await service.observe(ws,tab,{locator:step.target});
+      probe = pair || step.kind==='press' ? {} : undefined;
+      view=await service.observe(ws,tab,{locator:step.target},step.kind==='expect' && !pair,probe);
       check();
       if(view.match.status==='ambiguous') fail('target_ambiguous');
       element=view.elements[0];
@@ -103,11 +115,13 @@ export async function performWorkflow(service,ws,tab,params,op,fail) {
       receipt.phase='verifying';
       service.store.save(ws.owner,ws.id,op.digest,receipt);
       service.notify(ws);
-      continue;
+      if(!pair) continue;
+      check();
+      step=params.actions[++index];
     }
     const {target,...action}=step;
     await perform(service,ws,tab,{documentId:view.documentId,controlGeneration:view.controlGeneration,
-      actions:[{...action,ref:element.ref}]},op,{finalize:false});
+      actions:[{...action,ref:element.ref}]},op,{finalize:false,probe});
     if(['cancelled','failed','outcome_unknown'].includes(receipt.state)) return;
   }
   receipt.state='completed';

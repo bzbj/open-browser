@@ -154,7 +154,6 @@ test('Chromium session restore recovers a deep-background approved tab within re
     targetId: targetInfo.targetId,
     origin,
     bindOnApproval: true,
-    resumeOnRestart: true,
   });
   const before = await api.reattachPage(bound);
   for (let i = 4; i < 8; i++) await tabs[i].bringToFront();

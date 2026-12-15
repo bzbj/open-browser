@@ -71,7 +71,10 @@ export class ReceiptStore {
     this.waiting = 0;
     this.db = new DatabaseSync(path);
     if (path !== ':memory:') chmodSync(path, 0o600);
-    this.db.exec(`PRAGMA synchronous=FULL;
+    // Append each durable transition without recreating a rollback journal.
+    // Keep the dispatch record synced before any browser input is sent.
+    this.db.exec(`PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS receipts (
         owner TEXT, workspace TEXT, operation TEXT, digest TEXT NOT NULL, data TEXT NOT NULL,
         inflight INTEGER NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(owner,workspace,operation));

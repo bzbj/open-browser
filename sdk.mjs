@@ -95,7 +95,7 @@ export class OpenBrowserClient {
       signal ? AbortSignal.any([signal, lifetime]) : lifetime);
   }
   async capabilities(options) {
-    try { return await this.call('capabilities', {}, options); }
+    try { return await this.call('capabilities', options?.probeBrowser ? {probeBrowser:true} : {}, options); }
     catch(error) {
       if (['UNKNOWN_METHOD','unknown_method','forbidden'].includes(error.code)) return {version:0,visual:{enabled:false,actions:[]}};
       throw error;

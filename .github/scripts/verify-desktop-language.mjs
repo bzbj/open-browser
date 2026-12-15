@@ -16,7 +16,16 @@ context?.setDefaultTimeout(15000);
 const api = new OpenBrowserClient();
 let site;
 try {
-  const cockpit = app.page || context.pages()[0];
+  let cockpit = app.page;
+  if (!cockpit) {
+    // The new-tab provider embeds the console in a separate extension origin.
+    // Check the embed and exercise the toolbar's standalone console entry.
+    const home = context.pages()[0];
+    const src = await home.locator('iframe[title="open-browser"]').getAttribute('src');
+    assert.equal(src, 'chrome-extension://ehmdmliolflappfnmopemgojhbiilmpl/newtab.html');
+    cockpit = await context.newPage();
+    await cockpit.goto(src + '#standalone');
+  }
   cockpit.setDefaultTimeout(15000);
   const select = cockpit.locator('#interface-language');
   const current = (preference, locale) => cockpit.waitForFunction(([value,lang]) =>
@@ -62,11 +71,16 @@ try {
     assert.ok(chosen);
     const first = await api.observe(handle);
     const worker = context.serviceWorkers().find(w => w.url().endsWith('/worker.js'));
-    const [panel] = await Promise.all([context.waitForEvent('page'), worker.evaluate(async pageId => {
-      const slots = await chrome.storage.session.get(null);
-      const mapping = Object.entries(slots).find(([key, record]) => key.startsWith('tab:') && record.pageId === pageId);
-      await openWorkspacePanel(mapping[1].tabId);
-    }, pageId)]);
+    const tabId = await worker.evaluate(async key => {
+      const deadline = Date.now() + 15000;
+      do {
+        const record = (await chrome.storage.session.get(key))[key];
+        if (Number.isInteger(record?.tabId)) return record.tabId;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      } while (Date.now() < deadline);
+      throw new Error('Timed out waiting for the workspace tab registration');
+    }, 'page:' + workspaceId + ':' + pageId);
+    const [panel] = await Promise.all([context.waitForEvent('page'), worker.evaluate(id => openWorkspacePanel(id), tabId)]);
     await panel.waitForURL(/popup\.html#tab-/);
     const control = panel.locator('#control');
     const delivery = panel.locator('#delivery');

@@ -1,8 +1,9 @@
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs/promises';
-import { devtoolsEndpoint, DirectCdpConnection } from './direct-cdp.mjs';
+import { CdpTimeoutError, devtoolsEndpoint, DirectCdpConnection } from './direct-cdp.mjs';
 import { NativeTargetManager } from './native-cdp-driver.mjs';
+import { keyTarget, keyTargetSlot } from './native-key-target.mjs';
 import { NativeDialogController, NativeDownloadTracker, NativeFileChooser, NativePopupBridge } from './native-browser-features.mjs';
 import { inspectDocument } from './page-observation.mjs';
 import { randomUUID } from 'node:crypto';
@@ -18,6 +19,43 @@ function summaryExpression(origins, options) {
   const allowed = JSON.stringify(origins);
   const settings = JSON.stringify({...options, origins});
   return `(${allowed}.includes(self.origin) && ${allowed}.includes(location.origin)) ? (${inspectDocument.toString()})(${settings}).summary : null`;
+}
+
+// Runs only in the driver's isolated world. Re-read the page on every call.
+// Weak references let detached elements be collected between observations.
+function createControlReader(inspect, slot) {
+  let previous = [];
+  let revision;
+  return (options, expected, next, keyId) => {
+    const result = inspect(options);
+    if (!result) return null;
+    const {nodes, summary} = result;
+    const sameNodes = expected === revision && previous.length === nodes.length &&
+      nodes.every((node, index) => previous[index].deref() === node);
+    if (!sameNodes) previous = nodes.map(node => new WeakRef(node));
+    revision = next;
+    // This preflight belongs to one read and one exact backend node. The
+    // dispatch still rechecks it after focusing and on the trusted keydown.
+    const keyState = sameNodes && keyId && nodes.length === 1
+      ? globalThis[slot]?.check(keyId, nodes[0]) : null;
+    return {summary, sameNodes, keyState};
+  };
+}
+
+const readerKey = JSON.stringify('__openBrowserControls_' + randomUUID());
+const installReader = `globalThis[${readerKey}] = (${createControlReader})(${inspectDocument},${keyTargetSlot})`;
+
+async function readControls(page, origins, options, previous, keyId) {
+  const revision = randomUUID();
+  const args = JSON.stringify([{...options, origins}, previous?.revision, revision, keyId]);
+  let result;
+  if (previous) {
+    result = await page.evaluateIsolated(`globalThis[${readerKey}]?.(...${args})`);
+  }
+  // Navigation or a renderer replacement discards the isolated world.
+  if (result === undefined) result = await page.evaluateIsolated(`(${installReader})(...${args})`);
+  if (!result) throw Object.assign(new Error('Origin is not allowed'), {code:'origin_denied'});
+  return {...result, revision};
 }
 
 function canvasBridgeExpression(origins) {
@@ -62,6 +100,11 @@ function domCanvasExpression(origins) {
   return `(${allowed}.includes(self.origin) && ${allowed}.includes(location.origin)) ? (${inspectDocument.toString()})(${settings}) : null`;
 }
 
+function keyboardTarget(tab, page, ref) {
+  const frameId = tab.nativeKeyFrames?.get(String(ref)) || page.mainFrameId;
+  return keyTarget(page, frameId, ref, nativeTargetState('press'));
+}
+
 function nativeTargetState(kind) {
   return `function(actionKind) {
     const node = this;
@@ -97,6 +140,7 @@ function nativeTargetState(kind) {
     if ((actionKind === 'fill' || actionKind === 'fillCredential') && !(control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement || control.isContentEditable)) return {code:'invalid_actions'};
     if (actionKind === 'fill' && control.matches?.('input[type="password"]')) return {code:'credential_ref_required'};
     if (node.localName === 'label' && !['click','setChecked'].includes(actionKind)) return {code:'invalid_actions'};
+    if (actionKind === 'press') return {code:null, visible:true, focused:document.hasFocus(), center:window === window.top ? center : undefined};
     return {code:null, visible:true, editable:control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement || control.isContentEditable,
       value:'value' in control ? String(control.value ?? '') : undefined,
       checked:'checked' in control ? control.checked : undefined,
@@ -292,22 +336,14 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
     if (discovery) await discovery.detach().catch(() => {});
   }
   const targets = new NativeTargetManager({
-    send: (method, params, sessionId) => connection.send(method, params, {sessionId}),
+    send: (method, params, sessionId, options) => connection.send(method, params, {...options,sessionId}),
   });
   connection.on('event', event => targets.handleEvent(event));
-  connection.on('event', event => {
-    if (event.method === 'Page.frameNavigated' && !event.params?.frame?.parentId) {
-      const page = [...targets.pages.values()].find(candidate => candidate.sessionId === event.sessionId);
-      if (page) page.mainFrameId = event.params.frame.id;
-    }
-    if (event.method !== 'Page.frameNavigated' && event.method !== 'Runtime.executionContextDestroyed') return;
-    const page = [...targets.pages.values()].find(candidate => candidate.sessionId === event.sessionId);
-    page?.invalidateExecutionContext();
+  connection.on('event', ({method, sessionId, params}) => {
+    if (method === 'Runtime.executionContextDestroyed' || (method === 'Page.frameNavigated' && params.frame?.parentId))
+      targets.sessions.get(sessionId)?.invalidateExecutionContext();
   });
-  connection.on('close', () => {
-    for (const page of targets.pages.values()) page.closed = true;
-    targets.pages.clear();
-  });
+  connection.on('close', () => targets.reset());
   await connection.connect();
   // Keep the target cache synchronized with renderer lifecycle events. This
   // makes a subsequent observation reattach a fresh session after a tab is
@@ -315,6 +351,23 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
   // Target discovery is owned by NativeBrowserContext on the host connection.
   // A second discovery stream would duplicate target lifecycle events without
   // adding capabilities to this command-oriented adapter.
+  // Check on both sides of input guard acquisition. The frame may have
+  // navigated or become protected after the first actionability check.
+  async function actionPage(tab, ref) {
+    const page = tab.nativeFramePages?.get(ref) || tab.nativeFramePages?.get(String(ref)) || tab.nativePage || await targets.attach(tab.targetId);
+    if (page !== tab.nativePage && tab.nativePage) {
+      const childUrl = (await page.info().catch(() => page.targetInfo))?.url || page.targetInfo?.url || '';
+      const policies = await tab.nativePage.evaluateIsolated(`Array.from(document.querySelectorAll('iframe')).map(frame => ({src: frame.src, private: !!frame.closest('[data-open-browser-private]'), sandbox: frame.hasAttribute('sandbox')}))`, {awaitPromise:false}).catch(() => []);
+      const protectedFrame = policies.find(item => item.src === childUrl);
+      if (protectedFrame?.private || protectedFrame?.sandbox) return null;
+    }
+    const expectedGeneration = page === tab.nativePage
+      ? tab.nativeDocumentGeneration
+      : tab.nativeFrameDocumentGenerations?.get(ref) ?? tab.nativeFrameDocumentGenerations?.get(String(ref));
+    if (expectedGeneration !== undefined && expectedGeneration !== page.documentGeneration)
+      return null;
+    return page;
+  }
   const dialogController = new NativeDialogController(connection);
   const fileChooser = new NativeFileChooser(connection);
   const popupBridge = new NativePopupBridge(connection);
@@ -536,7 +589,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
         } catch (error) {
           if (attempt === 0 && (error.code === 'evaluation_failed' || /context with specified id|execution context was destroyed|cannot find context/i.test(String(error?.message)))) continue;
           if (['target_closed', 'target_unavailable', 'cdp_error'].includes(error.code))
-            targets.pages.delete(tab.targetId);
+            targets.forget(page);
           throw error;
         }
       }
@@ -560,56 +613,62 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       const nativeRefs = new Map();
       const nativeRefOrigins = new Map();
       const nativeRefPages = new Map();
+      const nativeKeyFrames = new Map();
       const nativeRefGenerations = new Map();
       const frameFacades = [];
       const exposeRefs = options.frameControls === true;
-      const previous = new Map((previousFrames || []).flatMap(frame => (frame.elements || []).map(element => [
-        `${frame.frameId}\u0000${element.role}\u0000${element.name}`, element])));
-      const visit = async node => {
-        for (const child of node.childFrames || []) await visit(child);
-        if (!node.frame?.id || node.frame.id === tree.frame?.id || frames.length >= 16) return;
+      // Match in frame scope, consuming every prior ref at most once.
+      // An AX backend id distinguishes controls with the same accessible name.
+      const previous = new Map((previousFrames || []).map(frame => [frame.frameId, frame.elements || []]));
+      const key = item => JSON.stringify([item.role, item.name]);
+      const collect = async (framePage, frameId, origin, result) => {
+        if (!result || result.origin !== origin) return;
+        let elements = result.details || [];
+        if (exposeRefs && elements.length) {
+          const {nodes} = await framePage.snapshot({interestingOnly:true, frameId});
+          const candidates = Map.groupBy(nodes.filter(item => item.backendDOMNodeId && item.role &&
+            (framePage !== page || !item.frameId || item.frameId === frameId)), key);
+          const identity = (item, backend) => JSON.stringify([item.role, item.name, backend]);
+          const prior = Map.groupBy(previous.get(frameId) || [], item => identity(item, tab.nativeFrameRefs?.get(item.ref)));
+          elements = elements.map(detail => {
+            const backend = candidates.get(key(detail))?.shift()?.backendDOMNodeId;
+            const ref = prior.get(identity(detail, backend))?.shift()?.ref || randomUUID();
+            if (backend) {
+              nativeRefs.set(ref, backend);
+              nativeRefOrigins.set(ref, origin);
+              if (framePage === page) nativeKeyFrames.set(String(backend), frameId);
+              for (const id of [ref, String(backend)]) {
+                nativeRefPages.set(id, framePage);
+                nativeRefGenerations.set(id, framePage.documentGeneration);
+              }
+            }
+            return {...detail, ref};
+          });
+        }
+        if (result.text || elements.length || framePage !== page)
+          frames.push({frameId, documentId:randomUUID(), origin, text:result.text, elements});
+      };
+      // Match the actual owner node. URLs can be shared by hidden, private
+      // and public frames, and change following a redirect.
+      const visibleOwner = async (frameId, parentId) => {
+        try {
+          if (!page.frameContexts.has(parentId)) await page.evaluateIsolatedInFrame(parentId,'0');
+          const executionContextId = page.frameContexts.get(parentId);
+          const {backendNodeId} = await page.send('DOM.getFrameOwner',{frameId});
+          return !!executionContextId && !!backendNodeId && await page.callNode(backendNodeId,
+            `function(){return (${inspectDocument})({frameOwner:this})}`, null, {executionContextId,userGesture:false});
+        } catch { return false; }
+      };
+      const visit = async (node, parentId) => {
         const frame = node.frame;
-        const frameOrigin = new URL(frame.url || 'about:blank').origin;
-        if (!origins.includes(frameOrigin)) return;
+        if (!frame?.id || frames.length >= 16) return;
+        const frameOrigin = URL.parse(frame.url)?.origin;
+        if (!origins.includes(frameOrigin) || (parentId && !await visibleOwner(frame.id,parentId))) return;
+        for (const child of node.childFrames || []) await visit(child,frame.id);
+        if (!parentId || frames.length >= 16) return;
         const framePage = page.manager.pageForFrame?.(frame.id) || page;
         const result = await framePage.evaluateIsolatedInFrame(frame.id, summaryExpression(origins, options), {awaitPromise:true});
-        if (!result || result.origin !== frameOrigin) return;
-        const snapshot = await framePage.snapshot({interestingOnly:true});
-        const candidates = new Map();
-        for (const item of snapshot.nodes) {
-          if (!item.backendDOMNodeId || !item.role) continue;
-          // Chromium includes frameId on AX nodes that belong to a child
-          // document. Keep those ids scoped to the frame being observed so a
-          // duplicate control in the top document cannot steal the ref.
-          if (framePage === page && item.frameId && item.frameId !== frame.id) continue;
-          const key = `${item.role}\u0000${item.name}`;
-          const list = candidates.get(key) || [];
-          list.push(item.backendDOMNodeId);
-          candidates.set(key, list);
-        }
-        const elements = (result.details || []).map(detail => {
-          const key = `${detail.role}\u0000${detail.name}`;
-          const backend = candidates.get(key)?.shift();
-          const prior = previous.get(`${frame.id}\u0000${detail.role}\u0000${detail.name}`);
-          const ref = exposeRefs ? (prior?.ref || randomUUID()) : undefined;
-          if (backend) {
-            if (ref) {
-              nativeRefs.set(ref, backend);
-              nativeRefOrigins.set(ref, frameOrigin);
-              nativeRefPages.set(ref, framePage);
-              nativeRefPages.set(String(backend), framePage);
-              nativeRefGenerations.set(ref, framePage.documentGeneration);
-              nativeRefGenerations.set(String(backend), framePage.documentGeneration);
-            }
-          }
-          return {...detail, ...(ref && {ref})};
-        });
-        // A same-document frame can be present in the frame tree before its
-        // renderer has exposed readable content. Omitting that empty entry
-        // keeps frame observations scoped to actionable, readable frames.
-        if (result.text || elements.length)
-          frames.push({frameId: frame.id, documentId: randomUUID(), origin: frameOrigin,
-            text: result.text, elements});
+        await collect(framePage, frame.id, frameOrigin, result);
       };
       await visit(tree);
 
@@ -617,55 +676,25 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       // do not appear in the parent session's Page.getFrameTree, so attach to
       // each child target and observe its root document in that session.
       const parentTarget = tab.targetId;
-      const parentFramePolicies = await page.evaluateIsolated(`Array.from(document.querySelectorAll('iframe')).map(frame => ({src: frame.src, private: !!frame.closest('[data-open-browser-private]'), sandbox: frame.hasAttribute('sandbox')}))`, {awaitPromise:false}).catch(() => []);
       const oopifTargets = (await targets.listAllTargets()).filter(target =>
         target.type === 'iframe' && target.parentId === parentTarget);
       for (const target of oopifTargets) {
         if (frames.length >= 16) break;
         const frameOrigin = new URL(target.url || 'about:blank').origin;
         if (!origins.includes(frameOrigin)) continue;
-        const policy = parentFramePolicies.find(item => {
-          try { return new URL(item.src || 'about:blank').href === target.url; }
-          catch { return false; }
-        });
-        if (policy?.private || policy?.sandbox) continue;
+        if (!await visibleOwner(target.targetId,tree.frame.id)) continue;
         const childPage = await targets.attach(target.targetId);
         await childPage.info().catch(() => {});
         const childFacade = createNativePageFacade(childPage);
         childFacade.parentFrame = () => tab.page.mainFrame();
         frameFacades.push(childFacade);
         const result = await childPage.evaluateIsolated(summaryExpression(origins, options), {awaitPromise:true}).catch(() => null);
-        if (!result || result.origin !== frameOrigin) continue;
-        const snapshot = await childPage.snapshot({interestingOnly:true});
-        const candidates = new Map();
-        for (const item of snapshot.nodes) {
-          if (!item.backendDOMNodeId || !item.role) continue;
-          const key = `${item.role}\u0000${item.name}`;
-          const list = candidates.get(key) || [];
-          list.push(item.backendDOMNodeId);
-          candidates.set(key, list);
-        }
-        const elements = (result.details || []).map(detail => {
-          const key = `${detail.role}\u0000${detail.name}`;
-          const backend = candidates.get(key)?.shift();
-          const prior = previous.get(`${target.parentFrameId}\u0000${detail.role}\u0000${detail.name}`);
-          const ref = exposeRefs ? (prior?.ref || randomUUID()) : undefined;
-          if (backend && ref) {
-            nativeRefs.set(ref, backend);
-            nativeRefOrigins.set(ref, frameOrigin);
-            nativeRefPages.set(ref, childPage);
-            nativeRefPages.set(String(backend), childPage);
-            nativeRefGenerations.set(ref, childPage.documentGeneration);
-            nativeRefGenerations.set(String(backend), childPage.documentGeneration);
-          }
-          return {...detail, ...(ref && {ref})};
-        });
-        frames.push({frameId: target.parentFrameId || target.targetId, documentId: randomUUID(), origin: frameOrigin,
-          text: result.text, elements});
+        await collect(childPage, target.targetId, frameOrigin, result);
       }
       tab.nativeFrameRefs = nativeRefs;
       tab.nativeFrameRefOrigins = nativeRefOrigins;
       tab.nativeFramePages = nativeRefPages;
+      tab.nativeKeyFrames = nativeKeyFrames;
       tab.nativeFrameDocumentGenerations = nativeRefGenerations;
       if (tab.page) tab.page._frameFacades = frameFacades;
       tab.nativePage = page;
@@ -688,20 +717,15 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       const page = await targets.attach(tab.targetId);
       return page.evaluateIsolated(textExpression(origins, options), {awaitPromise: false});
     },
-    async targetState(tab, ref, kind) {
+    async targetState(tab, ref, kind, probe) {
       if (!tab?.targetId || !Number.isInteger(Number(ref))) throw Object.assign(new Error('Native target is unavailable'), {code:'stale_ref'});
-      const page = tab.nativeFramePages?.get(ref) || tab.nativeFramePages?.get(String(ref)) || tab.nativePage || await targets.attach(tab.targetId);
-      if (page !== tab.nativePage && tab.nativePage) {
-        const childUrl = (await page.info().catch(() => page.targetInfo))?.url || page.targetInfo?.url || '';
-        const policies = await tab.nativePage.evaluateIsolated(`Array.from(document.querySelectorAll('iframe')).map(frame => ({src: frame.src, private: !!frame.closest('[data-open-browser-private]'), sandbox: frame.hasAttribute('sandbox')}))`, {awaitPromise:false}).catch(() => []);
-        const protectedFrame = policies.find(item => item.src === childUrl);
-        if (protectedFrame?.private || protectedFrame?.sandbox) return {code:'stale_ref'};
+      const page = await actionPage(tab, ref);
+      if (!page) return {code:'stale_ref'};
+      if (kind === 'press') {
+        if (probe?.page === page && probe.keyId === ref && probe.revision === tab.nativeControlBinding?.revision)
+          return probe.keyState;
+        return keyboardTarget(tab, page, ref).check();
       }
-      const expectedGeneration = page === tab.nativePage
-        ? tab.nativeDocumentGeneration
-        : tab.nativeFrameDocumentGenerations?.get(ref) ?? tab.nativeFrameDocumentGenerations?.get(String(ref));
-      if (expectedGeneration !== undefined && expectedGeneration !== page.documentGeneration)
-        return {code:'stale_ref'};
       try { return await page.callNode(ref, nativeTargetState(kind), kind, {userGesture:false}); }
       catch (error) {
         // OOPIF accessibility nodes can reject a probe while their backend
@@ -731,24 +755,10 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       if (popupBridge.listeners?.has(page.sessionId)) return popupBridge.arm(page, token);
       return page.evaluate(`window.__openBrowserArmPopup?.(${JSON.stringify(token)})`, {userGesture:false});
     },
-    async nativeAction(tab, ref, action) {
+    async nativeAction(tab, ref, action, options) {
       if (!tab?.targetId || !Number.isInteger(Number(ref))) throw Object.assign(new Error('Native target is unavailable'), {code:'stale_ref'});
-      // Reuse the page session that produced the observation. Reattaching the
-      // same target for an action creates a second CDP session, so dialog and
-      // lifecycle events can arrive on the observation session while the
-      // click is dispatched through the new one.
-      const page = tab.nativeFramePages?.get(ref) || tab.nativeFramePages?.get(String(ref)) || tab.nativePage || await targets.attach(tab.targetId);
-      if (page !== tab.nativePage && tab.nativePage) {
-        const childUrl = (await page.info().catch(() => page.targetInfo))?.url || page.targetInfo?.url || '';
-        const policies = await tab.nativePage.evaluateIsolated(`Array.from(document.querySelectorAll('iframe')).map(frame => ({src: frame.src, private: !!frame.closest('[data-open-browser-private]'), sandbox: frame.hasAttribute('sandbox')}))`, {awaitPromise:false}).catch(() => []);
-        const protectedFrame = policies.find(item => item.src === childUrl);
-        if (protectedFrame?.private || protectedFrame?.sandbox) throw Object.assign(new Error('The observation belongs to a protected frame'), {code:'stale_ref'});
-      }
-      const expectedGeneration = page === tab.nativePage
-        ? tab.nativeDocumentGeneration
-        : tab.nativeFrameDocumentGenerations?.get(ref) ?? tab.nativeFrameDocumentGenerations?.get(String(ref));
-      if (expectedGeneration !== undefined && expectedGeneration !== page.documentGeneration)
-        throw Object.assign(new Error('The observation belongs to an older document'), {code:'stale_ref'});
+      const page = await actionPage(tab, ref);
+      if (!page) throw Object.assign(new Error('The observation is no longer actionable'), {code:'stale_ref'});
       if (action.kind === 'click') {
         const labelClick = await page.callNode(ref, `function() {
           if (this.localName !== 'label') return false;
@@ -761,35 +771,41 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       // browser facade receives its navigation event. Keep the operation
       // boundary open through that short hand-off so the next observe sees a
       // fresh document instead of racing the old binding.
+      let navigationStarted = false;
       let navigated = false;
       let onNavigate;
       let resolveNavigate;
+      let commitTimer;
       const navigatePromise = ['click', 'doubleClick', 'press'].includes(action.kind)
         ? new Promise(resolve => { resolveNavigate = resolve; }) : null;
-      if (navigatePromise) {
-        await page.enablePageEvents().catch(() => {});
-        onNavigate = event => {
-          if (event?.method !== 'Page.frameNavigated' || event.params?.frame?.parentId) return;
-          navigated = true;
-          page.off('cdpEvent', onNavigate);
-          resolveNavigate(true);
-        };
-        page.on('cdpEvent', onNavigate);
-      }
       const eventPage = tab.nativeDialogPage || page;
       let inputPage = page;
       let transientInput = false;
-      if (['click', 'doubleClick'].includes(action.kind) && typeof targets.attachTransient === 'function') {
-        inputPage = await targets.attachTransient(tab.targetId);
-        transientInput = true;
-      }
       let result;
       try {
+        if (navigatePromise) {
+          await page.enablePageEvents();
+          const frameId = page.mainFrameId || (await page.frameTree()).frame.id;
+          onNavigate = ({method, params}) => {
+            if (method === 'Page.frameNavigated' && params.frame?.id === frameId) {
+              navigated = true;
+              resolveNavigate();
+            } else if (params?.frameId === frameId &&
+                ['Page.frameRequestedNavigation', 'Page.frameStartedNavigating', 'Page.frameStartedLoading'].includes(method)) {
+              navigationStarted = true;
+            }
+          };
+          page.on('cdpEvent', onNavigate);
+        }
+        if (['click', 'doubleClick'].includes(action.kind) && typeof targets.attachTransient === 'function') {
+          inputPage = await targets.attachTransient(tab.targetId);
+          transientInput = true;
+        }
         switch (action.kind) {
           case 'click': result = await inputPage.click(ref, {eventPage}); break;
           case 'doubleClick': result = await inputPage.click(ref, {clickCount:2, eventPage}); break;
           case 'hover': result = await page.hover(ref); break;
-          case 'press': result = await page.press(ref, action.key); break;
+          case 'press': result = await page.press(ref, action.key, keyboardTarget(tab, page, ref), options); break;
           case 'scroll': result = await page.scroll(ref, action.deltaX ?? 0, action.deltaY ?? 0); break;
           case 'drag': result = await page.drag(ref, action.toRef); break;
           case 'fill':
@@ -799,15 +815,17 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
           default: throw Object.assign(new Error('Unsupported native action'), {code:'invalid_actions'});
         }
         if (navigatePromise && !navigated && !result?.dialog) {
-          // Start the bounded commit window after dispatch completes; starting it
-          // before click lets a throttled background-tab mouse event expire the
-          // timer before the click triggers form submission or navigation.
-          await Promise.race([
-            navigatePromise,
-            new Promise(resolve => setTimeout(() => resolve(false), 350)),
-          ]);
+          // Clicks use a separate session. Key release and focus restoration
+          // already round-trip on the observer itself.
+          if (transientInput) await page.frameTree();
+          if (navigationStarted && !navigated) {
+            await Promise.race([navigatePromise, new Promise(resolve => {
+              commitTimer = setTimeout(resolve, 350);
+            })]);
+          }
         }
       } finally {
+        clearTimeout(commitTimer);
         if (onNavigate) page.off('cdpEvent', onNavigate);
         if (transientInput && typeof targets.detachTransient === 'function') {
           await targets.detachTransient(inputPage).catch(() => {});
@@ -937,15 +955,33 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
     },
     async navigate(tab, url, {timeoutMs = 15_000, allowedOrigins = []} = {}) {
       if (!tab?.targetId) throw Object.assign(new Error('Page target is unavailable'), {code:'native_target_unavailable'});
+      const started = performance.now();
+      const budget = () => {
+        const left = Math.ceil(timeoutMs - (performance.now() - started));
+        if (left <= 0) throw Object.assign(new Error('Navigation timed out'), {code:'navigation_timeout'});
+        return {timeoutMs:left};
+      };
       const page = await targets.attach(tab.targetId);
-      await page.navigate(url);
+      // Use the caller's navigation budget instead of the shorter transport
+      // default. Never replay a request which may already have been committed.
+      const navigationError = error => {
+        if (error instanceof CdpTimeoutError || error.cause instanceof CdpTimeoutError)
+          throw Object.assign(new Error('Navigation timed out', {cause:error}), {code:'navigation_timeout'});
+        throw error;
+      };
+      const result = await page.navigate(url, budget()).catch(navigationError);
+      // Page.navigate reports network failures in a successful CDP response.
+      // The previous document can still be present, even on the same origin.
+      if (result?.errorText) throw Object.assign(new Error('Navigation failed'), {code:'navigation_failed'});
+      if (process.env.OPEN_BROWSER_STARTUP_TRACE === '1')
+        console.error('[startup]',process.arch,'navigate',Math.round(performance.now()-started),'ms');
       const expected = new URL(url).href;
       const expectedOrigin = new URL(url).origin;
       const redirectOrigins = new Set([expectedOrigin, ...allowedOrigins]);
-      const deadline = Date.now() + timeoutMs;
       for (;;) {
-        const info = await page.info();
-        const current = await page.evaluate('location.href').catch(() => info.url);
+        const info = await page.info(budget()).catch(navigationError);
+        const current = await page.evaluate('location.href',budget()).catch(() => info.url);
+        budget();
         // A successful navigation may follow same-origin redirects. Accept
         // the final document once it leaves the initial blank page while the
         // service's origin policy continues to validate the resulting URL.
@@ -953,15 +989,26 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
         try { currentOrigin = new URL(current).origin; } catch {}
         if (current === expected || (current && current.startsWith(expected + '#')) ||
             (currentOrigin && redirectOrigins.has(currentOrigin) && current !== 'about:blank')) return {...info, url:current};
-        if (Date.now() >= deadline) throw Object.assign(new Error('Navigation timed out'), {code:'navigation_timeout'});
-        await new Promise(resolve => setTimeout(resolve, 25));
+        await new Promise(resolve => setTimeout(resolve, Math.min(25,budget().timeoutMs)));
       }
     },
-    async observeControls(tab, origins, options = {}, previousElements = []) {
+    async observeControls(tab, origins, options = {}, previousElements = [], probe) {
       if (!tab?.targetId) throw Object.assign(new Error('Page target is unavailable'), {code: 'native_target_unavailable'});
       const page = await targets.attach(tab.targetId);
-      const summary = await page.evaluateIsolated(summaryExpression(origins, options), {awaitPromise: true});
-      if (!summary) throw Object.assign(new Error('Origin is not allowed'), {code: 'origin_denied'});
+      const previous = tab.nativePage === page && tab.nativeDocumentGeneration === page.documentGeneration
+        ? tab.nativeControlBinding : undefined;
+      const keyId = probe && previous?.ids.length === 1 ? previous.refs.get(previous.ids[0]) : undefined;
+      const {summary, sameNodes, revision, keyState} = await readControls(page, origins, options, previous, keyId);
+      if (sameNodes && previous && previous.refs === tab.nativeRefs &&
+          summary.details.every((detail, index) => {
+            const prior = previousElements[index];
+            return prior?.role === detail.role && prior.ref === previous.ids[index] && tab.nativeRefs.has(prior.ref);
+          })) {
+        previous.revision = revision;
+        if (keyState && !keyState.code) Object.assign(probe,{page,keyId,keyState,revision});
+        const elements = summary.details.map((detail, index) => ({...detail, ref:previous.ids[index]}));
+        return {...summary, elements};
+      }
       const snapshot = await page.snapshot({interestingOnly: true});
       const previousNativeRefs = tab.nativeRefs || new Map();
       const previousByBackend = new Map();
@@ -988,9 +1035,11 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       }
       const usedRefs = new Set();
       const nativeRefs = new Map();
+      let exactMatches = true;
       const elements = await Promise.all((summary.details || []).map(async detail => {
         const key = `${detail.role}\u0000${detail.name}`;
         const list = candidates.get(key) || [];
+        if (!list.length || detail.role === 'label') exactMatches = false;
         let backendDOMNodeId = list.shift() ?? candidatesByRole.get(detail.role)?.shift();
         // A label for a hidden checkbox/radio is intentionally represented as
         // an actionable label in the isolated semantic summary. Chromium's
@@ -1034,6 +1083,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
         if (!nativeRefs.has(ref)) nativeRefs.set(ref, backend);
       }
       tab.nativeRefs = nativeRefs;
+      tab.nativeControlBinding = exactMatches ? {revision, refs:nativeRefs, ids:elements.map(element => element.ref)} : undefined;
       tab.nativePage = page;
       tab.nativeDocumentGeneration = page.documentGeneration;
       return {...summary, elements};
@@ -1079,7 +1129,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
     },
     async press(tab, ref, key) {
       const page = tab.nativePage || await targets.attach(tab.targetId);
-      return page.press(ref, key);
+      return page.press(ref, key, keyboardTarget(tab, page, ref));
     },
     async scroll(tab, ref, deltaX, deltaY) {
       const page = tab.nativePage || await targets.attach(tab.targetId);

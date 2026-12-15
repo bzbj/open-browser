@@ -66,20 +66,34 @@ test('the stock Chromium fallback blocks physical input and opens one Agent disp
   const page = await browser.newPage();
   await page.setContent('<button onclick="this.textContent=String(Number(this.textContent)+1)">0</button>');
   const added = t.mock.method(page,'addInitScript');
+  const trees = t.mock.method(page.nativePage,'frameTree');
   const setGuard = managedInput(page.context(), () => {}, {allowFallback:true, forceFallback:true});
+  await setGuard({page}, true);
+  const initialTrees = trees.mock.callCount();
+  for (let i=0;i<4;i++) await setGuard.withAgentInput({page}, () => page.evaluate(()=>true));
+  assert.equal(trees.mock.callCount(),initialTrees);
   await page.evaluate(() => {
     const child = document.createElement('iframe');
-    child.srcdoc = '<button onclick="this.textContent=1">0</button>';
+    child.srcdoc = '<button onclick="this.textContent=String(Number(this.textContent)+1)">0</button>';
     document.body.append(child);
   });
   const childButton = page.frameLocator('iframe').getByRole('button');
   await childButton.waitFor();
-
-  await setGuard({page}, true);
+  // Both the initial script and subsequent transitions must affect the child.
+  await setGuard.withAgentInput({page}, () => page.evaluate(()=>true));
   await childButton.click();
   assert.equal(await childButton.textContent(), '0');
   await setGuard.withAgentInput({page}, () => childButton.click());
   assert.equal(await childButton.textContent(), '1');
+  await setGuard({page}, false);
+  await childButton.click();
+  assert.equal(await childButton.textContent(), '2');
+  assert.equal(await page.evaluate(()=>!!frames[0].__openBrowserInputGuard),false);
+  await setGuard({page}, true);
+  await childButton.click();
+  assert.equal(await childButton.textContent(), '2');
+  await setGuard.withAgentInput({page}, () => childButton.click());
+  assert.equal(await childButton.textContent(), '3');
   await page.mouse.click(20, 20);
   assert.equal(await page.getByRole('button').textContent(), '0');
   await setGuard.withAgentInput({page}, () => page.getByRole('button').click());
@@ -89,7 +103,7 @@ test('the stock Chromium fallback blocks physical input and opens one Agent disp
   assert.equal(await page.getByRole('button').textContent(), '0');
   await setGuard.withAgentInput({page}, () => page.getByRole('button').click());
   assert.equal(await page.getByRole('button').textContent(), '1');
-  assert.equal(added.mock.callCount(), 1);
+  assert.equal(added.mock.callCount(), 2);
   await setGuard({page}, false);
   await page.mouse.click(20, 20);
   assert.equal(await page.getByRole('button').textContent(), '2');

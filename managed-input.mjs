@@ -38,7 +38,8 @@ async function setFallbackState(page, mode) {
   // Existing frame documents need the same state as the main frame. A navigation
   // may replace an execution context while a transition is in flight.
   for (let attempt = 1; attempt <= 3 && !page.isClosed(); attempt++) {
-    const results = await Promise.allSettled(page.frames().map(async frame => {
+    const frames = page.inputGuardFrames ? await page.inputGuardFrames() : page.frames();
+    const results = await Promise.allSettled(frames.map(async frame => {
       try {
         if (!await frame.evaluate(updateDocumentGuard, mode)) throw Error('Input guard state was not applied');
       } catch (error) {
@@ -47,7 +48,8 @@ async function setFallbackState(page, mode) {
         if (!frame.isDetached() && !missingFrame) throw error;
       }
     }));
-    const failed = results.find(result => result.status === 'rejected');
+    const failed = frames.length ? results.find(result => result.status === 'rejected')
+      : {reason:Error('No live document for input guard')};
     if (!failed || page.isClosed()) return;
     if (attempt === 3) throw Object.assign(new ServiceError('input_guard_unavailable'), {cause:failed.reason});
     await new Promise(resolve => setTimeout(resolve, 25 * attempt));

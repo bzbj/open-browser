@@ -18,11 +18,11 @@ if (process.env.SETUP === '1') {
   const ctx = app.sharedContext, origin = process.env.TEST_ORIGIN;
   const neighbor = await ctx.newPage();
   await neighbor.goto(origin + '/login');
-  const neighborTask = await api.createWorkspace({name:'One session only'});
+  const neighborTask = await api.createWorkspace({name:'Same URL neighbor'});
   const neighborSession = await ctx.newCDPSession(neighbor);
   const neighborTarget = await neighborSession.send('Target.getTargetInfo');
   await neighborSession.detach();
-  await app.hostCall('offerCurrentTab',{workspaceId:neighborTask.workspaceId,origin,
+  const neighborHandle = await app.hostCall('offerCurrentTab',{workspaceId:neighborTask.workspaceId,origin,
     targetId:neighborTarget.targetInfo.targetId,bindOnApproval:true});
   const tab = await ctx.newPage();
   await tab.goto(origin);
@@ -31,15 +31,21 @@ if (process.env.SETUP === '1') {
   await session.detach();
   const {workspaceId} = await api.createWorkspace({name:'Crash recovery'});
   const handle = await app.hostCall('offerCurrentTab',{workspaceId,origin,targetId:targetInfo.targetId,
-    bindOnApproval:true,resumeOnRestart:true});
+    bindOnApproval:true});
   const observation = await api.reattachPage(handle);
-  process.send({handle,documentId:observation.documentId,generation:observation.controlGeneration,
+  process.send({handle,neighborHandle,neighborKey:await neighbor.evaluate(() => navigation.currentEntry.key),
+    documentId:observation.documentId,generation:observation.controlGeneration,
     key:await tab.evaluate(() => navigation.currentEntry.key)});
 } else {
   const tasks = await api.listWorkspaces();
   const data = {};
-  if (tasks.length) {
-    const ws = tasks[0], page = ws.pages[0];
+  const neighbor = tasks.find(task => task.name === 'Same URL neighbor');
+  if (neighbor) data.neighbor = await api.reattachPage({
+    workspaceId:neighbor.workspaceId,pageId:neighbor.pages[0].pageId,
+  });
+  const ws = tasks.find(task => task.name === 'Crash recovery');
+  if (ws) {
+    const page = ws.pages[0];
     const observation = await api.reattachPage({workspaceId:ws.workspaceId,pageId:page.pageId});
     data.observation = observation;
     const saved = await api.observeAndAct({workspaceId:ws.workspaceId,pageId:page.pageId},{
@@ -54,7 +60,7 @@ if (process.env.SETUP === '1') {
 process.on('message',async () => { api.close();await app.close();process.disconnect(); });
 `;
 
-test('SIGKILL restores the approved logged-in tab and leaves a human takeover in place', {timeout:45000}, async t => {
+test('SIGKILL restores both assigned same-URL tabs and excludes the one taken over by the user', {timeout:45000}, async t => {
   const dir = await mkdtemp(path.join(tmpdir(),'ob-crash-'));
   const site = createServer((req,res) => {
     if (req.url === '/login') return res.writeHead(302,{location:'/', 'set-cookie':'qa=1; Max-Age=3600; HttpOnly; Path=/'}).end();
@@ -94,7 +100,10 @@ test('SIGKILL restores the approved logged-in tab and leaves a human takeover in
   const before = await start(true);
   await killService();
   const after = await start(false);
-  assert.equal(after.tasks.length,1);
+  assert.equal(after.tasks.length,2);
+  assert.notEqual(before.key,before.neighborKey);
+  assert.equal(after.neighbor.pageId,before.neighborHandle.pageId);
+  assert.ok(after.neighbor.text.includes(before.neighborKey));
   assert.equal(after.observation.pageId,before.handle.pageId);
   assert.equal(after.observation.workspaceId,before.handle.workspaceId);
   assert.notEqual(after.observation.documentId,before.documentId);
@@ -105,7 +114,9 @@ test('SIGKILL restores the approved logged-in tab and leaves a human takeover in
   assert.ok(after.observation.text.includes(before.key),'same-URL tabs have distinct browser navigation entries');
   await killService();
   const human = await start(false);
-  assert.equal(human.tasks.length,0);
+  assert.deepEqual(human.tasks.map(task => task.workspaceId),[before.neighborHandle.workspaceId]);
+  assert.equal(human.neighbor.pageId,before.neighborHandle.pageId);
+  assert.ok(human.neighbor.text.includes(before.neighborKey));
   const done = once(child,'exit');
   child.send('close');
   await done;

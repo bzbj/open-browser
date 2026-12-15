@@ -13,7 +13,8 @@ const bundle = path.resolve(process.argv[2]), app = path.join(bundle, 'app');
 const windows = process.platform === 'win32';
 const runtime = path.join(bundle, 'node', windows ? 'node.exe' : 'bin/node');
 const state = await mkdtemp(path.join(tmpdir(), 'ob-package-'));
-const env = { ...process.env, OPEN_BROWSER_STATE_DIR: state };
+// Testing a different architecture must not repoint the user's installed Skill.
+const env = { ...process.env, OPEN_BROWSER_STATE_DIR: state, OPEN_BROWSER_AUTO_INSTALL_SKILLS: '0' };
 delete env.OPEN_BROWSER_CLIENT_TOKEN_FILE;
 const site = createServer((req, res) => {
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -50,6 +51,10 @@ try {
       delay(180_000, null, { signal: controller.signal }).then(() => { throw new Error('Launch timed out'); }),
     ]);
   } finally { controller.abort(); }
+  const {connection}=await cli('capabilities',{probeBrowser:true});
+  assert.equal(connection.service,'ready');
+  assert.equal(connection.browser,'ready');
+  assert.equal(connection.externalCUA,'unverified');
   const w = await cli('createWorkspace', { name: 'Portable verification' });
   const page = await cli('openPage', { workspaceId: w.workspaceId, url: 'http://127.0.0.1:' + site.address().port });
   assert.match((await cli('observe', page)).text, /Package smoke test/);

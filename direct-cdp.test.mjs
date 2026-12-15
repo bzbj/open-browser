@@ -48,3 +48,37 @@ test('abort and timeout do not leave pending requests', async () => {
   await client.close();
 });
 
+
+test('a stalled CDP handshake expires and late events cannot close the replacement', async () => {
+  const client = new DirectCdpConnection({endpoint:'ws://test', WebSocket:FakeSocket, timeoutMs:30});
+  const opening = client.connect(), stale = FakeSocket.current;
+  const deadline = AbortSignal.timeout(400);
+  const watchdog = setTimeout(()=>stale.close(),500);
+  try {
+    await assert.rejects(opening, {name:'CdpTimeoutError',method:'connect'});
+    assert.equal(deadline.aborted,false);
+    const reconnect = client.connect(), live = FakeSocket.current;
+    live.open();
+    await reconnect;
+    const pending = client.send('Browser.getVersion');
+    await new Promise(resolve=>setImmediate(resolve));
+    stale.reply({id:live.sent[0].id,result:{product:'stale'}});
+    stale.close();
+    live.reply({id:live.sent[0].id,result:{product:'live'}});
+    assert.equal((await pending).product,'live');
+    assert.ok(client.connected);
+  } finally {
+    clearTimeout(watchdog);
+    await client.close();
+  }
+});
+
+test('closing a half-open socket settles connect even without a transport close event', async () => {
+  class SilentSocket extends FakeSocket { close() { this.readyState=3; } }
+  const client=new DirectCdpConnection({endpoint:'ws://test', WebSocket:SilentSocket, timeoutMs:50});
+  const opening=client.connect();
+  const outcome=Promise.race([opening.then(()=> 'opened',()=> 'closed'),
+    new Promise(resolve=>setTimeout(()=>resolve('stalled'),100))]);
+  await client.close();
+  assert.equal(await outcome,'closed');
+});

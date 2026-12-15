@@ -1,14 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import { fail, webOrigin } from './workspace-state.mjs';
+import { fail, googleVerificationOrigin, webOrigin } from './workspace-state.mjs';
 import { refreshTitle } from './desktop-page.mjs';
 
 // Only the packaged extension supplies a target ID. Agent clients receive an
 // expiring capability scoped to one workspace and never enumerate ordinary tabs.
-export async function offerTab(service, ws, {targetId, origin, accountAlias, resumeOnRestart = false}) {
+export async function offerTab(service, ws, {targetId, origin}) {
   if (!service.sharedContext || service.actors.getStore() !== 'desktop') fail('forbidden');
   if (ws.everRegistered || ws.pending || ws.mode !== 'agent') fail('adoption_requires_empty_workspace');
-  if (webOrigin(origin) !== origin || typeof targetId !== 'string' ||
-      (accountAlias !== undefined && (typeof accountAlias !== 'string' || accountAlias.length > 48))) fail('invalid_params');
+  if (webOrigin(origin) !== origin || typeof targetId !== 'string') fail('invalid_params');
   const context = service.sharedContext;
   for (const candidate of context.pages()) {
     // Native CDP targetInfo can lag the extension's debugger target by one
@@ -43,7 +42,7 @@ export async function offerTab(service, ws, {targetId, origin, accountAlias, res
     const timer = setTimeout(revoke, 120_000).unref();
     candidate.on('framenavigated', navigated);
     candidate.once('close', revoke);
-    ws.offer = {revoke, resumeOnRestart, page:candidate, origin, token, targetId, accountAlias, expiresAt:Date.now() + 120_000};
+    ws.offer = {revoke, page:candidate, origin, token, targetId, expiresAt:Date.now() + 120_000};
     return {adoptionToken:token, workspaceId:ws.id, expiresAt:ws.offer.expiresAt};
   }
   fail('adoption_page_changed');
@@ -56,11 +55,12 @@ export async function adoptTab(service, ws, params) {
   offer.revoke();
   if (ws.pending || ws.everRegistered || ws.mode !== 'agent') fail('adoption_requires_empty_workspace');
   if (offer.page.isClosed() || URL.parse(offer.page.url())?.origin !== offer.origin) fail('adoption_page_changed');
+  if (googleVerificationOrigin(offer.page.url())) fail('human_verification_required');
   ws.singleTab = true;
   ws.networkMode = 'browser';
   ws.origins = new Set([offer.origin]);
   ws.resourceOrigins.clear();
-  ws.accountAlias = offer.accountAlias;
+  ws.downloadOrigins.clear();
   const tab = service.register(ws, offer.page, offer.restoredPageId);
   tab.targetId = offer.targetId;
   tab.createdByAgent = false;
@@ -80,7 +80,8 @@ export async function adoptTab(service, ws, params) {
     service.requireControl(ws, ws.generation);
     if (offer.page.isClosed() || URL.parse(offer.page.url())?.origin !== offer.origin) fail('adoption_page_changed');
     const generation = ws.generation;
-    ws.resumeOnRestart = offer.resumeOnRestart === true;
+    // Only a completed binding can survive restart, never an unredeemed offer.
+    ws.adoptionConfirmed = true;
     await service.tabRecovery?.refresh(ws);
     service.requireControl(ws, generation);
     if (ws.pages.get(tab.id) !== tab || URL.parse(offer.page.url())?.origin !== offer.origin) fail('adoption_page_changed');

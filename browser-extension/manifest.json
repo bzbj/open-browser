@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "open-browser",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "__MSG_description__",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAhZVSXIA/vfzO0jj4ebn25I3lbL//y8FbZUeQ8Q9shwfMWTbl3bsjcHzIITSGg5+NqVTAEB1AgjFZDi/Idoj+tgsvwQxXbMBzgdZA1tQMASXcbFRdVNTxWbRBSd4JXtsFfD7H6QeBwXuIHNqUeyQYD0sYn8Ot0c4KJCzsYshYPLU56+Lzdoy+7l6ydmmw31T4tpanZHJvUgyzATOjEekFJii+9IEI/G4BUGQhKdPqR/MBYiqzxgPB5WIr3w25z6bH5KC6wnUxblLQM0RAHa4hot38NOFul5JCW6BOLHEes7Pz3DOUpWFP+DFSkY42r0dt1Kh/5CFKr6ED3agcc+tB1wIDAQAB",
   "permissions": [
@@ -23,8 +23,12 @@
       "128": "icons/open-browser-128.png"
     }
   },
+  "web_accessible_resources": [{
+    "resources": ["newtab.html"],
+    "extension_ids": ["nmmkiajhmdgkdcipihfbfaoempjnfmbh"]
+  }],
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none'; frame-ancestors chrome-extension://nmmkiajhmdgkdcipihfbfaoempjnfmbh; base-uri 'none'"
   },
   "icons": {
     "16": "icons/open-browser-16.png",

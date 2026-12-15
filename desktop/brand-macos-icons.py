@@ -13,7 +13,7 @@ for contents in [app / 'Contents', *app.glob('Contents/Frameworks/*.framework/Ve
         info = plistlib.load(file)
     if 'CFBundleIconFile' in info:
         shutil.copyfile(root / 'desktop/icons/open-browser.icns', contents / 'Resources' / info['CFBundleIconFile'])
-        # On macOS 26 IconServices prefers this CFT icon-only catalog even
+        # On macOS 26 IconServices prefers the upstream icon-only catalog even
         # without CFBundleIconName, masking the replacement ICNS.
         (contents / 'Resources/Assets.car').unlink(missing_ok=True)
         info.pop('CFBundleIconName', None)

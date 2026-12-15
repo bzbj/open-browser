@@ -55,6 +55,7 @@ export async function finish(service, ws, {operationId, keepPageIds, controlGene
   stopOperations(ws);
   pending.promise = (async () => {
     await Promise.allSettled([ws.tail, ws.inputTail,...ws.popupTasks]);
+    await Promise.allSettled([...ws.pages.values()].map(tab=>service.visual?.release?.(tab)));
     try {
       await ws.downloads.close();
       const tabs = [...ws.pages.values()];
@@ -123,7 +124,8 @@ export async function handOff(service, ws, pageId, focus = true, expectedGenerat
   const hasDialog = () => [...ws.pages.values()].some(page => page.dialog);
   if (ws.handoff) return hasDialog() ? workspaceView(ws) : ws.handoff;
   if (ws.mode === 'human') return workspaceView(ws);
-  const tab = pageId ? service.tab(ws, pageId) : [...ws.pages.values()].at(-1);
+  const tab = pageId ? service.tab(ws, pageId) :
+    [...ws.pages.values()].find(t => t.verification) ?? [...ws.pages.values()].at(-1);
   ws.mode = 'transferring';
   service.store.event(ws.owner, ws.id, 'control', ws.mode);
   ws.credentialRequests.clear();
@@ -132,6 +134,7 @@ export async function handOff(service, ws, pageId, focus = true, expectedGenerat
   service.notify(ws);
   ws.handoff = (async () => {
     await Promise.allSettled([ws.tail,...ws.popupTasks]);
+    await Promise.all([...ws.pages.values()].map(tab=>service.visual?.release?.(tab)));
     for (const candidate of ws.pages.values()) clearRefs(candidate);
     try {
       await setWorkspaceGuard(service, ws, false);
@@ -185,6 +188,8 @@ export async function returnToAgent(service, ws, expectedGeneration) {
     if (ws.returning) return ws.returning;
   }
   if (ws.mode !== 'human') fail('not_in_human_control');
+  const waitingForGoogle = () => [...ws.pages.values()].some(tab => tab.verification?.provider === 'google');
+  if (waitingForGoogle()) fail('human_verification_required');
   ws.mode = 'transferring';
   service.store.event(ws.owner, ws.id, 'control', ws.mode);
   ws.generation = randomUUID();
@@ -195,6 +200,7 @@ export async function returnToAgent(service, ws, expectedGeneration) {
       await Promise.all([...ws.pages.values()].map(releaseInput));
       ws.guardLost = false;
       await setWorkspaceGuard(service, ws, true);
+      if (waitingForGoogle()) fail('human_verification_required');
       if (ws.guardLost) fail('input_guard_unavailable');
     } catch (error) {
       try { await setWorkspaceGuard(service, ws, false); }
@@ -213,6 +219,7 @@ export async function returnToAgent(service, ws, expectedGeneration) {
     if (ws.mode !== 'transferring') fail('workspace_closed');
     // Returning control acknowledges that the user handled the visible site
     // verification. A later navigation or response can raise it again.
+    for (const tab of ws.pages.values()) tab.verification = null;
     ws.securityChallenge = null;
     ws.control = new AbortController();
     ws.mode = 'agent';
@@ -236,6 +243,7 @@ export async function close(service, ws, reason = 'explicit_close') {
   await ws.downloads?.close();
   if (service.sharedContext) {
     await Promise.allSettled([ws.tail, ws.inputTail,...ws.popupTasks]);
+    await Promise.allSettled([...ws.pages.values()].map(tab=>service.visual?.release?.(tab)));
     await Promise.all([...ws.pages.values()].map(async tab => {
       const {page, id} = tab;
       if (ws.singleTab) {

@@ -56,6 +56,9 @@ test('CLI and stdio MCP expose both languages with identical tool schemas and er
       await client.connect(new StdioClientTransport({ command: process.execPath,
         args: [path.join(root, 'mcp.mjs')], env: { OPEN_BROWSER_LOCALE: language } }));
       assert.deepEqual((await client.listTools()).tools, schema);
+      assert.match(client.getInstructions(), language === 'en' ? /local native CDP service/ : /本机原生 CDP 服务/);
+      assert.match(schema.find(tool => tool.name === 'capabilities').description, /probeBrowser/);
+      assert.match(schema.find(tool => tool.name === 'createWorkspace').description, /page_bound/);
     } finally { await client.close(); }
     contracts.set(language, schema);
   }

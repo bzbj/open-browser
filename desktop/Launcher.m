@@ -22,10 +22,35 @@
     self.service.currentDirectoryURL = app;
     NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
     environment[@"OPEN_BROWSER_SYSTEM_LOCALE"] = NSBundle.mainBundle.preferredLocalizations.firstObject ?: @"en";
+    self.service.executableURL = [resources URLByAppendingPathComponent:@"node/bin/node"];
+    __weak Launcher *owner = self;
+    BOOL manual = [NSBundle.mainBundle.bundleIdentifier isEqual:@"local.open-browser.desktop-dev"] &&
+        ([NSProcessInfo.processInfo.arguments containsObject:@"--manual"] ||
+         (NSEvent.modifierFlags & NSEventModifierFlagOption));
+    if (manual) {
+        // This launcher exits after handing an ordinary window to Chromium.
+        // Never start the agent service or control bar for this profile.
+        environment[@"OPEN_BROWSER_BUILD_PROFILE"] = @"dev";
+        self.service.environment = environment;
+        self.service.arguments = @[[app URLByAppendingPathComponent:@"manual-browser.mjs"].path];
+        self.service.terminationHandler = ^(NSTask *task) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (owner.quitting) { [NSApp replyToApplicationShouldTerminate:YES]; return; }
+                if (task.terminationStatus != 0)
+                    [owner showError:OBLocalizedString(@"Could not start the manual browser.")];
+                [NSApp terminate:nil];
+            });
+        };
+        NSError *error = nil;
+        if (![self.service launchAndReturnError:&error]) {
+            [self showError:error.localizedDescription];
+            [NSApp terminate:nil];
+        }
+        return;
+    }
     environment[@"OPEN_BROWSER_NATIVE_CDP"] = @"1";
     environment[@"OPEN_BROWSER_NATIVE_LIFECYCLE"] = @"1";
     self.service.environment = environment;
-    self.service.executableURL = [resources URLByAppendingPathComponent:@"node/bin/node"];
     self.service.arguments = @[[app URLByAppendingPathComponent:@"service.mjs"].path, @"--chromium", @"--desktop-bar"];
     NSPipe *output = [NSPipe pipe];
     self.service.standardOutput = output;
@@ -34,7 +59,6 @@
     self.input = input.fileHandleForWriting;
     self.writer = dispatch_queue_create("open-browser.desktop.bar.write", DISPATCH_QUEUE_SERIAL);
     signal(SIGPIPE, SIG_IGN);
-    __weak Launcher *owner = self;
     self.service.terminationHandler = ^(NSTask *task) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [owner.bar stop];

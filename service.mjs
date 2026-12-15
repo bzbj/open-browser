@@ -18,7 +18,7 @@ import { socketPath, stateDir, tokenPath, adminTokenPath, pidPath } from './path
 import { errorEnvelope } from './error-envelope.mjs';
 import { createNativeCdpAdapter } from './native-cdp-adapter.mjs';
 import { createNativeBrowserSurface, launchNativeBrowser } from './native-browser-host.mjs';
-import { persistentEngineExecutable, persistentExtensionDir, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
+import { persistentEngineExecutable, persistentExtensions, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -174,7 +174,7 @@ export async function startApplication({ headless = false, mode = 'service', onS
       executablePath: mode === 'chromium' ? await persistentEngineExecutable() : undefined,
       userDataDir: mode === 'chromium' ? persistentProfile : undefined,
       headless: mode === 'native' || headless,
-      args: mode === 'chromium' ? ['--load-extension=' + persistentExtensionDir, '--window-size=1240,860',
+      args: mode === 'chromium' ? ['--load-extension=' + persistentExtensions, '--window-size=1240,860',
         ...(restoreSession ? ['--restore-last-session'] : []),
         ...(process.platform === 'linux' ? ['--class=open-browser', '--name=open-browser'] : [])] : [],
     });
@@ -186,6 +186,8 @@ export async function startApplication({ headless = false, mode = 'service', onS
     // cookies or storage.
     sharedContext = mode === 'chromium' ? surface.context : undefined;
     if (chromiumHost) shell = await chromiumHost(sharedContext);
+    if (process.env.OPEN_BROWSER_STARTUP_TRACE === '1')
+      console.error('[startup]',process.arch,'shell',Math.round(process.uptime()*1000),'ms since service launch');
     nativeAdapter = await createNativeCdpAdapter(browser, {portFile: nativeHost.portFile});
     const effectiveObserver = readOnlyObserver || ((tab, origins, options) => nativeAdapter.observe(tab, origins, options));
     engine = new BrowserService(browser, { concurrency: 4, sharedContext, nativeAdapter, tabRecovery:sharedContext && new TabRecovery(registry), readOnlyObserver: effectiveObserver, journalPath: path.join(stateDir, 'open-browser-receipts.sqlite'), releaseTab: shell?.releaseTab, setInputGuard: shell?.setInputGuard, withAgentInput: shell?.withAgentInput, inputGuardMode: shell?.inputGuardMode, groupTab: shell?.groupTab, onActivity: shell?.onActivity,

@@ -10,7 +10,11 @@ const page = { ...workspace, pageId: id };
 const operation = { ...workspace, operationId: id };
 const point={x:{type:'number'},y:{type:'number'}};
 const region=object({...point,width:{type:'integer',minimum:1},height:{type:'integer',minimum:1}});
+const holdDuration={type:'integer',minimum:100,maximum:5000};
 const spatialAction={oneOf:[
+  object({type:{const:'keyDown'},...point,key:{enum:[...'abcdefghijklmnopqrstuvwxyz0123456789','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Space']},holdMs:holdDuration}),
+  object({type:{const:'keyRenew'},...point,holdId:id,holdMs:holdDuration}),
+  object({type:{const:'keyUp'}}),
   object({type:{enum:['click','hover','tap']},...point}),
   object({type:{const:'drag'},...point,toX:{type:'number'},toY:{type:'number'}}),
   object({type:{const:'scroll'},...point,deltaX:{type:'number'},deltaY:{type:'number'}}),
@@ -51,6 +55,7 @@ const expectedState=object({checked:{enum:[true,false,'mixed']},pressed:{enum:[t
   expanded:{type:'boolean'},selected:{type:'boolean'}},[]);
 const workflowStep={oneOf:[
   object({kind:{const:'click'},target:semanticTarget}),
+  object({kind:{const:'press'},target:semanticTarget,key:{type:'string',minLength:1,maxLength:80}}),
   object({kind:{enum:['upload','fillCredential']},target:semanticTarget,binding:{type:'string',maxLength:80,pattern:'^[a-zA-Z][a-zA-Z0-9_-]*$'}}),
   object({kind:{const:'expect'},target:semanticTarget,state:expectedState,
     timeoutMs:{type:'integer',minimum:1,maximum:10000}},['kind','target']),
@@ -63,10 +68,10 @@ const definitions = {
     bindings:{type:'object',maxProperties:32,additionalProperties:{type:'string',minLength:1,maxLength:160}},
   },['workspaceId','pageId','documentId','controlGeneration','operationId','workflow']],
 
-  capabilities: ['Discover service version, enabled inputs, limits and privacy mode before using optional features.',{}],
+  capabilities: ['Check runtime, version, enabled actions, limits and privacy. Set probeBrowser to true to check the local service and Chromium connection. External CUA is independent.',{probeBrowser:{type:'boolean'}},[]],
   captureVisual: ['Capture approved masked viewport pixels. Coordinates use viewport CSS pixels. For an animated game set liveCanvas to bind input to its sole canvas across repaints.',{...page,region,ref:id,liveCanvas:{type:'boolean'}},Object.keys(page)],
   listWorkspaces: ['List the workspaces available to this agent.', {}],
-  createWorkspace: ['Create a browser workspace. Every task must provide a clear non-empty name. Each subagent should pass its own display name in agentName.', {
+  createWorkspace: ['Create an empty workspace with a clear task name and optional agentName. For an existing tab, save eventCursor.nextCursor before asking the user to right-click the tab, choose Give to Agent and approve this task. Wait for page_bound.', {
     profileId:{type:'string',pattern:'^[a-z0-9][a-z0-9_-]{0,47}$'},
     name: { type: 'string', minLength: 1, maxLength: 120 },
     agentName: { type: 'string', maxLength: 80 },
@@ -83,11 +88,11 @@ const definitions = {
   }, ['url','name']],
   grantOrigin: ['Grant one origin already recorded as blocked for this workspace. Use only after checking blockedOrigins and obtaining workspace control.', {
     ...workspace, controlGeneration: id, origin: { type:'string', format:'uri' },
-    scope: { enum:['navigation','resource'], type:'string' },
+    scope: { enum:['navigation','resource','download'], type:'string' },
   }, ['workspaceId','controlGeneration','origin','scope']],
   canvasSnapshot: ['Read visible React Flow nodes and edges, chat turns and download labels. Sites may expose __openBrowserCanvasSnapshot for bounded native Canvas semantics. Compare snapshotVersion after an action. Unsupported markup is reported explicitly with a visual fallback.',page],
-  adoptCurrentTab: ['Redeem the two-minute token issued by the user for this empty named workspace. The original tab stays open at finish.', {...workspace,adoptionToken:{type:'string',pattern:'^[0-9a-f]{64}$'}}],
-  reattachPage: ['Refresh the exact managed page after the user returns control. Returns a fresh observation. Set waitMs to wait for human control to return.',{...page,waitMs:{type:'integer',minimum:1,maximum:30000}},Object.keys(page)],
+  adoptCurrentTab: ['Redeem a user-generated backup code once within two minutes for this empty workspace. Direct tab approval uses waitForEvent with page_bound instead.', {...workspace,adoptionToken:{type:'string',pattern:'^[0-9a-f]{64}$'}}],
+  reattachPage: ['Get a fresh observation using the original workspaceId and pageId after approval, session recovery or handoff. Set waitMs to wait for the user to return control.',{...page,waitMs:{type:'integer',minimum:1,maximum:30000}},Object.keys(page)],
   previewFinish: ['Preview which pages will stay open and which will close. Pass previewId to finishWorkspace to require this plan.',{...workspace,keepPageIds:{type:'array',uniqueItems:true,items:id}}],
   getWorkspace: ['Read workspace control, page availability and extension synchronization. Supply profileId to verify the expected profile.', {...workspace,profileId:id},['workspaceId']],
   openPage: ['Open a page in the workspace.', { ...workspace, url: { type: 'string', format: 'uri' } }],

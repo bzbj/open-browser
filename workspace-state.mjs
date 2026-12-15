@@ -17,6 +17,13 @@ export function webOrigin(value) {
   return url.origin;
 }
 
+// Only committed main-frame URLs count. Never retain the search or challenge token.
+export function googleVerificationOrigin(raw) {
+  const url = URL.parse(raw);
+  if (!url || !['https://www.google.com', 'https://google.com', 'https://sorry.google.com'].includes(url.origin)) return;
+  if (['/sorry', '/sorry/', '/sorry/index'].includes(url.pathname)) return url.origin;
+}
+
 export function allowedPageOrigin(ws, tab) {
   const url = URL.parse(tab.nativePage?.targetInfo?.url || tab.page.nativePage?.targetInfo?.url || tab.page.url() || tab.lastOrigin);
   if (url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
@@ -46,6 +53,7 @@ export function redact(ws, text) {
 }
 
 export function clearFrameRefs(tab) {
+  tab.nativeKeyFrames?.clear();
   tab.nativeFrameRefs?.clear();
   tab.nativeFrameRefOrigins?.clear();
   tab.nativeFramePages?.clear();
@@ -100,6 +108,11 @@ function workspaceIdentity(ws) {
   return { workspaceId: ws.id, agentName: ws.agentName, name: ws.name, mode: ws.mode, controlGeneration: ws.generation };
 }
 
+export function managedPageNextAction(ws) {
+  if (ws.mode !== 'agent') return 'wait_for_agent_control';
+  return ws.securityChallenge ? 'handOff' : 'reattachPage';
+}
+
 export function workspaceView(ws, includeCredentialRequest = false) {
   const pages = [...ws.pages.values()].map(tab => {
     const origin = allowedPageOrigin(ws, tab);
@@ -118,8 +131,7 @@ export function workspaceView(ws, includeCredentialRequest = false) {
   return { ...workspaceIdentity(ws), profileId: serviceProfileId, pages,
     pageAvailability:pages.length ? 'managed' : current?.kind === 'openPage' ? 'sync_pending' : ws.everRegistered ? 'closed' : 'unregistered',
     scope:ws.singleTab ? 'single_tab' : 'workspace',
-    nextAction:pages.length ? (ws.mode === 'agent' ? 'reattachPage' : 'wait_for_agent_control') : current?.kind === 'openPage' ? 'wait_for_sync' : 'request_tab_selection',
-    ...(ws.accountAlias && {accountAlias:ws.accountAlias}),
+    nextAction:pages.length ? managedPageNextAction(ws) : current?.kind === 'openPage' ? 'wait_for_sync' : 'request_tab_selection',
     ...(includeCredentialRequest && {pendingDialogs: [...ws.pages.values()].flatMap(tab=>tab.dialog ? [tab.dialog.info] : [])}),
     ...(includeCredentialRequest && { blockedOrigins: [...ws.blockedOrigins.values()] }),
     ...(ws.mode === 'transferring' && ws.unlockPending && {unlockPending:true}),

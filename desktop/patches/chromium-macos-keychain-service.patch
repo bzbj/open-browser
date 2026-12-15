@@ -1,5 +1,5 @@
-Chromium 159.0.8154.6 (98a2592026af8d673b9fa83b626ac68bdf4ae78a)
-https://chromium.googlesource.com/chromium/src/+/98a2592026af8d673b9fa83b626ac68bdf4ae78a/components/os_crypt/common/keychain_password_mac.mm
+Chromium 161.0.8217.0 (9e1c716984a430f19d25b9f7ba02dc99d01f1a30)
+https://chromium.googlesource.com/chromium/src/+/9e1c716984a430f19d25b9f7ba02dc99d01f1a30/components/os_crypt/common/keychain_password_mac.mm
 
 Use open-browser's stable service name for macOS encrypted profile storage.
 The account selector and KeychainV2 implementation stay upstream.

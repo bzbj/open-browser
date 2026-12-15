@@ -79,7 +79,11 @@ test('native CDP adapter reads an explicit canvas semantic bridge', async () => 
 test('native CDP adapter performs semantic actions and bounded waits', async () => {
   const server = createServer((request, response) => {
     response.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
-    response.end(`<!doctype html><button id="save" onclick="this.textContent='Saved'">Save</button>
+    if (request.url === '/submitted') {
+      setTimeout(() => response.end('Submitted'), 120);
+      return;
+    }
+    response.end(`<!doctype html><a href="/submitted">Submit</a><button id="save" onclick="this.textContent='Saved'">Save</button>
       <input aria-label="Name"><select aria-label="Mode"><option value="a">A</option><option value="b">B</option></select>
       <script>setTimeout(() => document.body.insertAdjacentHTML('beforeend','<p>Ready</p>'), 80)</script>`);
   });
@@ -108,6 +112,76 @@ test('native CDP adapter performs semantic actions and bounded waits', async () 
     await adapter.nativeAction(tab, tab.nativeRefs.get(save.ref), {kind:'click'});
     assert.equal(await adapter.waitForCondition(tab, [origin], {text:'Saved'}), true);
     assert.equal(await adapter.waitForCondition(tab, [origin], {text:'Ready'}), true);
+    const snapshot = tab.nativePage.snapshot.bind(tab.nativePage);
+    let treeReads = 0;
+    tab.nativePage.snapshot = options => {
+      treeReads++;
+      return snapshot(options);
+    };
+    const updated = await adapter.observeControls(tab, [origin], {limit:20}, summary.elements);
+    assert.equal(updated.elements.find(item => item.name === 'Saved').ref, save.ref);
+    assert.equal(treeReads, 0);
+    await assert.rejects(adapter.observeControls(tab, [], {limit:20}, updated.elements), {code:'origin_denied'});
+    const oldBackend = tab.nativeRefs.get(save.ref);
+    await page.evaluate(() => {
+      const button = document.querySelector('#save');
+      button.replaceWith(button.cloneNode(true));
+    });
+    const replaced = await adapter.observeControls(tab, [origin], {limit:20}, updated.elements);
+    const replacement = replaced.elements.find(item => item.name === 'Saved');
+    assert.notEqual(tab.nativeRefs.get(replacement.ref), oldBackend);
+    assert.equal(treeReads, 1);
+    const frameTree = tab.nativePage.frameTree.bind(tab.nativePage);
+    let frameReads = 0;
+    tab.nativePage.frameTree = () => {
+      frameReads++;
+      return frameTree();
+    };
+    await page.evaluate(() => {
+      window.keyEvents = [];
+      for (const type of ['keydown', 'keyup']) {
+        document.querySelector('input').addEventListener(type, event => {
+          window.keyEvents.push([event.type, event.key, event.isTrusted]);
+        });
+      }
+    });
+    await adapter.nativeAction(tab, tab.nativeRefs.get(name.ref), {kind:'press', key:'End'});
+    await adapter.nativeAction(tab, tab.nativeRefs.get(name.ref), {kind:'press', key:'q'});
+    assert.equal(await page.evaluate(() => document.querySelector('input').value), 'Adaq');
+    assert.deepEqual(await page.evaluate(() => window.keyEvents), [
+      ['keydown', 'End', true], ['keyup', 'End', true],
+      ['keydown', 'q', true], ['keyup', 'q', true],
+    ]);
+    assert.equal(frameReads, 0);
+    // Force a transfer after focus has been acknowledged but before real
+    // input reaches the renderer. Both key events must retain their order.
+    const driver = tab.nativePage;
+    const keyEvent = driver.keyEvent;
+    let moved;
+    driver.keyEvent = async function(...args) {
+      moved ??= page.evaluate(() => {
+        const button = document.querySelector('#save');
+        button.onclick = () => { button.textContent = 'Wrong target'; };
+        button.focus();
+      });
+      await moved;
+      return keyEvent.apply(this, args);
+    };
+    try {
+      await assert.rejects(adapter.nativeAction(tab, tab.nativeRefs.get(name.ref), {kind:'press', key:'Enter'}),
+        {code:'target_not_actionable'});
+      assert.equal(await page.evaluate(() => document.querySelector('#save').textContent), 'Saved');
+    } finally {
+      driver.keyEvent = keyEvent;
+    }
+    const link = summary.elements.find(element => element.name === 'Submit');
+    await adapter.nativeAction(tab, tab.nativeRefs.get(link.ref), {kind:'press', key:'Enter'});
+    assert.equal(await page.evaluate(() => location.pathname), '/submitted');
+    await page.goto(origin + '/');
+    const reset = await adapter.observeControls(tab, [origin], {limit:20});
+    const newLink = reset.elements.find(element => element.name === 'Submit');
+    await adapter.nativeAction(tab, tab.nativeRefs.get(newLink.ref), {kind:'click'});
+    assert.equal(await page.evaluate(() => location.pathname), '/submitted');
   } finally {
     await adapter?.close().catch(() => {});
     await session?.detach().catch(() => {});
@@ -251,6 +325,10 @@ test('native target state reports stale and obscured references before dispatch'
     await page.evaluate(() => document.querySelector('#cover').remove());
     const clear = await adapter.targetState(tab, ref, 'click');
     assert.equal(clear.code, null);
+    const key = await adapter.targetState(tab, ref, 'press');
+    assert.equal(key.code, null);
+    const {x, y} = await adapter.targetBounds(tab, ref);
+    assert.deepEqual(key.center, {x, y});
   } finally {
     await adapter?.close().catch(() => {});
     await session?.detach().catch(() => {});
@@ -354,4 +432,45 @@ test('native CDP canvasSnapshot falls back explicitly on pure canvas and throwin
     await browser?.close().catch(() => {});
     server.close();
   }
+});
+
+test('navigation uses its own remaining budget for exactly one dispatch',async t=>{
+  const {DirectCdpConnection}=await import('./direct-cdp.mjs');
+  const browser=await launchBrowser({headless:true});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  const adapter=await createNativeCdpAdapter(browser,{portFile:browser.host.portFile});
+  t.after(()=>adapter.close());
+  const send=t.mock.method(DirectCdpConnection.prototype,'send');
+  await adapter.navigate({targetId:page.nativePage.targetId},'data:text/html,Ready',{timeoutMs:15000});
+  const calls=send.mock.calls.filter(x=>x.arguments[0]==='Page.navigate');
+  assert.equal(calls.length,1);
+  const budget=calls[0].arguments[2]?.timeoutMs;
+  assert.ok(budget>0 && budget<=15000);
+});
+
+test('a failed navigation never accepts the previous same-origin document or leaks a CDP deadline', async t => {
+  const {CdpTimeoutError} = await import('./direct-cdp.mjs');
+  const browser = await launchBrowser({headless:true});
+  t.after(() => browser.close());
+  const adapter = await createNativeCdpAdapter(browser,{portFile:browser.host.portFile});
+  t.after(() => adapter.close());
+  const tab = {targetId:'test'};
+  const url = 'https://example.test/new';
+  const page = {
+    navigate:async () => ({errorText:'net::ERR_BLOCKED_BY_CLIENT'}),
+    info:async () => ({url:'https://example.test/old'}),
+    evaluate:async () => 'https://example.test/old',
+  };
+  t.mock.method(adapter.targets,'attach', async () => page);
+  await assert.rejects(adapter.navigate(tab,url), {code:'navigation_failed'});
+  page.navigate = async () => ({});
+  const timeout = Object.assign(new Error('protocol timeout'), {
+    code:'cdp_error', cause:new CdpTimeoutError('Target.getTargetInfo',1),
+  });
+  page.info = async () => {throw timeout;};
+  await assert.rejects(adapter.navigate(tab,url), {code:'navigation_timeout'});
+  const unrelated = Object.assign(new Error('protocol error'), {code:'cdp_error'});
+  page.info = async () => {throw unrelated;};
+  await assert.rejects(adapter.navigate(tab,url), e => e === unrelated);
 });

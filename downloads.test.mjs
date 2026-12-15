@@ -110,7 +110,12 @@ test('two Chromium workspaces download distinct PDFs with the same filename, ret
 
   const ui = await app.sharedContext.newPage();
   await ui.goto('chrome-extension://'+extensionId+'/popup.html');
-  await ui.locator('#workspaces').selectOption(a.workspaceId);
+  // The popup loads workspaces after navigation. Both reports have the same
+  // name, so the selected task and its page must be ready before clicking.
+  await ui.waitForFunction(id => Array.from(document.querySelector('#workspaces').options)
+    .some(option => option.value === id), a.workspaceId);
+  assert.equal(await ui.locator('#workspaces').selectOption(a.workspaceId), a.workspaceId);
+  await ui.waitForFunction(id => document.querySelector('#pages').value === id, a.page.pageId);
   await ui.locator('#downloads summary').click();
   await ui.getByRole('button',{name:msg("Keep file")}).click();
   await ui.getByRole('button',{name:msg("Show saved location")}).waitFor({timeout:5000});

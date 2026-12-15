@@ -1,20 +1,29 @@
 ---
 name: open-browser
-description: Use the Open Browser CLI to browse, observe pages, operate workspaces or verify sign-in when the user requests Open Browser. 使用 open-browser 操作浏览器工作区或验证登录。
+description: Use open-browser to resume agent tasks, open URLs or operate a user-approved tab through the local CLI or MCP. 使用 open-browser 浏览网页、接收用户授权的标签页或继续 Agent 任务。
 ---
 
 [简体中文](SKILL.zh-CN.md)
 
+Open Browser manages its own Chromium through a local native CDP service. If open-browser MCP tools are configured, use them directly. Otherwise use the bundled CLI below. Both use the same SDK. Stay on one profile and client identity throughout the task. External CUA and ChatGPT Desktop are optional.
+
 ## Start from the current task
 
-1. **Continue an existing page.** Get the page handle with `getWorkspace`, or find the task using `listWorkspaces`. Call `reattachPage` for a fresh observation. To use an ordinary signed-in tab, create a named, empty workspace and save `eventCursor.nextCursor`. Ask the user to select the task in the tab’s extension and click **Give this tab to the agent**. Call `waitForEvent` with `workspaceId`, `kind:"page_bound"` and `after`, then use the event’s `pageId` with `reattachPage`. A timed-out wait can resume from the same cursor.
-2. **Open a new page.** Call `open` with a clear task `name` and a specific `url`. Save the workspace and page IDs and call `observe`. Use `openPage` to add a page to an existing task. Parallel agents can supply their own `agentName`.
-3. **Resume after human control.** Call `handOff` for the user to handle sign-in or a dialog. Call `reattachPage` with the original handle and `waitMs:30000`. When the user clicks **Return to agent**, use the observation in the response. Workspace `mode` describes ownership. Page `readyForAgent` indicates whether the page is ready for input.
+1. **Continue an existing page.** Use `listWorkspaces` or `getWorkspace` to recover its IDs. Call `reattachPage` for a fresh observation, including after restart. An approved tab can resume until it is closed or the task ends. Never guess the tab by URL.
+2. **Use an ordinary signed-in tab.** Call `createWorkspace` with a clear `name` and leave it empty. Call `eventCursor` with its `workspaceId` and save `nextCursor`. Ask the user to right-click the desired sidebar tab, choose **Give to Agent**, select the task and click **Give this tab to the agent**. Call `waitForEvent` with `workspaceId`, `kind:"page_bound"` and `after` set to that cursor. Use the event’s `pageId` with `reattachPage`. Reuse the cursor on timeout. Only call `adoptCurrentTab` if the user chose a backup code.
+3. **Open a new page.** Call `open` with a clear task `name` and a specific `url`. Save the workspace and page IDs and call `observe`. Use `openPage` to add a page to an existing task. Parallel agents can supply their own `agentName`.
+4. **Resume after human control.** Call `handOff` for the user to handle sign-in or a dialog. Call `reattachPage` with the original handle and `waitMs:30000`. When the user clicks **Return to agent**, use the observation in the response. Workspace `mode` describes ownership. Page `readyForAgent` indicates whether the page is ready for input.
 
 ## Act on the page
+
+For connection problems, call `capabilities` with `{"probeBrowser":true}`. Check `runtime` for `native-cdp` and `connection.browser` for `ready`. If only `externalCUA` is `unverified`, continue locally. Use `methods` and the installed tool schemas to check optional features.
 
 Use this skill’s `scripts/open-browser` on macOS and Linux, or `scripts/open-browser.cmd` on Windows. The launcher discovers the local service and starts the app when needed. For a sequence of calls, reuse an SDK client or run the launcher's `session` command and send one request per line, such as `{"id":1,"method":"listWorkspaces","params":{}}`.
 
 Pass control refs from the latest observation to `observeAndAct` with a unique `operationId`, the `actions`, `observeAfter:"delta"` and `waitMs:3000`. Read the completed receipt's `outcome.after` first because it is the stable post-action result. Use the legacy `delta` only for compatibility. If it is still queued or running, use the same ID with `getOperation` and a bounded `waitMs` of up to 10000. For `outcome_unknown`, verify the result on the site before retrying. Use a workspace-bound `credentialRef` for passwords. Before reporting completion, call `finishWorkspace` and select the result pages in `keepPageIds`.
+
+For repeated key presses, use `observeAfter:"full"` with `observeAndAct`. Check the completed receipt’s `observation` for the expected effect and use its refs for the next key. If the observation is missing or its scope changed, observe again before continuing. To replace a regular text field in one step, use `fill` when individual key events are unnecessary.
+
+For a known sequence, use `runWorkflow` with a `press` step followed by an `expect` step for each required page result. A key receipt alone cannot confirm the business outcome.
 
 For a missing workspace, expired grant or CLI wrapper, read the [recovery guide](references/recovery.en.md). For canvases, frames, files and account profiles, read [operations and permissions](references/operations.en.md). Use `--schema` to inspect parameters supported by the installed version.

@@ -34,7 +34,7 @@ test('MCP HTTP authenticates, isolates sessions, and serves queries and cancella
       if (pending.length === 4) allWaiting();
       return;
     }
-    res.end(JSON.stringify({result:{agentName:params.agentName, socket:sockets.indexOf(req.socket),
+    res.end(JSON.stringify({result:{probeBrowser:params.probeBrowser, agentName:params.agentName, socket:sockets.indexOf(req.socket),
       token: req.headers.authorization, waiting:pending.length}}));
   });
   backend.on('connection', socket => sockets.push(socket));
@@ -73,6 +73,9 @@ test('MCP HTTP authenticates, isolates sessions, and serves queries and cancella
       assert.equal(first.agentName, 'open-browser-http-test');
       await writeFile(tokenPath, 'rotated\n');
       const next = await call('capabilities');
+      assert.equal(next.probeBrowser, undefined);
+      assert.equal((await call('capabilities', {probeBrowser:true})).probeBrowser, true);
+      assert.equal((await call('capabilities', {probeBrowser:false})).probeBrowser, undefined);
       assert.equal(next.socket, first.socket);
       assert.equal(next.token, 'Bearer rotated');
 

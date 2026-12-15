@@ -57,7 +57,7 @@ export class AccessRegistry {
   }
   async call(engine, client, method, params) {
     if (['capabilities','listWorkspaces','createWorkspace','open'].includes(method)) params = validateRequest(method,params);
-    if (method === 'capabilities') return engine.call(method,{},client);
+    if (method === 'capabilities') return engine.call(method,params,client);
     if (method === 'createWorkspace' || method === 'open') {
       const info = await engine.call(method, params, client);
       if (client !== 'local' && !this.db.prepare('SELECT id FROM clients WHERE id=?').get(client)) {

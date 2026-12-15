@@ -16,11 +16,10 @@ export interface WorkspaceInfo {
   security:{inputGuard:'native'|'fallback'|'off'|'unavailable'|'not_required'};
   scope:'workspace'|'single_tab';
   pageAvailability:'managed'|'closed'|'unregistered'|'sync_pending';
-  nextAction:'wait_for_sync'|'reattachPage'|'request_tab_selection'|'wait_for_agent_control';
-  accountAlias?:string;
+  nextAction:'wait_for_sync'|'reattachPage'|'request_tab_selection'|'wait_for_agent_control'|'handOff';
   pages: ReadonlyArray<PageHandle & { readyForAgent:boolean; ownership:'user'|'agent'; syncState:'synced'|'not_required'|'sync_pending'; syncRevision:number; lastSyncedAt:number|null; documentId:string; origin: string; title: string; openerPageId?:string; openedByOperationId?:string }>;
   activity: WorkspaceActivity;
-  blockedOrigins?: Array<{origin:string; scope:'resource'|'navigation'; reason:string; resourceType:string}>;
+  blockedOrigins?: Array<{origin:string; scope:'resource'|'navigation'|'download'; reason:string; resourceType:string}>;
 }
 
 export interface WorkspaceOperation {
@@ -45,7 +44,8 @@ export interface WorkspaceActivity {
   recent: WorkspaceOperation | null;
   needsCredential: boolean;
   needsHumanVerification: boolean;
-  securityChallenge?: { provider: 'cloudflare' | string; origin: string; status: number; detectedAt: number };
+  /** status is 0 when Chromium restored a verification page without a network response. */
+  securityChallenge?: { provider: 'cloudflare' | 'google' | string; origin: string; status: number; detectedAt: number };
   /** Only getWorkspace returns request metadata. No credential values are returned. */
   credentialRequest: {
     documentId: string;
@@ -121,7 +121,14 @@ export interface OutputChunk {
   done: boolean;
   data: string;
 }
+interface CanvasAccess {
+  visualStatus:string;
+  visual?:'captureVisual';
+  grant?:'admin.setPixelPermission'|'extension_pixel_permission';
+  origin?:string;
+}
 export interface PageObservation extends PageHandle {
+  canvas?:CanvasAccess & {inspect:'canvasSnapshot'};
   /** Unique identifier for this observation payload. */
   observationId: string;
   documentId: string;
@@ -141,7 +148,8 @@ export interface PageObservation extends PageHandle {
 }
 
 export interface VisualRect {x:number; y:number; width:number; height:number}
-export type SpatialAction = {x:number;y:number} & (
+export type SpatialAction = {type:'keyUp'} | {x:number;y:number} & (
+  {type:'keyDown';key:string;holdMs:number} | {type:'keyRenew';holdId:string;holdMs:number} |
   {type:'click'|'hover'|'tap'} | {type:'drag';toX:number;toY:number} |
   {type:'scroll';deltaX:number;deltaY:number} | {type:'key';keys:string[];holdMs?:number} | {type:'text';text:string});
 export interface VisualFrame extends PageHandle {
@@ -176,6 +184,7 @@ export type PageAction =
 export type WorkflowTarget = {role:string;name:string;within?:{role:string;name:string}};
 export type WorkflowStep =
   | {kind:'click';target:WorkflowTarget}
+  | {kind:'press';target:WorkflowTarget;key:string}
   | {kind:'upload'|'fillCredential';target:WorkflowTarget;binding:string}
   | {kind:'expect';target:WorkflowTarget;state?:Pick<ObservedElement,'checked'|'pressed'|'expanded'|'selected'>;timeoutMs?:number};
 export interface WorkflowRequest {
@@ -219,7 +228,7 @@ export interface OperationReceipt {
 
 /** CLI and MCP call this surface through the same SDK. */
 export interface OpenBrowserV1 {
-  capabilities(options?:{signal?:AbortSignal}): Promise<{version:number;contractVersion?:number;packageVersion?:string;runtime?:'native-cdp'|string;packaged?:boolean;buildProfile?:'stable'|'dev'|string;methods?:readonly string[];limits?:Readonly<Record<string,number>>;privacy?:{
+  capabilities(options?:{signal?:AbortSignal;probeBrowser?:boolean}): Promise<{connection?:{service:'ready';browser:'ready'|'unavailable';engineVersion?:string;externalCUA:'unverified'};version:number;contractVersion?:number;packageVersion?:string;runtime?:'native-cdp'|string;packaged?:boolean;buildProfile?:'stable'|'dev'|string;methods?:readonly string[];limits?:Readonly<Record<string,number>>;privacy?:{
     profile:'strict'|'compatibility'|string;
     telemetry:'disabled';
     chromiumServices:'reduced'|'compatibility';
@@ -239,8 +248,9 @@ export interface OpenBrowserV1 {
   reattachPage(page:PageHandle, options?:{waitMs?:number}):Promise<PageObservation>;
   previewFinish(workspaceId:string, keepPageIds?:string[]):Promise<{previewId:string; keptPageIds:string[]; closedPageIds:string[]}>;
   canvasSnapshot(page:PageHandle):Promise<PageHandle & {documentId:string; controlGeneration:string; snapshotVersion:string;
-    adapter:'react-flow'|'chat'|'unsupported'; reason?:'canvas_without_semantic_adapter'|'no_supported_markup';
-    fallback?:{dom:'observe';visualStatus:string;visual?:'captureVisual';grant?:'admin.setPixelPermission'|'extension_pixel_permission';origin?:string}; nodes:Array<{id:string; label:string; selected:boolean}>;
+    adapter:'react-flow'|'chat'|'open-browser-canvas-bridge'|'unsupported'; semanticStatus:'available'|'unsupported';
+    surfaces?:Array<{label:string;bounds:VisualRect}>; reason?:'canvas_without_semantic_adapter'|'no_supported_markup';
+    fallback?:CanvasAccess & {dom:'observe'}; nodes:Array<{id:string; label:string; selected:boolean}>;
     edges:Array<{id:string; label:string; selected:boolean; source?:string; target?:string}>; messages:Array<{role:string; text:string}>;
     attachments:Array<{label:string}>; truncated:boolean}>;
   observe(page: PageHandle & ObserveOptions): Promise<PageObservation>;
@@ -271,7 +281,7 @@ export interface OpenBrowserV1 {
   readOutput(workspaceId:string, outputId:string, options?:{partName?:string;offset?:number;limit?:number}): Promise<OutputChunk>;
   cancelDownload(workspaceId:string,downloadId:string): Promise<WorkspaceDownload>;
   getRecoverySummary(workspaceId:string, options?:{after?:number;objectsAfter?:number;limit?:number}): Promise<{
-    workspaceId:string; mode:WorkspaceInfo['mode']|'unavailable'; closeReason?:'explicit_close'|'idle_timeout'|'finished'|'service_shutdown'|'open_failed'|'unknown'; pages:Array<{pageId:string;origin?:string;next:'observe'|'handle_unavailable'; lastDisposition?:'released'|'closed'; pageAvailability:'managed'|'restorable'|'unregistered'|'closed'; nextAction:string}>;
+    workspaceId:string; mode:WorkspaceInfo['mode']|'unavailable'; closeReason?:'explicit_close'|'idle_timeout'|'finished'|'service_shutdown'|'open_failed'|'unknown'; pages:Array<{pageId:string;origin?:string;next:'observe'|'handle_unavailable'|'handOff'|'wait_for_agent_control'; lastDisposition?:'released'|'closed'; pageAvailability:'managed'|'restorable'|'unregistered'|'closed'; nextAction:WorkspaceInfo['nextAction']}>;
     deliveries:Array<{downloadId:string}>; outputs:Array<{outputId:string}>; operations:Array<OperationReceipt & {next:'verify_site'|'poll'|'already_completed'|'inspect_receipt'}>;
     nextCursor:number|null; nextObjectCursor:number|null;
   }>;
@@ -322,7 +332,7 @@ export interface OpenBrowserHostV1 {
   showPage(page: PageHandle): Promise<PageHandle>;
   takeControl(params: { workspaceId: string; pageId?: string; controlGeneration?: string }): Promise<WorkspaceInfo>;
   returnToAgent(params: { workspaceId: string; pageId?:string; controlGeneration?: string }): Promise<WorkspaceInfo & {observation?:PageObservation;pageError?:{pageId:string;code:string}}>;
-  grantOrigin(params:{workspaceId:string;controlGeneration:string;origin:string;scope:'resource'|'navigation'}):Promise<unknown>;
+  grantOrigin(params:{workspaceId:string;controlGeneration:string;origin:string;scope:'resource'|'navigation'|'download'}):Promise<unknown>;
   resolveCredential(params:PageHandle & {documentId:string;controlGeneration:string;operationId:string;origin:string;credentialRef:string;value:string}):Promise<{credentialRef:string;saved:true}>;
   setCredential(params: {
     workspaceId: string;

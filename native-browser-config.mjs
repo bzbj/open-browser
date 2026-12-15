@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process';
-import { copyFile, link, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { buildProfile } from './build-profile.mjs';
 import { stateDir } from './paths.mjs';
+import { chromiumBuild } from './chromium-metadata.mjs';
 import { engineExecutable } from './runtime.mjs';
 
 const run = promisify(execFile);
@@ -17,6 +18,26 @@ const extensionId = 'ehmdmliolflappfnmopemgojhbiilmpl';
 
 export const persistentProfile = defaultProfile;
 export const persistentExtensionDir = extensionDir;
+// Chromium can disable the new-tab provider when the user restores defaults.
+// Keep it separate from the workspace extension and its control permissions.
+export const persistentExtensions = [extensionDir, path.join(extensionDir, 'console')].join(',');
+
+// Publish the keychain choice atomically with a new desktop profile. Switching an
+// existing profile between Chromium's two providers can invalidate its cookies.
+const keychainMarker = '.open-browser-keychain';
+export async function macKeychainArgs(profileDir) {
+  if (!mac) return [];
+  if (profileDir) {
+    const mode = await readFile(path.join(profileDir, keychainMarker), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (mode === 'system\n') return [];
+    if (mode !== null) throw new Error('Invalid Open Browser keychain mode');
+  }
+  // Temporary instances and unmarked profiles retain the previous native host mode.
+  return ['--use-mock-keychain', '--password-store=basic'];
+}
 
 async function copyLegacyBookmarks(destination) {
   const legacy = path.join(stateDir, 'open-browser-profile', 'Default', 'Bookmarks');
@@ -52,6 +73,7 @@ export async function preparePersistentProfile(profileDir = defaultProfile) {
   const staging = await mkdtemp(path.join(stateDir, '.open-browser-profile-v2-'));
   try {
     await seedProfile(staging);
+    await writeFile(path.join(staging, keychainMarker), 'system\n', {flag:'wx', mode:0o600});
     await copyLegacyBookmarks(staging);
     try { await rename(staging, profileDir); }
     catch (error) { if (!['EEXIST','ENOTEMPTY'].includes(error.code)) throw error; }
@@ -65,6 +87,7 @@ async function normalizePreferences(profileDir) {
   let preferences;
   try { preferences = JSON.parse(raw); } catch { preferences = {}; }
   preferences.bookmark_bar = {...preferences.bookmark_bar, show_tab_groups: false};
+  preferences.ack_existing_ntp_extensions ??= true;
   const temporary = file + '.' + randomUUID();
   await writeFile(temporary, JSON.stringify(preferences), {flag:'wx', mode:0o600});
   await rename(temporary, file);
@@ -77,15 +100,14 @@ async function macPersistentEngine() {
   const outer = bundled ? path.resolve(here, '../../..') : path.join(here, 'dist', isDevelopmentBuild ? 'open-browser-dev.app' : process.arch === 'x64' ? 'open-browser-x64.app' : 'open-browser.app');
   try {
     const engineDir = await realpath(path.join(outer, appCode, '.open-browser', 'engine'));
-    const names = (await readdir(engineDir)).filter(name => name.startsWith('engine-') && name.endsWith(`-darwin-${process.arch}.json`));
-    if (names.length !== 1) throw new Error('ambiguous engine manifest');
-    const manifest = JSON.parse(await readFile(path.join(engineDir, names[0]), 'utf8'));
+    const build = chromiumBuild();
+    const manifest = JSON.parse(await readFile(path.join(engineDir, build.manifest), 'utf8'));
     if (manifest.profileVersion !== 2) throw new Error('v2 engine manifest required');
     const executable = await realpath(path.resolve(engineDir, manifest.executable));
     const relative = path.relative(engineDir, executable);
     const appName = isDevelopmentBuild ? 'open-browser-dev.app' : 'open-browser.app';
-    if (relative.startsWith('..' + path.sep) || path.isAbsolute(relative) ||
-        !relative.endsWith('/' + appName + '/Contents/MacOS/' + appName.slice(0, -4))) throw new Error('invalid branded engine path');
+    if (relative !== path.join(build.directory, appName, 'Contents/MacOS/open-browser'))
+      throw new Error('invalid branded engine path');
     const { stderr } = await run('/usr/bin/codesign', ['-dv', '--verbose=2', outer]);
     const team = /^TeamIdentifier=([A-Z0-9]{10})$/m.exec(stderr)?.[1];
     if (!team) throw new Error('Developer ID team required');

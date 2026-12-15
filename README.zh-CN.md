@@ -13,10 +13,10 @@ open-browser 是一个本机运行的开源 Agent 浏览器，自带 Chromium。
 ## 用它做什么
 
 - **后台并行处理网页。** 不同工作区可以同时推进，同一页的动作按顺序执行。服务保证同页动作按顺序执行，同时允许不同工作区并发。可运行 `npm run test:unit` 和 `npm run test:contract` 重现本机回归套件。
-- **把打开的标签页交给 Agent。** 让 Agent 创建命名任务，在 open-browser 中已登录的标签页打开扩展，选择任务并点「让 Agent 操作此页」。Agent 即可在该任务中读取所选页面，任务结束后原标签会保留。
+- **把打开的标签页交给 Agent。** 让 Agent 创建命名任务，在左侧标签栏右键点击要交接的网页，选「交给 Agent」，选择任务并点「让 Agent 操作此页」。也可以从当前页的扩展图标进入。授权默认跨重启有效。重新打开浏览器时会尝试恢复上次会话，只有能确认身份的原标签页会重新关联到该任务。关闭此页或结束任务会解除关联。结束任务时原标签会保留。
 - **人和 Agent 接力完成任务。** 登录需要你确认时，接管原标签就能继续操作，保留当前表单和登录态。交回后，Agent 重新观察页面再继续。你也可以预先为指定站点绑定凭据，让常规登录自动完成。[工作区与接管](Docs/控制台分组与接管方案.md)
 - **Agent 操作时锁定页面输入。** Agent 控制工作区时，受管页面会拒绝人工鼠标、触控板和键盘输入，同时显示任务边框和动作光标。每次 Agent 动作结束后立即恢复锁定。点击 **人工接管** 后可以直接编辑原页，完成后点击 **交回 Agent**。
-- **站点安全验证暂停。** 检测到站点返回安全验证挑战时，工作区会停止 Agent 操作并显示“需要人工验证”。用户在可见页面完成站点自己的验证后交回控制权，再重新观察。open-browser 不隐藏自动化信号，也不绕过验证。
+- **站点安全验证暂停。** 检测到站点返回安全验证挑战时，工作区会停止 Agent 操作并显示“需要人工验证”。用户在可见页面完成站点自己的验证后交回控制权，再重新观察。Google 搜索跳到验证页时，请在原标签完成验证，回到结果页后再交回。普通标签由用户直接操作。遇到异常流量提示时，请参考 [Google 搜索帮助](https://support.google.com/websearch/answer/86640?hl=zh-Hans)。open-browser 不隐藏自动化信号，也不绕过验证。
 - **新标签页就是任务控制台。** 每个新标签页只显示正在运行的 Agent 和运行历史，包含 Agent 名称、任务状态、最近步骤和时间。页面底部悬浮栏只保留人工接管和一键「结束」，结束时保留现有页面并撤销任务分组，不再弹出交付窗口。
 - **给 Agent 刚好够用的权限。** 给核对结果的助手授予只读权限，给填写表单的助手授予控制权限。受管页面按任务授权访问站点，读取截图还需要单独的像素授权。[接口与权限](Docs/open-browser-api.d.ts)
 - **断线后查清上一步。** CLI 进程退出后，工作区由本机服务继续管理。连接恢复时，可以凭操作 ID 查询回执。遇到提交结果未知的情况，先核对站点，避免把同一张表单再交一次。[任务评测指南](Docs/open-browser任务评测指南.md)
@@ -41,7 +41,9 @@ node --test service.integration.test.mjs
 
 **打开稳定桌面浏览器**，运行 `npm start`。开发构建使用 `npm run start:dev`，它会隔离开发状态目录、PID、socket、回执和 macOS 应用标识。macOS 首次启动会构建签名应用，需要 Xcode 命令行工具和 Developer ID Application 证书。公开发布 GitHub DMG 和 ZIP 时，配置 notarytool 钥匙串配置或 CI 凭据，运行 `npm run build:release-macos:arm64` 或 `npm run build:release-macos:x64`，再运行 `npm run release:verify-macos`。Windows、Linux 支持从源码启动和 x64 便携包。仅需无头服务时运行 `node service.mjs --headless`。[各平台构建、系统依赖与校验](Docs/跨平台试用与发行.md)
 
-正式打包的 Chromium 的所有浏览器操作都使用原生 CDP 控制面。它通过 `DevToolsActivePort` 直接连接 Chromium，原生驱动负责语义观察、表单动作、视觉截图与输入、target 恢复和生命周期事件。`native-browser-host.mjs` 直接启动 Chromium 并管理协议会话。
+**macOS Dev 手动浏览。** 在访达中按住 Option 启动 Dev，或在安装到用户应用目录后运行 `open -n ~/Applications/open-browser-dev.app --args --manual`。手动窗口不启动 Agent 服务或控制扩展，Cookie 和历史记录单独保存在 `~/.open-browser/dev/manual-browser-profile/`。这里的标签不能交给 Agent。需要交接任务时，正常启动 Dev。网站仍可要求本人验证。
+
+默认的 Agent 模式使用原生 CDP 控制 Chromium。它通过 `DevToolsActivePort` 直接连接 Chromium，原生驱动负责语义观察、表单动作、视觉截图与输入、target 恢复和生命周期事件。`native-browser-host.mjs` 直接启动 Chromium 并管理协议会话。
 
 纯 Canvas 页面需要页面提供 `globalThis.__openBrowserCanvasSnapshot` 才能返回节点和消息的结构化语义。没有该桥接时，存在支持标记的页面会返回 DOM 语义，纯 Canvas 页面会明确报告不支持，并可使用获得权限后的截图和视觉输入。
 
@@ -119,7 +121,7 @@ MCP 客户端使用 stdio。下面的示例假设已把应用移到 `/Applicatio
 <details>
 <summary>已有资料、macOS 钥匙串与隐私配置</summary>
 
-桌面资料默认保存在 `~/.open-browser/open-browser-profile-v2/`（macOS）或 `~/.open-browser/open-browser-profile/`（Windows、Linux）。站点数据的加密密钥保存在系统钥匙串的 `open-browser Keychain` 项目中。构建机可以通过 `OPEN_BROWSER_SIGN_IDENTITY` 选择签名证书。macOS 公证凭据从 `OPEN_BROWSER_NOTARY_PROFILE` 或 CI 提供的 API Key、Apple ID 变量读取。[构建校验](desktop/brand-keychain.py)
+桌面资料默认保存在 `~/.open-browser/open-browser-profile-v2/`（macOS）或 `~/.open-browser/open-browser-profile/`（Windows、Linux）。macOS 新建的桌面资料使用系统钥匙串。稳定版和开发版分别使用 `open-browser Keychain` 和 `open-browser Dev Safe`。旧版原生启动器创建的无标记资料沿用原来的模拟钥匙串模式。切换模式可能导致浏览器无法读取已保存的 Cookie。备份或迁移时请保留整个资料目录（含隐藏文件）和原钥匙串。构建机可以通过 `OPEN_BROWSER_SIGN_IDENTITY` 选择签名证书。macOS 公证凭据从 `OPEN_BROWSER_NOTARY_PROFILE` 或 CI 提供的 API Key、Apple ID 变量读取。[构建校验](desktop/brand-keychain.py)
 
 </details>
 
@@ -151,7 +153,7 @@ printf '%s\n' '{"principalId":"客户端ID","workspaceId":"工作区ID"}' | node
 
 ### 视觉操作、负载与协作
 
-本机管理员可以运行 `node cli.mjs admin.scheduler` 查看进程内执行槽、待处理数、累计等待及执行时间。每个工作区最多容纳 128 个在途请求，每个服务合计 512 个，等待执行槽的工作区轮流获得机会。同页动作按请求顺序执行。默认并发为 4；部署者可在启动服务前设置 `OPEN_BROWSER_LOW_MEMORY_MIB`。系统可用内存低于该值时减半并发，超过 1.5 倍时恢复，设为 0 使用固定并发。浏览器使用项目专属的资料，每次从本地空白标签启动。
+本机管理员可以运行 `node cli.mjs admin.scheduler` 查看进程内执行槽、待处理数、累计等待及执行时间。每个工作区最多容纳 128 个在途请求，每个服务合计 512 个，等待执行槽的工作区轮流获得机会。同页动作按请求顺序执行。默认并发为 4；部署者可在启动服务前设置 `OPEN_BROWSER_LOW_MEMORY_MIB`。系统可用内存低于该值时减半并发，超过 1.5 倍时恢复，设为 0 使用固定并发。浏览器使用项目专属的资料。恢复浏览会话不会将其他普通标签页授权给 Agent。
 
 视觉截图与空间动作的 CLI 用法见 [open-browser Skill](skills/open-browser/SKILL.md)。双节点部署、租户密钥和派发结果待核实的处理见[托管服务说明](hosted/README.md)。桌面隐私与性能实测见[评测指南](Docs/open-browser任务评测指南.md)。
 

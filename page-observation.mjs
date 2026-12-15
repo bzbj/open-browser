@@ -18,7 +18,7 @@ export function inspectDocument(options = {}) {
     const r=el.getBoundingClientRect();
     return r.right>region.x && r.left<region.x+region.width && r.bottom>region.y && r.top<region.y+region.height;
   }
-  const protectedText='script,style,noscript,input,textarea,select,[contenteditable]';
+  const protectedText='script,style,noscript,canvas,input,textarea,select,[contenteditable]';
   function* walk(root,mask) {
     const skip = mask === NodeFilter.SHOW_TEXT ? excluded + ',' + protectedText : excluded;
     const filter = node => node.nodeType === Node.ELEMENT_NODE && node.matches(skip)
@@ -107,6 +107,10 @@ export function inspectDocument(options = {}) {
       return result;
     };
     const label = el => visibleText(el, 512) || (el.getAttribute('aria-label') || '').slice(0, 512);
+    const surfaces = rows('canvas', el => {
+      const {x,y,width,height} = el.getBoundingClientRect();
+      return {label:(el.getAttribute('aria-label') || el.title || '').slice(0,160), bounds:{x,y,width,height}};
+    });
     const nodeRows = rows('.react-flow__node', el => ({
       id:(el.getAttribute('data-id') || '').slice(0,128), label:label(el), selected:el.classList.contains('selected')
     }));
@@ -122,9 +126,9 @@ export function inspectDocument(options = {}) {
     }));
     const attachments = rows('a[download]', el => ({label:label(el)}));
     const adapter = root.querySelector('.react-flow') ? 'react-flow' : messages.length ? 'chat' : 'unsupported';
-    const reason = adapter === 'unsupported' && ([...root.querySelectorAll('canvas')].some(visible)
+    const reason = adapter === 'unsupported' && (surfaces.length
       ? 'canvas_without_semantic_adapter' : 'no_supported_markup');
-    return {adapter, ...(reason && {reason}),
+    return {adapter, ...(reason && {reason}), ...(surfaces.length && {surfaces}),
       nodes:nodeRows, edges, messages, attachments, truncated};
   }
   const nodes=[],details=[];
@@ -155,7 +159,7 @@ export function inspectDocument(options = {}) {
     (locator ? ',h1,h2,h3,h4,h5,h6,[role="heading"]' : '');
   const offset=options.elementOffset===undefined?0:options.elementOffset;
   const limit=options.limit??180;
-  let seen=0,moreControls=false;
+  let seen=0,moreControls=false,hasCanvas=false;
   const candidates=[];
   let matchCount=0;
   function semanticScope(el, wanted) {
@@ -170,26 +174,40 @@ export function inspectDocument(options = {}) {
       if(!wanted || (role===wanted.role && name===wanted.name)) return {role,name};
     }
   }
-  function add(el,detail) {
+  function add(el,role,name,control=el) {
     if(locator) {
-      if(detail.role!==locator.role || detail.name!==locator.name) return;
+      // Resolve cheap mismatches before asking Chromium for layout. Still
+      // check every matching candidate so hidden duplicates stay excluded.
+      if(role!==locator.role || name!==locator.name || !visible(el) || disabled(el) || !intersects(el)) return;
       const within=semanticScope(el,locator.within);
       if(locator.within && !within) return;
       matchCount++;
-      if(candidates.length<8) candidates.push({role:detail.role,name:detail.name,...(within && {within})});
-      if(matchCount===1) {nodes.push(el);details.push(detail);}
+      if(candidates.length<8) candidates.push({role,name,...(within && {within})});
       if(matchCount===2) {nodes.length=0;details.length=0;}
-      return;
+      if(matchCount!==1) return;
+    } else {
+      if(options.name && !name.toLowerCase().includes(options.name.toLowerCase())) return;
+      if(seen++<offset) return;
+      if(nodes.length===limit) {moreControls=true;return;}
     }
-    if(options.name && !detail.name.toLowerCase().includes(options.name.toLowerCase())) return;
-    if(seen++<offset) return;
-    if(nodes.length===limit) {moreControls=true;return;}
-    nodes.push(el);details.push(detail);
+    // Read state and option lists only for controls entering the result.
+    let choices;
+    if (role === 'combobox' && el.options) {
+      choices = [];
+      for (const option of el.options) {
+        if (composedMatch(option, excluded) || option.querySelector(excluded)) continue;
+        choices.push({label:option.label.slice(0,160), value:option.value.slice(0,256)});
+        if (choices.length === 64) break;
+      }
+    }
+    nodes.push(el);
+    details.push({role,name,...stateOf(control),...(choices && {options:choices})});
   }
   for(const el of textOnly || offset===null ? [] : walk(front || document,NodeFilter.SHOW_ELEMENT)) {
     if(moreControls) break;
-    if(!el.matches(selector) || !intersects(el)) continue;
-    if (!visible(el) || disabled(el) || el.matches('input[type="hidden"]')) continue;
+    if (el.localName === 'canvas' && !locator && !options.name && visible(el) && intersects(el)) hasCanvas = true;
+    if(!el.matches(selector) || el.matches('input[type="hidden"]')) continue;
+    if(!locator && (!visible(el) || disabled(el) || !intersects(el))) continue;
     if (el instanceof HTMLLabelElement && !el.matches('[role="button"],[role="link"],[contenteditable="true"]')) {
       // Chromium dispatches the native activation through the visible label.
       // Keep the ref on the control when the control already has a target.
@@ -197,7 +215,7 @@ export function inspectDocument(options = {}) {
       if (!control || composedMatch(control,excluded) || disabled(control) || visible(control) ||
           !control.matches('input[type="checkbox"],input[type="radio"]')) continue;
       const name = visibleText(el, 160);
-      if (name) add(el,{role:'label',name,...stateOf(control)});
+      if (name) add(el,'label',name,control);
       continue;
     }
     const type = el.type || '';
@@ -207,6 +225,7 @@ export function inspectDocument(options = {}) {
     else if (el.matches('select')) role = 'combobox';
     else if (el.matches('h1,h2,h3,h4,h5,h6,[role="heading"]')) role = 'heading';
     else if (['checkbox', 'radio'].includes(type)) role = type;
+    if (locator && role !== locator.role) continue;
     let referenced = '';
     for (const id of (el.getAttribute('aria-labelledby') || '').match(/\S+/g) || []) {
       const label = el.getRootNode().getElementById(id);
@@ -217,18 +236,11 @@ export function inspectDocument(options = {}) {
     }
     const name = referenced || el.getAttribute('aria-label') ||
       Array.from(el.labels || []).filter(visible).map(label => visibleText(label, 160)).join(' ') ||
-      visibleText(el, 160) || (el.matches('input[type="submit"],input[type="button"]') && el.value) ||
+      (el.firstChild?.nodeType===Node.TEXT_NODE && !el.firstChild.nextSibling && !el.shadowRoot
+        ? (!composedMatch(el,protectedText) && el.firstChild.data.trim().slice(0,160))
+        : visibleText(el,160)) || (el.matches('input[type="submit"],input[type="button"]') && el.value) ||
       el.getAttribute('placeholder') || el.getAttribute('name') || role;
-    let choices;
-    if (role === 'combobox' && el.options) {
-      choices = [];
-      for (const option of el.options) {
-        if (composedMatch(option, excluded) || option.querySelector(excluded)) continue;
-        choices.push({label:option.label.slice(0,160), value:option.value.slice(0,256)});
-        if (choices.length === 64) break;
-      }
-    }
-    add(el,{ role, name: name.trim().slice(0,160), ...stateOf(el), ...(choices && {options:choices}) });
+    add(el,role,name.trim().slice(0,160));
   }
   const textOffset=options.textOffset===undefined?0:options.textOffset;
   const textLimit=options.textLimit??8000,padding=options.padding??0;
@@ -244,7 +256,7 @@ export function inspectDocument(options = {}) {
   const next=moreControls || more ? {elementOffset:moreControls?offset+nodes.length:null,textOffset:more?textOffset+text.length:null} : null;
   if (options.expectedNode) return nodes.length===1 && nodes[0]===options.expectedNode;
   const match=locator ? {status:matchCount===1?'unique':matchCount?'ambiguous':'missing',count:matchCount,candidates} : undefined;
-  const summary={text,details,next,origin:self.origin,textWindowInfo,foreground,...(match && {match})};
+  const summary={text,details,next,...(hasCanvas && {hasCanvas}),origin:self.origin,textWindowInfo,foreground,...(match && {match})};
   if (options.summaryOnly) return summary;
   if (options.reuseIfSame) return nodes.length === options.previousNodes.length &&
     nodes.every((node, i) => node === options.previousNodes[i]) ? summary : null;

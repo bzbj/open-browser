@@ -52,29 +52,25 @@ export class WorkspaceDownloads {
     if (!this.outputs) throw new Error('output_store_required');
   }
 
-  receive(pageId, artifact) {
+  #begin(pageId, rawUrl, suggestedName, discardFile) {
     const ws = this.workspace;
-    const url = URL.parse(artifact.url());
-    const closedOrFull = this.closed || ws.finishing || ws.mode === 'closed' || this.entries.size >= 128;
-    const allowedOrigin = url && ['http:','https:','blob:'].includes(url.protocol) && ws.origins.has(url.origin);
-    if (closedOrFull || !allowedOrigin) {
-      void discard(artifact).catch(() => {});
-      if (!closedOrFull) {
-        this.onRejected?.({
-          pageId,
-          resourceId: randomUUID(),
-          origin: url && ['http:','https:','blob:'].includes(url.protocol) ? url.origin : 'null',
-          reason: 'origin_denied',
-          filename: safeName(artifact.suggestedFilename?.() || 'download'),
-        });
-      }
+    const url = URL.parse(rawUrl);
+    const origin = url && ['http:', 'https:', 'blob:'].includes(url.protocol) ? url.origin : null;
+    const closed = this.closed || ws.finishing || ws.mode === 'closed' || this.entries.size >= 128;
+    if (closed || !origin || !(ws.origins.has(origin) || ws.downloadOrigins?.has(origin))) {
+      discardFile();
+      if (!closed) this.onRejected?.({pageId, resourceId:randomUUID(), origin:origin || 'null', reason:'origin_denied'});
       return;
     }
-    // Keep the browser download handle for every cancel/save/delete, including
-    // equal filenames.
-    const downloadId = randomUUID();
-    const filename = safeName(artifact.suggestedFilename());
-    const info = { downloadId, workspaceId:ws.id, pageId, filename, mimeType:mimeTypeFor(filename), state:'receiving' };
+    const filename = safeName(suggestedName() || 'download');
+    return {downloadId:randomUUID(), workspaceId:ws.id, pageId, filename, mimeType:mimeTypeFor(filename), state:'receiving'};
+  }
+
+  receive(pageId, artifact) {
+    const info = this.#begin(pageId, artifact.url(), () => artifact.suggestedFilename(),
+      () => void discard(artifact).catch(() => {}));
+    if (!info) return;
+    const {downloadId} = info;
     const entry = { info, artifact };
     this.entries.set(downloadId, entry);
     entry.settled = artifact.failure().then(async failure => {
@@ -88,12 +84,9 @@ export class WorkspaceDownloads {
   }
 
   receiveNative(pageId, item) {
-    const ws = this.workspace;
-    const url = URL.parse(item?.url);
-    const closedOrFull = this.closed || ws.finishing || ws.mode === 'closed' || !item || this.entries.size >= 128;
-    const allowedOrigin = url && ['http:','https:','blob:'].includes(url.protocol) && ws.origins.has(url.origin);
-    if (closedOrFull || !allowedOrigin) {
-      const nativeId = item ? String(item.id || item.guid || '') : '';
+    if (!item) return;
+    const nativeId = String(item.id || item.guid || '');
+    const info = this.#begin(pageId, item.url, () => item.suggestedFilename, () => {
       if (nativeId) {
         if (this.rejectedNativeIds.size >= 128) this.rejectedNativeIds.delete(this.rejectedNativeIds.values().next().value);
         this.rejectedNativeIds.add(nativeId);
@@ -106,21 +99,11 @@ export class WorkspaceDownloads {
         this.rejectedNativeFiles.add(item.filePath);
         void removeNativeFile(item.filePath);
       }
-      if (!closedOrFull && item) {
-        this.onRejected?.({
-          pageId,
-          resourceId: nativeId || randomUUID(),
-          origin: url && ['http:','https:','blob:'].includes(url.protocol) ? url.origin : 'null',
-          reason: 'origin_denied',
-          filename: safeName(item.suggestedFilename || 'download'),
-        });
-      }
-      return;
-    }
-    const downloadId = randomUUID();
-    const filename = safeName(item.suggestedFilename || 'download');
-    const info = { downloadId, workspaceId:ws.id, pageId, filename, mimeType:mimeTypeFor(filename), state:'receiving' };
-    const entry = { info, native:true, nativeItem:{...item, ...(item.cancel ? {cancel:item.cancel} : {})}, nativeId:String(item.id || item.guid || downloadId) };
+    });
+    if (!info) return;
+    const {downloadId} = info;
+    const entry = {info, native:true, nativeItem:{...item}, nativeId:nativeId || downloadId};
+    if (item.cancel) entry.nativeItem.cancel = item.cancel.bind(item);
     this.entries.set(downloadId, entry);
     this.nativeById ??= new Map();
     this.nativeById.set(entry.nativeId, entry);

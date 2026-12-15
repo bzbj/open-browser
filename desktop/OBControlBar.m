@@ -24,6 +24,17 @@
 }
 @end
 
+// Reserve the button's place in the stack without making the label panel interactive.
+@interface OBButtonSlot : NSView
+@property(weak) NSButton *button;
+@end
+@implementation OBButtonSlot
+- (NSSize)intrinsicContentSize {
+    NSSize size = self.button.intrinsicContentSize;
+    return NSMakeSize(ceil(size.width), ceil(size.height));
+}
+@end
+
 static BOOL IsChildOfService(pid_t pid, pid_t servicePID) {
     for (int i = 0; i < 8 && pid > 1; i++) {
         if (pid == servicePID) return YES;
@@ -55,6 +66,8 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
 
 @interface OBControlBar ()
 @property(strong) OBPanel *panel;
+@property(strong) NSArray<OBPanel *> *controls;
+@property(strong) NSArray<OBButtonSlot *> *slots;
 @property(strong) NSTextField *agent, *status;
 @property(strong) OBBarButton *button, *delivery;
 @property(strong) NSView *dot;
@@ -80,6 +93,9 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
     _panel.opaque = NO;
     _panel.backgroundColor = NSColor.clearColor;
     _panel.hasShadow = YES;
+    // Returning nil from NSView hitTest still consumes the click in this
+    // process. Let WindowServer route the entire passive surface through.
+    _panel.ignoresMouseEvents = YES;
     _panel.releasedWhenClosed = NO;
     _panel.excludedFromWindowsMenu = YES;
     _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
@@ -111,7 +127,26 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
     _delivery.bezelStyle = NSBezelStyleRounded;
     _delivery.controlSize = NSControlSizeSmall;
     _delivery.toolTip = OBLocalizedString(@"Finish this agent task and keep its open pages");
-    NSStackView *row = [NSStackView stackViewWithViews:@[_dot, _agent, _status, _button, _delivery]];
+    _slots = @[[OBButtonSlot new], [OBButtonSlot new]];
+    _slots[0].button = _button;
+    _slots[1].button = _delivery;
+    NSMutableArray *controls = [NSMutableArray array];
+    for (OBBarButton *button in @[_button, _delivery]) {
+        OBPanel *control = [[OBPanel alloc] initWithContentRect:NSMakeRect(0, 0, 90, 24)
+            styleMask:_panel.styleMask backing:NSBackingStoreBuffered defer:NO];
+        control.opaque = NO;
+        control.backgroundColor = NSColor.clearColor;
+        control.hasShadow = NO;
+        control.hidesOnDeactivate = NO;
+        control.releasedWhenClosed = NO;
+        control.excludedFromWindowsMenu = YES;
+        control.collectionBehavior = _panel.collectionBehavior;
+        control.level = _panel.level;
+        control.contentView = button;
+        [controls addObject:control];
+    }
+    _controls = [controls copy];
+    NSStackView *row = [NSStackView stackViewWithViews:@[_dot, _agent, _status, _slots[0], _slots[1]]];
     row.spacing = 8;
     row.alignment = NSLayoutAttributeCenterY;
     row.translatesAutoresizingMaskIntoConstraints = NO;
@@ -140,21 +175,45 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
            IsChildOfService(front.processIdentifier, self.servicePID) && FrontWindowMatches(front.processIdentifier, bounds);
 }
 
+- (void)hidePanels {
+    for (OBPanel *window in self.controls) {
+        if (window.parentWindow) [self.panel removeChildWindow:window];
+        [window orderOut:nil];
+    }
+    [self.panel orderOut:nil];
+}
+
+- (void)layoutButtons {
+    [self.panel.contentView layoutSubtreeIfNeeded];
+    for (NSUInteger i = 0; i < self.controls.count; i++) {
+        OBPanel *window = self.controls[i];
+        NSView *slot = self.slots[i];
+        NSRect rect = [slot convertRect:slot.bounds toView:nil];
+        rect = NSIntersectionRect(rect, self.panel.contentView.bounds);
+        if (NSIsEmptyRect(rect)) { [window orderOut:nil]; continue; }
+        NSRect frame = [self.panel convertRectToScreen:rect];
+        if (!NSEqualRects(frame, window.frame)) [window setFrame:frame display:YES];
+        if (self.panel.visible && !window.parentWindow) [self.panel addChildWindow:window ordered:NSWindowAbove];
+        if (self.panel.visible && !window.visible) [window orderFrontRegardless];
+    }
+}
+
 - (void)place {
     if (!self.bar) return;
     CGRect bounds = CGRectMake([self.bar[@"left"] doubleValue], [self.bar[@"top"] doubleValue],
                                [self.bar[@"width"] doubleValue], [self.bar[@"height"] doubleValue]);
     CGFloat viewport = MIN([self.bar[@"viewportWidth"] doubleValue], bounds.size.width);
-    if (![self frontMatches:bounds] || viewport < 150 || bounds.size.height < 120) { [self.panel orderOut:nil]; return; }
+    if (![self frontMatches:bounds] || viewport < 150 || bounds.size.height < 120) { [self hidePanels]; return; }
     CGFloat textWidth = ceil(MIN(160, self.agent.intrinsicContentSize.width) + self.status.intrinsicContentSize.width +
                              self.button.intrinsicContentSize.width + self.delivery.intrinsicContentSize.width + 66);
     CGFloat width = MIN(viewport - 12, MAX(175, textWidth));
     NSScreen *primary = NSScreen.screens.firstObject;
-    if (!primary) { [self.panel orderOut:nil]; return; }
+    if (!primary) { [self hidePanels]; return; }
     NSRect frame = NSMakeRect(round(CGRectGetMaxX(bounds) - viewport/2 - width/2),
                               round(NSMaxY(primary.frame) - CGRectGetMaxY(bounds) + 16), width, 40);
     if (!NSEqualRects(self.panel.frame, frame)) [self.panel setFrame:frame display:YES];
     if (!self.panel.visible) [self.panel orderFrontRegardless];
+    [self layoutButtons];
 }
 
 - (void)update:(NSDictionary *)bar {
@@ -172,7 +231,7 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
         self.pending = nil;
         self.button.binding = nil;
         [self.timer invalidate]; self.timer = nil;
-        [self.panel orderOut:nil];
+        [self hidePanels];
         return;
     }
     NSMutableDictionary *binding = [NSMutableDictionary dictionaryWithObject:@"desktop.bar.click" forKey:@"event"];
@@ -192,6 +251,11 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
     self.button.title = human ? OBLocalizedString(@"Return to agent") : OBLocalizedString(@"Take over");
     self.delivery.enabled = !transferring;
     self.button.enabled = !transferring && !self.pending;
+    for (NSUInteger i = 0; i < self.controls.count; i++) {
+        OBBarButton *button = (OBBarButton *)self.controls[i].contentView;
+        self.controls[i].ignoresMouseEvents = !button.enabled;
+        [self.slots[i] invalidateIntrinsicContentSize];
+    }
     NSColor *color = transferring ? NSColor.systemOrangeColor : human ? NSColor.systemGreenColor : NSColor.systemBlueColor;
     self.dot.layer.backgroundColor = color.CGColor;
     if (!self.timer) {
@@ -207,6 +271,7 @@ static NSString *Text(id value) { return [value isKindOfClass:NSString.class] ? 
     if (!binding || !button.enabled || !self.panel.visible || ![binding isEqual:button.binding]) return;
     self.pending = binding;
     button.enabled = NO;
+    button.window.ignoresMouseEvents = YES;
     self.send(binding);
     __weak typeof(self) owner = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3*NSEC_PER_SEC), dispatch_get_main_queue(), ^{

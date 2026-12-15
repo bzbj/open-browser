@@ -125,3 +125,43 @@ test('desktop bar follows the foreground tab and validates clicks against the cu
     }
   });
 });
+
+test('AppKit control bar passes non-button clicks through without taking focus', {skip:process.platform!=='darwin'}, async t=>{
+  const {execFileSync}=await import('node:child_process');
+  const dir=await mkdtemp(path.join(tmpdir(),'ob-bar-test-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const binary=path.join(dir,'bar');
+  const source=`#import "OBControlBar.m"
+int main(void) {
+ @autoreleasepool {
+  [NSApplication sharedApplication];
+  [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+  OBControlBar *bar=[[OBControlBar alloc] initWithEngineRoot:[NSURL fileURLWithPath:@"/tmp"] servicePID:0 send:^(NSDictionary *info){abort();}];
+  NSCAssert(bar.panel.ignoresMouseEvents, @"bar must not intercept page input");
+  NSCAssert(!bar.panel.visible, @"never present this test window");
+  for (NSString *mode in @[@"agent",@"human",@"transferring"]) {
+    [bar update:@{@"mode":mode,@"workspaceId":@"w",@"pageId":@"p",@"controlGeneration":@"g",@"windowId":@1,
+      @"left":@0,@"top":@0,@"width":@1000,@"height":@600,@"viewportWidth":@900}];
+    [bar.panel setFrame:NSMakeRect(-4000,-4000,420,40) display:NO];
+    [bar.panel.contentView layoutSubtreeIfNeeded];
+    [bar layoutButtons];
+    NSCAssert(!NSIntersectsRect(bar.button.window.frame,bar.delivery.window.frame), @"buttons never overlap");
+    for(NSButton *button in @[bar.button,bar.delivery]){
+      NSCAssert(button.window!=bar.panel && button.window!=nil, @"separate input windows");
+      NSCAssert(NSContainsRect(bar.panel.frame,button.window.frame),@"buttons stay in bounds");
+      NSCAssert(NSWidth(button.window.frame)>5 && NSHeight(button.window.frame)>5,@"positive click area");
+      NSCAssert(!button.window.visible && !button.window.canBecomeKeyWindow, @"no focus theft");
+      NSCAssert(button.window.ignoresMouseEvents==!button.enabled,@"only active buttons accept input");
+    }
+    NSCAssert(bar.button.window!=bar.delivery.window,@"no click interception in the gap");
+  }
+  [bar stop];
+  NSLog(@"PASS AppKit pass-through and button windows");
+ }
+ return 0;
+}
+`;
+  execFileSync('clang',['-fobjc-arc','-fblocks','-Idesktop','-framework','Cocoa','-framework','QuartzCore',
+    '-x','objective-c','-','-o',binary],{input:source});
+  execFileSync(binary,{timeout:15000,stdio:'pipe'});
+});

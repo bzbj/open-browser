@@ -6,7 +6,7 @@ import { copyApplication, fileSha256, root } from './package-assets.mjs';
 import { engineExecutable } from '../runtime.mjs';
 import { signBundle, signingIdentity, verifyUpgrade } from './sign.mjs';
 import { isDevelopmentBuild } from '../build-profile.mjs';
-import { chromiumVersion } from '../chromium-metadata.mjs';
+import { chromiumBuild } from '../chromium-metadata.mjs';
 
 const archOption = process.argv.findIndex(value => value === '--arch');
 const requestedArch = archOption >= 0 ? process.argv[archOption + 1] : process.env.OPEN_BROWSER_TARGET_ARCH || process.arch;
@@ -92,7 +92,7 @@ try {
   execFileSync('python3', [path.join(root, 'desktop/brand-keychain.py'), browserBundle], { stdio: 'inherit' });
   execFileSync('python3', [path.join(root, 'desktop/brand-macos-icons.py'), browserBundle], { stdio: 'inherit' });
   signBundle(browserBundle, identity, true);
-  const manifest = 'engine-' + chromiumVersion + '-' + process.platform + '-' + requestedArch + '.json';
+  const {manifest} = chromiumBuild(process.platform, requestedArch);
   await writeFile(path.join(engine, manifest), JSON.stringify({ executable: path.relative(engine, binary), profileVersion: 2 }) + '\n');
   signBundle(bundle, identity);
 const outputName = isDevelopmentBuild ? 'open-browser-dev.app' : requestedArch === 'arm64' ? 'open-browser.app' : 'open-browser-x64.app';

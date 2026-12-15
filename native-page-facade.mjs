@@ -97,6 +97,16 @@ export class NativePageFacade extends EventEmitter {
     if (!this._frameFacades?.length) frames.push(new NativeDynamicFrameFacade(this));
     return frames;
   }
+  async inputGuardFrames() {
+    // The startup guard lives in each document's default world. Runtime.enable
+    // enumerates existing worlds and reports additions without a frame-tree poll.
+    const page = this.nativePage;
+    await page.enableRuntimeEvents();
+    return Array.from(page.documentContexts.values(), uniqueContextId => ({
+      isDetached: () => this.isClosed(),
+      evaluate: (fn, arg) => page.evaluate(expressionFor(fn, arg), {uniqueContextId, awaitPromise:true}),
+    }));
+  }
   updateFrame(frameId, url) {
     this._frameFacades ??= [];
     let frame = this._frameFacades.find(item => item.frameId === frameId);

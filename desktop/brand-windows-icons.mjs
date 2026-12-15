@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { Data, Resource, NtExecutable, NtExecutableResource } from 'resedit';
 
-// The pinned CFT build carries the Explorer icon in the executable and the
+// The pinned Chromium build carries the Explorer icon in the executable and the
 // native window icon in chrome.dll. Both files in this distribution are unsigned.
 const iconFile = new URL('./icons/open-browser.ico', import.meta.url);
 

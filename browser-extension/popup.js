@@ -1,3 +1,4 @@
+import { popupTarget } from './popup-target.js';
 import { errorLabel, phases } from './phase-labels.js';
 
 const { t } = globalThis.openBrowserI18n;
@@ -60,7 +61,7 @@ function authorizeTab(bindOnApproval) {
     clearToken();
     const {id:targetId, origin} = ordinaryTarget;
     const reply = await call('offerCurrentTab',{workspaceId:el('adopt-task').value, tabId:popupTabId,
-      targetId, origin, bindOnApproval, resumeOnRestart:el('resume-tab').checked, accountAlias:el('adopt-alias').value.trim()});
+      targetId, origin, bindOnApproval});
     if (bindOnApproval && reply.pageId) {
       notify(t("This tab is now assigned to the selected task."));
       return;
@@ -76,7 +77,7 @@ el('adopt-manual').onclick = () => authorizeTab(false);
 
 let deliveryKey = '', finishId;
 function renderDelivery(w) {
-  const originLabels = {resource:t("Load static resources"),navigation:t("Allow navigation and page actions")};
+  const originLabels = {download:t("Allow downloads only"),resource:t("Load static resources"),navigation:t("Allow navigation and page actions")};
   const blocks = (w.blockedOrigins || []).filter(item => originLabels[item.scope]);
   el('blocked').replaceChildren(...blocks.map(item => {
     const button = document.createElement('button');
@@ -159,7 +160,7 @@ function render(w) {
     return;
   }
   const sync = page.lastSyncedAt ? t("Last synced {0}", new Date(page.lastSyncedAt).toLocaleTimeString(globalThis.openBrowserI18n.locale)) : '';
-  el('page-details').textContent = [page.origin, w.accountAlias, page.syncState === 'sync_pending' ? t("Syncing") : sync].filter(Boolean).join(' · ');
+  el('page-details').textContent = [page.origin, page.syncState === 'sync_pending' ? t("Syncing") : sync].filter(Boolean).join(' · ');
   el('control').textContent = w.unlockPending ? t("Retry takeover") : w.mode === 'human' ? t("Return to agent") : w.scope === 'single_tab' ? t("Take over this tab") : t("Take over workspace");
   el('control').disabled = busy || (w.mode === 'transferring' && !w.unlockPending) || (!selectedTab && w.mode !== 'human');
   el('uploads').hidden = w.mode!=='agent' || !selectedTab;
@@ -172,30 +173,14 @@ async function sync() {
   refreshing = true;
   const serial = revision;
   try {
-    if (Number.isInteger(popupTabId)) {
-      const key = 'tab:' + popupTabId;
-      const mapping = (await chrome.storage.session.get(key))[key];
-      if (!contextTab && mapping) {
+    if (!contextTab && Number.isInteger(popupTabId)) {
+      const mapping = await popupTarget(chrome.storage.session, popupTabId);
+      if (serial !== revision) return;
+      if (mapping) {
         contextTab = true;
         selected = mapping.workspaceId;
         selectedTab = mapping.pageId;
         clearToken();
-      }
-      if (!contextTab) {
-        // The durable page index is written before the action badge record. A
-        // popup reload can therefore observe the index during that short
-        // window. Use it to keep the selected tab in its workspace instead of
-        // showing the ordinary-tab adoption screen.
-        const slots = await chrome.storage.session.get(null);
-        const indexed = Object.entries(slots).find(([name, value]) =>
-          name.startsWith('page:') && value?.tabId === popupTabId);
-        if (indexed) {
-          const [, workspaceId, pageId] = indexed[0].split(':');
-          contextTab = true;
-          selected = workspaceId;
-          selectedTab = pageId;
-          clearToken();
-        }
       }
     }
     el('adoption').hidden = true;

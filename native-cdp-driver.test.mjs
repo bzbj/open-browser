@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { NativePageFacade } from './native-page-facade.mjs';
 import { createNativeTargetManager } from './native-cdp-driver.mjs';
 
 class FakeTransport {
@@ -27,7 +28,10 @@ class FakeTransport {
       case 'Runtime.callFunctionOn': return {result: {value: true}};
       case 'Runtime.releaseObject': return {};
       case 'Runtime.evaluate': return {result: {value: this.text.includes('Ready')}};
+      case 'Runtime.enable': return {};
       case 'Page.navigate': return {frameId: 'frame-1'};
+      case 'Emulation.setFocusEmulationEnabled':
+      case 'DOM.focus':
       case 'Input.dispatchMouseEvent':
       case 'Input.dispatchKeyEvent': return {};
       case 'Target.detachFromTarget':
@@ -36,6 +40,32 @@ class FakeTransport {
     }
   }
 }
+
+test('input transitions visit exactly the live default worlds after context churn', async () => {
+  const transport = new FakeTransport();
+  const manager = createNativeTargetManager(transport);
+  const page = await manager.attach('page-1');
+  const facade = new NativePageFacade(page);
+  const send = (method, params, sessionId = page.sessionId) => manager.handleEvent({method, params, sessionId});
+  for (let mask = 0; mask < 64; mask++) {
+    send('Runtime.executionContextsCleared', {});
+    const expected = [];
+    for (let id = 1; id <= 3; id++) {
+      const uniqueId = String(mask) + '-' + id;
+      const isDefault = Boolean(mask & (1 << (id - 1)));
+      send('Runtime.executionContextCreated', {context:{id, uniqueId, auxData:{isDefault}}});
+      send('Runtime.executionContextDestroyed', {executionContextId:id}, 'other-session');
+      if (mask & (1 << (id + 2))) send('Runtime.executionContextDestroyed', {executionContextId:id});
+      else if (isDefault) expected.push(uniqueId);
+    }
+    const start = transport.calls.length;
+    for (const frame of await facade.inputGuardFrames()) await frame.evaluate(() => true);
+    const calls = transport.calls.slice(start).filter(c => c.method === 'Runtime.evaluate');
+    assert.deepEqual(calls.map(c => c.params.uniqueContextId), expected);
+  }
+  assert.equal(transport.calls.filter(c => c.method === 'Runtime.enable').length, 1);
+  await manager.detach(page);
+});
 
 test('native target manager discovers, attaches and detaches page targets', async () => {
   const transport = new FakeTransport();
@@ -170,4 +200,118 @@ test('native page click preserves obstruction diagnostics when the target change
     });
     return true;
   });
+});
+
+test('a click waits for delayed mouse release acknowledgement or a real dialog', async () => {
+  const transport = new FakeTransport();
+  const page = await createNativeTargetManager(transport).attach('page-1');
+  const send = transport.send.bind(transport);
+  transport.send = async (method, params, sessionId) => {
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+      await new Promise(resolve => setTimeout(resolve, 275));
+      throw new Error('Mouse release failed');
+    }
+    return send(method, params, sessionId);
+  };
+  await assert.rejects(page.click(12), /Mouse release failed/);
+});
+
+test('a click queues the press behind a compositor-buffered move and awaits release', async () => {
+  const transport = new FakeTransport();
+  const page = await createNativeTargetManager(transport).attach('page-1');
+  const send = transport.send.bind(transport);
+  // The first gesture establishes the pointer on the new document.
+  await page.click(12);
+  let flushMove, timer;
+  const order = [];
+  transport.send = async (method, params, sessionId) => {
+    if (method === 'Input.dispatchMouseEvent') {
+      order.push(params.type);
+      if (params.type === 'mouseMoved') return new Promise((resolve, reject) => {
+        flushMove = resolve;
+        timer = setTimeout(() => reject(new Error('Move requires an input flush')), 100);
+      });
+      if (params.type === 'mousePressed') {
+        clearTimeout(timer);
+        flushMove();
+      }
+    }
+    return send(method, params, sessionId);
+  };
+  await page.click(12);
+  assert.deepEqual(order, ['mouseMoved', 'mousePressed', 'mouseReleased']);
+});
+
+test('the first press in each document waits for its initial pointer move', async () => {
+  const transport = new FakeTransport();
+  const page = await createNativeTargetManager(transport).attach('page-1');
+  const send = transport.send.bind(transport);
+  let releaseMove, moved;
+  transport.send = async (method, params, sessionId) => {
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseMoved') {
+      await new Promise(resolve => { releaseMove = resolve; moved(); });
+    }
+    return send(method, params, sessionId);
+  };
+  for (let index = 0; index < 2; index++) {
+    const moveStarted = new Promise(resolve => { moved = resolve; });
+    const click = page.click(12);
+    await moveStarted;
+    const presses = transport.calls.filter(call => call.params.type === 'mousePressed');
+    assert.equal(presses.length, index);
+    releaseMove();
+    await click;
+    page.invalidateExecutionContext();
+  }
+});
+
+test('a targeted keypress focuses the control without creating pointer events', async () => {
+  const transport = new FakeTransport();
+  const page = await createNativeTargetManager(transport).attach('page-1');
+  await page.press(7, 'Enter');
+  const commands = transport.calls.filter(call => call.method === 'DOM.focus' || call.method.startsWith('Input.'));
+  assert.deepEqual(commands.map(call => call.params.type || call.method), ['DOM.focus', 'keyDown', 'keyUp']);
+  assert.equal(commands[0].params.backendNodeId, 7);
+  assert.equal(commands[1].params.windowsVirtualKeyCode, 13);
+  assert.equal(commands[1].params.text, '\r');
+  assert.deepEqual(transport.calls.filter(call => call.method === 'Emulation.setFocusEmulationEnabled')
+    .map(call => call.params.enabled), [true, false]);
+});
+
+test('a delayed keydown failure still releases the key before restoring focus', async () => {
+  const transport = new FakeTransport();
+  const page = await createNativeTargetManager(transport).attach('page-1');
+  const send = transport.send.bind(transport);
+  transport.send = async (method, params, sessionId) => {
+    const result = await send(method, params, sessionId);
+    if (params.type === 'keyDown') throw new Error('keydown acknowledgement lost');
+    return result;
+  };
+  await assert.rejects(page.press(7, 'Enter'), /acknowledgement lost/);
+  assert.deepEqual(transport.calls.slice(-3).map(call => call.params.type ?? call.params.enabled),
+    ['keyDown', 'keyUp', false]);
+});
+
+test('a focused document still arms and verifies real keys without toggling emulation', async () => {
+  const transport = new FakeTransport();
+  const page = await createNativeTargetManager(transport).attach('page-1');
+  const trace = [];
+  await page.press(7, 'Enter', {
+    async focus(key) { trace.push(key); },
+    async finish() { trace.push('finish'); return true; },
+  }, {focused:true});
+  assert.deepEqual(trace, ['Enter','finish']);
+  assert.deepEqual(transport.calls.filter(call => call.method.startsWith('Emulation.') || call.method.startsWith('Input.'))
+    .map(call => call.params.type), ['keyDown','keyUp']);
+});
+
+test('a tab losing focus during key preparation falls back before dispatch', async () => {
+  const transport = new FakeTransport();
+  const page = await createNativeTargetManager(transport).attach('page-1');
+  const target = {async focus() { return {focused:false}; }, async finish() { return true; }};
+  await page.press(7, 'Enter', target, {focused:true});
+  assert.deepEqual(transport.calls.filter(call => call.method.startsWith('Emulation.') || call.method.startsWith('Input.'))
+    .map(call => call.params.type ?? call.params.enabled), [true, 'keyDown', 'keyUp', false]);
+  target.finish = async () => false;
+  await assert.rejects(page.press(7, 'Enter', target), {code:'target_not_actionable'});
 });

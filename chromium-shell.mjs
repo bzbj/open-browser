@@ -1,13 +1,10 @@
-import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { isDevelopmentBuild } from './build-profile.mjs';
-import { persistentEngineExecutable, persistentExtensionDir, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
+import { persistentEngineExecutable, persistentExtensionDir, persistentExtensions, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
 import { launchNativeBrowser, createNativeBrowserSurface } from './native-browser-host.mjs';
 import { stateDir } from './paths.mjs';
 
 const extensionId = 'ehmdmliolflappfnmopemgojhbiilmpl';
-const extensionDir = fileURLToPath(new URL('./browser-extension', import.meta.url));
-const cockpitUrl = `chrome-extension://${extensionId}/newtab.html`;
 
 /**
  * Compatibility name retained for embedders that used the desktop shell
@@ -21,7 +18,7 @@ export async function launchChromiumShell({profileDir = persistentProfile, headl
     executablePath: customEngine || await persistentEngineExecutable(),
     userDataDir: profileDir,
     headless,
-    args: ['--load-extension=' + (extensionDir || persistentExtensionDir), '--window-size=1240,860',
+    args: ['--load-extension=' + persistentExtensions, '--window-size=1240,860',
       ...(restoreSession ? ['--restore-last-session'] : []),
       ...(process.platform === 'linux' ? ['--class=open-browser', '--name=open-browser'] : []),
       ...(netLogPath ? ['--log-net-log=' + netLogPath, '--net-log-capture-mode=Default'] : [])],
@@ -40,15 +37,6 @@ export async function launchChromiumShell({profileDir = persistentProfile, headl
   const workerDeadline = Date.now() + 5000;
   while (!context.serviceWorkers().some(worker => worker.url() === workerUrl) && Date.now() < workerDeadline)
     await new Promise(resolve => setTimeout(resolve, 25));
-  const route = async page => {
-    if (!['chrome://newtab/', 'chrome://newtab', 'chrome://new-tab-page/'].includes(page.url())) return;
-    await page.goto(cockpitUrl).catch(() => {});
-  };
-  context.on('page', page => { void route(page); });
-  // The initial target is published before the extension route is installed.
-  // Awaiting this first navigation prevents callers from observing Chromium's
-  // native new-tab page while the cockpit is still being attached.
-  await Promise.all(context.pages().map(route));
   const closeContext = context.close.bind(context);
   context.close = async () => { await closeContext(); await host.close(); };
   return context;

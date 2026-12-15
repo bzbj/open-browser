@@ -9,7 +9,7 @@ globalThis.openBrowserSetLocale = async settings => {
   globalThis.openBrowserI18n.setLocale(settings.locale);
   await chrome.storage.session.set({ interfaceLanguage: settings });
   await chrome.action.setTitle({ title: t('Open Browser Workspace') });
-  await chrome.contextMenus.update('workspace-panel', { title: t('Workspace panel') }).catch(() => {});
+  await syncMenus();
   if (changed) {
     markFrontTabChanged();
     const slots = await chrome.storage.session.get(null);
@@ -23,7 +23,7 @@ globalThis.openBrowserSetLocale = async settings => {
 const localeReady = chrome.storage.session.get('interfaceLanguage').then(({interfaceLanguage}) => {
   if (interfaceLanguage) globalThis.openBrowserI18n.setLocale(interfaceLanguage.locale);
 });
-globalThis.openBrowserGroupVersion = 16;
+globalThis.openBrowserGroupVersion = 17;
 
 const groupsInProgress = new Map();
 
@@ -231,8 +231,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   const source = sender.url?.split('#')[0];
   const popup = source === chrome.runtime.getURL('popup.html');
   const newtab = source === chrome.runtime.getURL('newtab.html');
+  // Only the allowlisted new-tab provider can embed the console. Framed
+  // messages use the limited console methods and can never request a handoff.
   if (sender.id !== chrome.runtime.id || (!popup && !newtab) ||
-      (sender.frameId !== undefined && sender.frameId !== 0)) return false;
+      (popup && sender.frameId !== undefined && sender.frameId !== 0)) return false;
   const allowed = newtab ? newtabMethods : methods;
   if (!allowed.has(message?.method) || !message.params || typeof message.params !== 'object' || Array.isArray(message.params)) {
     respond({ error: 'invalid_request' });
@@ -242,13 +244,21 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (message.method === 'setInterfaceLanguage')
       return forWorkspace('interfaceLanguage', () => hostRequest(message.method, {preference:message.params.preference}));
     if (message.method !== 'offerCurrentTab') return hostRequest(message.method, message.params);
-    const {tabId, targetId, origin, workspaceId, accountAlias} = message.params;
-    const [active] = await chrome.tabs.query({active:true,lastFocusedWindow:true});
-    if (active?.id !== tabId || !Number.isInteger(tabId)) throw Error('adoption_page_changed');
+    const {tabId, targetId, origin, workspaceId} = message.params;
+    if (!Number.isInteger(tabId)) throw Error('adoption_page_changed');
+    const key = sender.tab && menuKey(sender.tab.id);
+    const selection = key && (await chrome.storage.session.get(key))[key];
+    if (selection) {
+      if (selection.tabId !== tabId || selection.targetId !== targetId || selection.origin !== origin ||
+          sender.url !== chrome.runtime.getURL('popup.html') + '#tab-' + tabId) throw Error('adoption_page_changed');
+    } else {
+      const [active] = await chrome.tabs.query({active:true,lastFocusedWindow:true});
+      if (active?.id !== tabId) throw Error('adoption_page_changed');
+    }
     const target = (await chrome.debugger.getTargets()).find(t => t.type === 'page' && t.tabId === tabId);
     if (!target || target.id !== targetId || new URL(target.url).origin !== origin)
       throw Error('adoption_page_changed');
-    return hostRequest('offerCurrentTab', {workspaceId, targetId, origin, accountAlias, resumeOnRestart:message.params.resumeOnRestart === true, bindOnApproval:message.params.bindOnApproval === true});
+    return hostRequest('offerCurrentTab', {workspaceId, targetId, origin, bindOnApproval:message.params.bindOnApproval === true});
   };
   dispatch().then(result => respond({ result }), error => respond({ error: error.message }));
   return true;

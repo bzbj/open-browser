@@ -1,18 +1,16 @@
 import { t } from '../i18n.mjs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { copyApplication, fileSha256, root } from './package-assets.mjs';
-import { chromiumVersion, chromiumRevision } from '../chromium-metadata.mjs';
+import { chromiumBuild } from '../chromium-metadata.mjs';
 
 const platforms = {
-  'linux-x64': { chrome: 'linux64', executable: 'chrome', node: 'linux-x64.tar.xz',
-    nodeHash: 'cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8',
-    chromeHash: '370601106c1b5619aae5f06f7a3fdc60836486135934779461e2a208d777f596' },
-  'win32-x64': { chrome: 'win64', executable: 'chrome.exe', node: 'win-x64.zip',
-    nodeHash: '4a191082e9706866830379d577d2cc8a50c776fcd9436a8d061b063ed0d9a0e3',
-    chromeHash: '3e2514fddb71f6727e2079369e03a6a4e105adcb28f05a6bfd875b782bddc431' },
+  'linux-x64': { node: 'linux-x64.tar.xz',
+    nodeHash: 'cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8' },
+  'win32-x64': { node: 'win-x64.zip',
+    nodeHash: '4a191082e9706866830379d577d2cc8a50c776fcd9436a8d061b063ed0d9a0e3' },
 };
 const platform = process.argv[2] || process.platform + '-' + process.arch;
 const spec = platforms[platform];
@@ -38,8 +36,8 @@ async function cached(name, url, sum) {
 }
 const nodeName = 'node-v' + nodeVersion + '-' + spec.node;
 const nodeArchive = await cached(nodeName, 'https://nodejs.org/dist/v' + nodeVersion + '/' + nodeName, spec.nodeHash);
-const chromeArchive = await cached('chrome-' + spec.chrome + '-' + chromiumVersion + '.zip',
-  'https://storage.googleapis.com/chrome-for-testing-public/' + chromiumVersion + '/' + spec.chrome + '/chrome-' + spec.chrome + '.zip', spec.chromeHash);
+const chromium = chromiumBuild(...platform.split('-'));
+const chromiumArchive = await cached(chromium.archive, chromium.url, chromium.sha256);
 const staging = await mkdtemp(path.join(output, '.open-browser-portable-'));
 const folder = 'open-browser-' + platform;
 const bundle = path.join(staging, folder), app = path.join(bundle, 'app'), node = path.join(bundle, 'node');
@@ -56,21 +54,27 @@ try {
     execFileSync('tar', ['-xf', nodeArchive, '-C', node, '--strip-components', '1', prefix + '/bin/node', prefix + '/LICENSE']);
   }
   const engine = path.join(app, '.open-browser', 'engine');
-  const build = 'chromium-' + chromiumRevision;
-  await mkdir(path.join(engine, build), { recursive: true });
-  pythonArchive('extract', chromeArchive, path.join(engine, build));
-  const executable = [build, 'chrome-' + spec.chrome, spec.executable].join('/');
-  await writeFile(path.join(engine, 'engine-' + chromiumVersion + '-' + platform + '.json'), JSON.stringify({ executable, profileVersion: 2 }) + '\n');
+  await mkdir(engine, { recursive: true });
+  pythonArchive('extract', chromiumArchive, engine);
+  await rename(path.join(engine, chromium.root), path.join(engine, chromium.directory));
+  const executable = [chromium.directory, chromium.executable].join('/');
+  await access(path.join(engine, executable));
+  await writeFile(path.join(engine, chromium.manifest), JSON.stringify({ executable, profileVersion: 2 }) + '\n');
   if (windows) {
     const { brandWindowsIcons } = await import('./brand-windows-icons.mjs');
-    await brandWindowsIcons(path.dirname(path.join(engine, executable)));
+    const staged = path.join(engine, chromium.directory);
+    // The upstream snapshot includes a separate test runner and installer.
+    // A portable build launches chrome.exe directly.
+    for (const name of ['interactive_ui_tests.exe', 'setup.exe'])
+      await rm(path.join(staged, name), { force: true });
+    await brandWindowsIcons(staged);
     await copyFile(path.join(root, 'desktop/icons/open-browser.ico'), path.join(bundle, 'open-browser.ico'));
     await copyFile(path.join(root, 'desktop/create-shortcut.ps1'), path.join(bundle, 'create-shortcut.ps1'));
     await writeFile(path.join(bundle, 'open-browser.cmd'), '@echo off\r\nset "OPEN_BROWSER_NATIVE_CDP=1"\r\nset "OPEN_BROWSER_NATIVE_LIFECYCLE=1"\r\n"%~dp0node\\node.exe" "%~dp0app\\service.mjs" --chromium %*\r\n');
   } else {
     await copyFile(path.join(root, 'desktop/install-menu-entry.mjs'), path.join(bundle, 'install-menu-entry.mjs'));
     await copyFile(path.join(app, 'browser-extension/icons/open-browser-48.png'),
-      path.join(engine, build, 'chrome-' + spec.chrome, 'product_logo_48.png'));
+      path.join(engine, chromium.directory, 'product_logo_48.png'));
     const launcher = path.join(bundle, 'open-browser');
     await writeFile(launcher, '#!/bin/sh\nset -eu\nbase=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n: "${OPEN_BROWSER_NATIVE_CDP:=1}"\n: "${OPEN_BROWSER_NATIVE_LIFECYCLE:=1}"\nexport OPEN_BROWSER_NATIVE_CDP OPEN_BROWSER_NATIVE_LIFECYCLE\nexec "$base/node/bin/node" "$base/app/service.mjs" --chromium "$@"\n');
     await chmod(launcher, 0o755);

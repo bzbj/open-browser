@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Apply the macOS Keychain service-name source patch to a staged CfT 159 app.
+"""Apply the macOS Keychain service-name source patch to a staged Chromium app.
 
 The matching upstream source edit is in patches/chromium-macos-keychain-service.patch.
-Digests are from the official chrome-for-testing-public/159.0.8154.6/mac-{arm64,x64}
+Digests are from the official chromium-browser-snapshots/{Mac_Arm,Mac}/1770805
 archives. The input and output digests cover the complete, pre-codesign framework.
 """
 import argparse
@@ -15,9 +15,9 @@ import stat
 import struct
 from tempfile import NamedTemporaryFile
 
-VERSION = '159.0.8154.6'
-REVISION = '98a2592026af8d673b9fa83b626ac68bdf4ae78a'
-FRAMEWORK = 'Google Chrome for Testing Framework'
+VERSION = '161.0.8217.0'
+REVISION = '9e1c716984a430f19d25b9f7ba02dc99d01f1a30'
+FRAMEWORK = 'Chromium Framework'
 SOURCE = b'Chromium Safe Storage'
 DEV = os.environ.get('OPEN_BROWSER_BUILD_PROFILE', '').strip().lower() == 'dev'
 STABLE_PRODUCT = b'open-browser Keychain'
@@ -25,10 +25,10 @@ PRODUCT = b'open-browser Dev Safe' if DEV else STABLE_PRODUCT
 EXPECTED_BUNDLE = 'local.open-browser-dev.chromium' if DEV else 'local.open-browser.chromium'
 # Mach CPU type -> offset in __TEXT,__const, input hash, branded hash.
 RELEASE = {
-    0x0100000C: (225772584, 'a0a2e8854ce90268f5d9b32210cf53fc0709f4b798b3c3a96964ba3ebce4bc4b',
-                 'c9a9477055677cf37ee0872c6c0077a562dfefb7f5315832c1f022aa75a7bc33'),
-    0x01000007: (246160880, 'cdc858707b7fbf3144528c2c2ee4bd7a2d9a107b7964b6069faf84ac0b0ed894',
-                 '1ac99579ee9459c917d8463140dc3f44cde520e4357bf058584f51b783675ef9'),
+    0x0100000C: (260038460, '29aa646f0677f8df8af7472437973e9c7e991886416a1d11536f45997fd2f168',
+                 '54c8d2780195a49045658c90780b16d9d9e51d4f62731902d9a57ec271e1f5b5'),
+    0x01000007: (304090624, '431bd05f134f42ed27acee0020cfaa6bbecf493784a606c9cc0fe0b82090fe84',
+                 'a024d08ed75419f8ebffce760f209945107e0795e18ef5cb8613b61ccffe172b'),
 }
 
 

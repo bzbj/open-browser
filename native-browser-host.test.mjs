@@ -2,7 +2,19 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { createNativeBrowserSurface, launchNativeBrowser, NativeBrowserContext } from './native-browser-host.mjs';
+import { createNativeBrowserSurface, launchNativeBrowser, NativeBrowserContext, nativeStartupTimeout } from './native-browser-host.mjs';
+
+test('only translated Intel launches get the cold-start allowance and explicit budgets always win', () => {
+  for (const platform of ['darwin','linux','win32']) for (const arch of ['arm64','x64']) {
+    for (const model of ['Apple M5 Pro','Intel Core','']) {
+      const intelMac = platform === 'darwin' && arch === 'x64';
+      const expected = intelMac ? (model === 'Apple M5 Pro' ? 150_000 : 90_000) : 15_000;
+      assert.equal(nativeStartupTimeout(undefined, platform, arch, model), expected);
+      for (const budget of [1,750,15_000,90_000])
+        assert.equal(nativeStartupTimeout(budget, platform, arch, model), budget);
+    }
+  }
+});
 
 test('native browser host starts Chromium and owns target lifecycle through CDP', async () => {
   const host = await launchNativeBrowser({headless:true});
@@ -23,6 +35,30 @@ test('native browser host starts Chromium and owns target lifecycle through CDP'
     await host.close();
   }
   assert.equal(host.closed, true);
+});
+
+test('newPage waits for the first navigation listeners even when the target was indexed early', async () => {
+  const connection = new EventEmitter();
+  const ready = Promise.withResolvers(), pending = Promise.withResolvers();
+  const targetInfo = {targetId:'first', type:'page', url:'about:blank'};
+  const native = Object.assign(new EventEmitter(), {
+    targetId:targetInfo.targetId, targetInfo, enablePageEvents:async()=>{},
+    async send(method) {
+      if (method === 'Network.enable') { pending.resolve(); await ready.promise; }
+    },
+  });
+  const context = new NativeBrowserContext({
+    connection, targets:{attach:async()=>native}, createTarget:async()=>native,
+  }, {isDefault:true});
+  connection.emit('event',{method:'Target.targetCreated',params:{targetInfo}});
+  await pending.promise;
+  let returned=false;
+  const created=context.newPage().then(page=>{ returned=true; return page; });
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(returned,false);
+  ready.resolve();
+  assert.equal(await created,context.pages()[0]);
+  await context.close();
 });
 
 test('temporary CDP sessions detach without closing the page session', async () => {
@@ -89,3 +125,91 @@ test('NativeBrowserContext initialize tolerates a deferred restored tab whose Pa
   await context.close();
 });
 
+
+test('macOS desktop keeps a new profile on the system Keychain and does not switch unmarked native profiles', {skip:process.platform!=='darwin'},async t=>{
+  const {mkdtemp,rm,writeFile,readFile,mkdir}=await import('node:fs/promises');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const dir=await mkdtemp(join(tmpdir(),'ob-storage-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const env={...process.env,OPEN_BROWSER_STATE_DIR:dir,OPEN_BROWSER_BUILD_PROFILE:'dev',OPEN_BROWSER_PROFILE:'default'};
+  const setup=()=>execFileSync(process.execPath,['--input-type=module','-e',
+    `import {preparePersistentProfile,persistentProfile} from '${new URL('./native-browser-config.mjs',import.meta.url)}';
+     await preparePersistentProfile();console.log(persistentProfile)`],{env,encoding:'utf8'}).trim();
+  const script=join(dir,'launch'),log=join(dir,'args');
+  await writeFile(script,'#!/bin/sh\nprintf "%s\\n" "$@" > "'+log+'"\nexit 7\n',{mode:0o700});
+  async function check(profile,mock) {
+    await assert.rejects(launchNativeBrowser({userDataDir:profile,executablePath:script}),{code:'browser_start_failed'});
+    const args=(await readFile(log,'utf8')).split('\n');
+    assert.equal(args.includes('--use-mock-keychain'),mock);
+    assert.equal(args.includes('--password-store=basic'),mock);
+  }
+  const profile=setup();
+  await check(profile,false);
+  await check(setup(),false);
+  await writeFile(join(profile,'.open-browser-keychain'),'unrecognized');
+  await assert.rejects(launchNativeBrowser({userDataDir:profile,executablePath:script}),/Invalid Open Browser keychain mode/);
+  await rm(profile,{recursive:true});
+  await mkdir(join(profile,'Default'),{recursive:true});
+  await writeFile(join(profile,'Default','Preferences'),'{}');
+  await check(setup(),true);
+});
+
+test('only a fresh temporary profile can retry a transient early exit once',{skip:process.platform==='win32'},async t=>{
+  const {launchNativeBrowser}=await import('./native-browser-host.mjs');
+  const {mkdtemp,readFile,writeFile,rm}=await import('node:fs/promises');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const dir=await mkdtemp(join(tmpdir(),'open-browser-test-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const log=join(dir,'attempts'),script=join(dir,'exit');
+  await writeFile(script,'#!/bin/sh\necho "$1" >> "'+log+'"\nexit 7\n',{mode:0o700});
+  for(const userDataDir of [undefined,dir]){
+    await writeFile(log,'');
+    await assert.rejects(launchNativeBrowser({userDataDir,executablePath:script,timeoutMs:2000}),{code:'browser_start_failed'});
+    const attempts=(await readFile(log,'utf8')).trim().split('\n');
+    assert.equal(attempts.length,userDataDir?1:2);
+    assert.equal(new Set(attempts).size,attempts.length);
+  }
+});
+
+test('browser connection diagnostics are opt-in and distinguish an external host from project CDP', async t=>{
+  const {BrowserService}=await import('./engine-service.mjs');
+  const browser=await launchNativeBrowser({headless:true});
+  const {browser:surface}=await createNativeBrowserSurface(browser);
+  const service=new BrowserService(surface);
+  t.after(async()=>{await service.shutdown();await browser.close()});
+  const caps=probeBrowser=>service.call('capabilities',{probeBrowser},'diagnostic');
+  assert.equal((await caps(false)).connection,undefined);
+  const {connection}=await caps(true);
+  assert.equal(connection.service,'ready');
+  assert.equal(connection.browser,'ready');
+  assert.match(connection.engineVersion,/^\d+\./);
+  assert.equal(connection.externalCUA,'unverified');
+  await browser.close();
+  assert.equal((await caps(true)).connection.browser,'unavailable');
+});
+
+test('background page follows its target ID through delayed setup and a late marker', async () => {
+  const marker = 'about:blank#open-browser-late';
+  let checks=0;
+  const connection = new EventEmitter();
+  const native = Object.assign(new EventEmitter(), {
+    targetId:'target', targetInfo:{targetId:'target', browserContextId:'context', url:''},
+    send:async()=>({}), info:async()=>({...native.targetInfo, url:++checks===1?'about:blank':marker}),
+  });
+  let ready;
+  native.enablePageEvents = () => new Promise(resolve=>{ ready=resolve; });
+  const context = new NativeBrowserContext({connection,targets:{attach:async()=>native}}, {browserContextId:'context'});
+  connection.emit('event',{method:'Target.targetCreated',params:{targetInfo:{...native.targetInfo,type:'page'}}});
+  await new Promise(resolve=>setImmediate(resolve));
+  let resolved=false;
+  const pending=context.resolveCreatedPage('target',marker).then(page=>{resolved=true;return page;});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(resolved,false);
+  ready();
+  assert.equal((await pending).nativePage,native);
+  await assert.rejects(context.resolveCreatedPage('target',marker+'-other'));
+  native.targetInfo.browserContextId='other';
+  await assert.rejects(context.resolveCreatedPage('target',marker));
+});

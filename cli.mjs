@@ -142,7 +142,7 @@ async function execute(args, paramsForRequest) {
     parameterDetails('$.method', 'must name a supported API method'));
   const params = await paramsForRequest();
   const api = new OpenBrowserClient({ fallbackName: 'CLI' });
-  try { return json(method === 'capabilities' ? await api.capabilities() : await api.call(method, params)); }
+  try { return json(method === 'capabilities' ? await api.capabilities({probeBrowser:params.probeBrowser===true}) : await api.call(method, params)); }
   finally { api.close(); }
 }
 

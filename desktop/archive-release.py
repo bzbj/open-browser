@@ -118,6 +118,8 @@ def verify():
             by_entry = {prefix + entry: name for name, entry in paths.items()}
             for entry in entries:
                 path = entry if isinstance(entry, str) else entry.name
+                if 'win32' in name and path.endswith(('/interactive_ui_tests.exe', '/setup.exe')):
+                    raise ValueError(f'{name}: unexpected Chromium test or installer binary {path}')
                 if path not in by_entry:
                     continue
                 src = by_entry.pop(path)

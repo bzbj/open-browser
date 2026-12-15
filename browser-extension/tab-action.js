@@ -2,6 +2,7 @@
 
 const defaultPopup = 'popup.html';
 const tabKey = tabId => 'tab:' + tabId;
+const menuKey = panelTabId => 'menu:' + panelTabId;
 const runningTabs = new Set();
 const activityFrames = ['▶', '▸', '▹', '▸'];
 let animation, frame = 0;
@@ -105,7 +106,7 @@ async function syncTabActions(byId, slots) {
 
 chrome.tabs.onRemoved.addListener(tabId => {
   showRunning(tabId, false);
-  void chrome.storage.session.remove(tabKey(tabId));
+  void chrome.storage.session.remove([tabKey(tabId), menuKey(tabId)]);
 });
 
 async function openWorkspacePanel(tabId, delivery = false) {
@@ -115,6 +116,7 @@ async function openWorkspacePanel(tabId, delivery = false) {
   // Chromium can apply its startup window size to a newly created popup.
   if (panel.width !== size.width || panel.height !== size.height)
     await chrome.windows.update(panel.id, size);
+  return panel;
 }
 
 const toggling = new Set();
@@ -140,9 +142,36 @@ async function clickTabAction(tab) {
 }
 
 chrome.action.onClicked.addListener(clickTabAction);
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.create({ id: 'workspace-panel', title: t("Workspace panel"), contexts: ['action'] });
-});
+
+async function syncMenus() {
+  await localeReady;
+  const menus = [
+    { id:'workspace-panel', title:t("Workspace panel"), contexts:['action'] },
+    { id:'agent-console', title:t("Agent Console"), contexts:['action'] },
+    { id:'assign-tab', title:t("Give to Agent"), contexts:['tab'], documentUrlPatterns:['http://*/*', 'https://*/*'] },
+  ];
+  for (const {id, ...options} of menus) {
+    try { await chrome.contextMenus.update(id, options); }
+    catch { chrome.contextMenus.create({id, ...options}); }
+  }
+}
+chrome.runtime.onInstalled.addListener(syncMenus);
+chrome.runtime.onStartup.addListener(syncMenus);
+
+async function openTabMenu(tab, pageUrl) {
+  if (!Number.isInteger(tab?.id) || tab.id < 0 || tab.incognito) return;
+  const target = (await chrome.debugger.getTargets()).find(t => t.type === 'page' && t.tabId === tab.id);
+  const url = URL.parse(target?.url);
+  if (!url || !['http:', 'https:'].includes(url.protocol) || (pageUrl && URL.parse(pageUrl)?.origin !== url.origin)) return;
+  const panel = await openWorkspacePanel(tab.id);
+  const [panelTab] = panel.tabs ?? await chrome.tabs.query({windowId:panel.id});
+  // The popup has focus. Only this panel can nominate the right-clicked background tab.
+  if (panelTab) await chrome.storage.session.set({
+    [menuKey(panelTab.id)]: {tabId:tab.id, targetId:target.id, origin:url.origin},
+  });
+}
 chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === 'agent-console') void chrome.tabs.create({url:chrome.runtime.getURL('newtab.html#standalone')});
+  if (info.menuItemId === 'assign-tab') void openTabMenu(tab, info.pageUrl);
   if (info.menuItemId === 'workspace-panel') void openWorkspacePanel(tab?.id);
 });

@@ -47,6 +47,9 @@ test('Chromium new-tab cockpit shows running agents and history only', async () 
     context = await launchChromiumShell({ profileDir: path.join(stateDir, 'profile'), headless: true });
     context.setDefaultTimeout(15_000);
     host = await chromiumHost(context);
+    const worker = context.serviceWorkers().find(item => item.url().endsWith('/worker.js'));
+    await worker.evaluate(() => { globalThis.qaCallCount = (globalThis.qaCallCount || 0) + 1; });
+    assert.equal(await worker.evaluate(() => globalThis.qaCallCount), 1);
     engine = new BrowserService(context.browser(), {
       sharedContext: context, groupTab: host.groupTab, releaseTab: host.releaseTab,
       onActivity: host.onActivity, onActionTarget: host.onActionTarget,
@@ -59,9 +62,13 @@ test('Chromium new-tab cockpit shows running agents and history only', async () 
     if (method === 'listWorkspaces' && showUnnamed) return [{ workspaceId: 'unnamed', agentName: 'Agent', name: '', mode: 'agent', pages: [], activity: {} }];
       return call(method, params);
     });
-    assert.equal(context.pages()[0]?.url(), 'chrome-extension://' + extensionId + '/newtab.html');
+    const home = context.pages()[0];
+    await home.locator('iframe[title="open-browser"]').waitFor();
+    assert.equal(home.url(), 'chrome://newtab/');
+    assert.equal(await home.evaluate(() => document.querySelector('iframe').src),
+      'chrome-extension://' + extensionId + '/newtab.html');
     newtab = await context.newPage();
-    await newtab.goto('chrome-extension://' + extensionId + '/newtab.html');
+    await newtab.goto('chrome-extension://' + extensionId + '/newtab.html#standalone');
     await newtab.locator('#status').waitFor();
     await newtab.locator('#empty').waitFor();
     await newtab.getByText(msg('No agents are running.'), {exact:true}).waitFor();
@@ -110,7 +117,7 @@ test('existing Chromium profiles hide saved group chips while retaining bookmark
   }
 });
 
-test('native new tabs route to the cockpit without an extension new-tab override', async () => {
+test('native new tabs keep the omnibox empty and navigation never appends the console URL', async () => {
   const stateDir = await mkdtemp(path.join(tmpdir(), 'open-browser-new-tab-route-'));
   let context;
   try {
@@ -119,7 +126,23 @@ test('native new tabs route to the cockpit without an extension new-tab override
     const created = context.waitForEvent('page', { timeout: 10_000 });
     await session.send('Target.createTarget', { url: 'chrome://newtab/', background: true, focus: false });
     const page = await created;
-    await page.waitForURL(`chrome-extension://${extensionId}/newtab.html`);
+    await page.locator('iframe[title="open-browser"]').waitFor();
+    assert.equal(page.url(), 'chrome://newtab/');
+    assert.equal(await page.evaluate(() => document.querySelector('iframe').src),
+      'chrome-extension://' + extensionId + '/newtab.html');
+    await page.goto('data:text/html,<title>typed</title>');
+    assert.equal(await page.title(), 'typed');
+    const {entries} = await page.nativePage.send('Page.getNavigationHistory');
+    assert.ok(!entries.some(entry => entry.url === 'chrome-extension://' + extensionId + '/newtab.html'));
+    const restored = context.waitForEvent('page', {timeout:10000});
+    await session.send('Target.createTarget', {url:'chrome-extension://' + extensionId + '/newtab.html', background:true});
+    const legacy = await restored;
+    await legacy.waitForURL('chrome-extension://' + extensionId + '/newtab.html');
+    const host = await chromiumHost(context);
+    host.stop();
+    await legacy.locator('iframe[title="open-browser"]').waitFor();
+    assert.equal(await legacy.evaluate(() => document.querySelector('iframe').src),
+      'chrome-extension://' + extensionId + '/newtab.html');
     const ordinary = await context.newPage();
     await ordinary.goto('data:text/html,<title>ordinary</title>');
     assert.equal(await ordinary.title(), 'ordinary');

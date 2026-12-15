@@ -1,7 +1,7 @@
 import { adoptTab, offerTab } from './tab-adoption.mjs';
 import { close as closeWorkspace, finish, finishDigest, previewFinish, handOff, returnToAgent } from './workspace-lifecycle.mjs';
 import { perform } from './action-execution.mjs';
-import { ServiceError, allowedPageOrigin, clearFrameRefs, clearRefs, fail, publicError, redact, requirePageOrigin, stringParam, webOrigin, workspaceView } from './workspace-state.mjs';
+import { ServiceError, googleVerificationOrigin, allowedPageOrigin, clearFrameRefs, clearRefs, fail, managedPageNextAction, publicError, redact, requirePageOrigin, stringParam, webOrigin, workspaceView } from './workspace-state.mjs';
 import {workflowRequest,workflowOrigin,performWorkflow} from './site-workflow.mjs';
 import { agentMethods, capabilityProfiles, limits } from './api-contract.mjs';
 import {UploadGrants} from './uploads.mjs';
@@ -30,6 +30,21 @@ const packageVersion = (() => {
   catch { return 'unknown'; }
 })();
 const packagedRuntime = import.meta.url.includes('.app/Contents/Resources/app/');
+
+// Compare a pending redirect with the same search opened from the omnibox
+// or a plain link. Leave result filters, pagination and unknown keys intact.
+function googleSearchParams(url) {
+  const params = new URLSearchParams(url.search);
+  params.delete('sei');
+  if (params.get('source') === 'chrome.ob' && params.get('sourceid') === 'chrome') {
+    params.delete('source', 'chrome.ob');
+    params.delete('sourceid', 'chrome');
+    params.delete('gs_lcrp');
+    params.delete('oq', params.get('q'));
+    params.delete('ie', 'UTF-8');
+  }
+  return params.toString();
+}
 
 function observationMatch(ws, match) {
   if (!match) return {};
@@ -125,7 +140,7 @@ export class BrowserService {
     this.onActivity = onActivity;
     this.onActionTarget = onActionTarget;
     this.frames = new DesktopFrames(nativeAdapter);
-    this.visual = new VisualPages(nativeAdapter);
+    this.visual = new VisualPages(nativeAdapter, withAgentInput);
     this.workspaces = new Map();
     this.slots = new WorkspaceScheduler(concurrency, { lowMemoryMiB });
     this.pending = 0;
@@ -142,8 +157,11 @@ export class BrowserService {
     this.sweep = setInterval(() => {
       const cutoff = Date.now() - idleTimeoutMs;
       for (const ws of this.workspaces.values()) {
+        // An assigned user tab stays attached until the tab or task is closed.
+        if (ws.singleTab && ws.pages.size) continue;
         if (ws.mode === 'agent' && !ws.pending && !ws.finishing && ws.lastActiveAt <= cutoff &&
-            !ws.credentialRequests.size && ![...ws.pages.values()].some(tab => tab.needsSubmissionReview))
+            !ws.credentialRequests.size && ![...ws.pages.values()].some(tab =>
+              tab.needsSubmissionReview || (this.sharedContext && tab.verification?.provider === 'google')))
           void closeWorkspace(this, ws, 'idle_timeout').catch(() => {});
       }
     }, Math.min(60_000, idleTimeoutMs)).unref();
@@ -161,11 +179,14 @@ export class BrowserService {
     this.notifier.notify(ws);
   }
 
-  notifyNativeTarget(ws, tab, ref, documentId, controlGeneration, origin, actionKind = 'action') {
+  notifyNativeTarget(ws, tab, ref, documentId, controlGeneration, origin, actionKind = 'action', center) {
     if (!this.onActionTarget || !this.nativeAdapter?.targetBounds) return;
     const ticket = Symbol();
     tab.latestTarget = ticket;
-    void this.nativeAdapter.targetBounds(tab, ref).then(box => {
+    // A top-level key hit test already measured the visual target. Child
+    // frames still need the driver's viewport coordinate conversion.
+    const bounds = center ? Promise.resolve(center) : this.nativeAdapter.targetBounds(tab, ref);
+    void bounds.then(box => {
       if (!box || tab.latestTarget !== ticket || ws.pages.get(tab.id) !== tab || tab.page.isClosed() ||
           ws.mode !== 'agent' || ws.generation !== controlGeneration || tab.documentId !== documentId ||
           allowedPageOrigin(ws, tab) !== origin) return;
@@ -180,11 +201,26 @@ export class BrowserService {
     return this.actors.run(actorId, () => this.execute(method, params, clientId));
   }
 
+  async connectionStatus() {
+    // The external provider owns its own inventory. A local CDP reply cannot
+    // prove that a browser is registered with it.
+    const status={service:'ready',browser:'unavailable',externalCUA:'unverified'};
+    const host=this.browser?.host;
+    if(!host?.connection?.connected || host.closed) return status;
+    try {
+      const {product}=await host.connection.send('Browser.getVersion',{}, {timeoutMs:1500});
+      const engineVersion=product?.match(/\/(\d+(?:\.\d+){1,3})$/)?.[1];
+      return {...status,browser:'ready',engineVersion};
+    } catch { return status; }
+  }
+
   async execute(method, params, clientId) {
     if (this.stopped) fail('service_stopped');
     if (typeof clientId !== 'string' || !clientId) fail('unauthorized');
     if (!params || typeof params !== 'object' || Array.isArray(params)) fail('invalid_params');
-    if (method === 'capabilities') return {version:1,contractVersion:2,packageVersion,runtime:'native-cdp',packaged:packagedRuntime,buildProfile,methods:agentMethods,capabilities:capabilityProfiles,limits,privacy:privacyCapabilities(),visual:{enabled:this.visual.enabled,actions:this.visual.enabled ? visualActions : []}};
+    if (method === 'capabilities') return {
+      ...(params.probeBrowser===true && {connection:await this.connectionStatus()}),
+      version:1,contractVersion:2,packageVersion,runtime:'native-cdp',packaged:packagedRuntime,buildProfile,methods:agentMethods,capabilities:capabilityProfiles,limits,privacy:privacyCapabilities(),visual:{enabled:this.visual.enabled,actions:this.visual.enabled ? visualActions : []}};
     if(method==='runWorkflow') {
       params=workflowRequest(params);
       method='act';
@@ -213,10 +249,11 @@ export class BrowserService {
       const closeReason = !ws ? this.store.closeReason(clientId, params.workspaceId) : undefined;
       const pages = records.filter(row => row.kind === 'page').map(({id, disposition, origin}) => {
         const managed = ws?.pages.has(id);
+        const nextAction = managed ? managedPageNextAction(ws) : 'request_tab_selection';
         return {pageId:id, ...(origin && {origin}), ...(disposition && {lastDisposition:disposition}),
-          next:managed ? 'observe' : 'handle_unavailable',
+          next:!managed ? 'handle_unavailable' : nextAction === 'reattachPage' ? 'observe' : nextAction,
           pageAvailability:ws ? (managed ? 'managed' : 'closed') : disposition === 'closed' ? 'closed' : 'unregistered',
-          nextAction:managed ? (ws.mode === 'agent' ? 'reattachPage' : 'wait_for_agent_control') : 'request_tab_selection'
+          nextAction
         };
       });
       return {
@@ -271,22 +308,17 @@ export class BrowserService {
         this.requireControl(ws, controlGeneration);
         if (!data || ws.pages.get(tab.id) !== tab || tab.documentId !== documentId || requirePageOrigin(ws, tab) !== origin)
           fail('stale_observation');
-        for (const row of [...data.nodes, ...data.edges, ...data.messages, ...data.attachments]) {
+        for (const row of [...data.nodes, ...data.edges, ...data.messages, ...data.attachments, ...(data.surfaces || [])]) {
           for (const field of ['id','label','text','source','target']) if (field in row) row[field] = redact(ws, row[field]);
         }
         if (data.adapter === 'unsupported') {
           data.semanticStatus = 'unsupported';
-          let visualStatus = 'available';
-          try { this.visual.authority(ws, tab, this.actors.getStore(), 'agent'); }
-          catch (error) { visualStatus = error.code; }
-          data.fallback = {dom:'observe', visualStatus, ...(visualStatus === 'available' && {visual:'captureVisual'}),
-            ...(visualStatus === 'pixel_permission_required' && {grant:this.sharedContext && ws.owner === this.actors.getStore()
-              ? 'extension_pixel_permission' : 'admin.setPixelPermission', origin})};
+          data.fallback = {dom:'observe', ...this.canvasAccess(ws, tab, origin)};
         } else {
           data.semanticStatus = 'available';
         }
         const snapshotVersion = createHash('sha256').update(JSON.stringify([documentId,controlGeneration,data])).digest('hex');
-        return {workspaceId:ws.id,pageId:tab.id,documentId,controlGeneration,snapshotVersion,...data};
+        return {workspaceId:ws.id,pageId:tab.id,documentId,controlGeneration,...data,snapshotVersion};
       }, {kind:'canvasSnapshot', pageId:params.pageId});
       case 'previewFinish': return previewFinish(this, ws, params.keepPageIds);
       case 'reattachPage': {
@@ -350,10 +382,10 @@ export class BrowserService {
         if (ws.singleTab) fail('single_tab_scope');
         if (params.controlGeneration !== ws.generation || !['agent', 'human'].includes(ws.mode)) fail('stale_control');
         const origin = webOrigin(params.origin);
-        if (origin !== params.origin || !['navigation', 'resource'].includes(params.scope)) fail('invalid_params');
+        if (origin !== params.origin || !['navigation', 'resource', 'download'].includes(params.scope)) fail('invalid_params');
         const key = params.scope + '\n' + origin;
         if (!ws.blockedOrigins.has(key)) fail('origin_not_requested');
-        const origins = params.scope === 'resource' ? ws.resourceOrigins : ws.origins;
+        const origins = {resource:ws.resourceOrigins, navigation:ws.origins, download:ws.downloadOrigins}[params.scope];
         if (origins.size >= 32 && !origins.has(origin)) fail('origin_limit');
         origins.add(origin);
         ws.blockedOrigins.delete(key);
@@ -391,7 +423,10 @@ export class BrowserService {
         if (ws.mode !== 'human') fail('not_in_human_control');
         await this.tab(ws, params.pageId).page.bringToFront();
         return { workspaceId: ws.id, pageId: params.pageId };
-      case 'openPage': return this.enqueue(ws, job => this.open(ws, params.url, job), { kind: 'openPage' });
+      case 'openPage': return this.enqueue(ws, job => {
+        this.checkSearchRetry(clientId, params.url);
+        return this.open(ws, params.url, job);
+      }, { kind: 'openPage' });
       case 'observe': return this.enqueue(ws, () => this.observe(ws, this.tab(ws, params.pageId), params),
         { kind: 'observe', pageId: params.pageId });
       case 'observeAndAct': return this.observeAndAct(ws, params);
@@ -472,7 +507,7 @@ export class BrowserService {
       ? { context: this.sharedContext } : await this.allocateContext();
     try {
       const ws = { id: workspaceId, owner, name, agentName: displayName, context, browserContextId, origins, networkMode, mode: 'agent',
-        resourceOrigins: resources, blockedOrigins: new Map(), inputGuardMode: this.inputGuardMode || (this.sharedContext ? 'unavailable' : 'not_required'), generation: randomUUID(), control: new AbortController(), pages: new Map(), operations: new Map(), credentials: new Map(),
+        resourceOrigins: resources, downloadOrigins: new Set(), blockedOrigins: new Map(), inputGuardMode: this.inputGuardMode || (this.sharedContext ? 'unavailable' : 'not_required'), generation: randomUUID(), control: new AbortController(), pages: new Map(), operations: new Map(), credentials: new Map(),
         tail: Promise.resolve(), lanes: new Map(), pending: 0, handoff: null, lastActiveAt: Date.now(),
         inputTail: Promise.resolve(), inputPending: 0,
         popupTasks: new Set(), jobs: new Set(), recent: null, credentialRequests: new Map() };
@@ -483,7 +518,7 @@ export class BrowserService {
           recordBlocked(tab?.page, origin, 'download', reason);
           const parsed = URL.parse(origin);
           if (parsed && ['http:', 'https:'].includes(parsed.protocol))
-            rememberBlock(ws, parsed.origin, 'navigation', 'download', reason);
+            rememberBlock(ws, parsed.origin, 'download', 'download', reason);
           const op = [...ws.jobs].find(job => job.pageId === pageId && job.dispatched);
           this.store.event(ws.owner, ws.id, 'download', reason, op?.receipt.operationId, null, { pageId, resourceId });
           this.notify(ws);
@@ -506,9 +541,31 @@ export class BrowserService {
     }
   }
 
+  checkSearchRetry(owner, url) {
+    if (!this.sharedContext || typeof url !== 'string') return;
+    const target = URL.parse(url);
+    if (!target || !['https://www.google.com','https://google.com'].includes(target.origin) ||
+        target.pathname !== '/search' || !target.searchParams.get('q')) return;
+    // Compare only while the original verification page is present. Never
+    // persist the query, expose the other task, or navigate to its continue URL.
+    const search = googleSearchParams(target);
+    for (const ws of this.workspaces.values()) {
+      if (ws.owner !== owner || ws.mode === 'closed' || !ws.securityChallenge) continue;
+      for (const tab of ws.pages.values()) {
+        if (tab.verification?.provider !== 'google' || tab.page.isClosed()) continue;
+        const current = tab.page.url();
+        if (!googleVerificationOrigin(current)) continue;
+        const prior = URL.parse(new URL(current).searchParams.get('continue'));
+        if (prior?.origin !== target.origin || prior.pathname !== target.pathname) continue;
+        if (googleSearchParams(prior) === search) fail('human_verification_required');
+      }
+    }
+  }
+
   async openWorkspace({ url, allowedOrigins = [], ...params }, owner) {
     const targetOrigin = webOrigin(url);
     if (!Array.isArray(allowedOrigins) || allowedOrigins.length > 32) fail('invalid_params');
+    this.checkSearchRetry(owner, url);
     const origins = [...new Set([targetOrigin, ...allowedOrigins])];
     const created = await this.create({ ...params, allowedOrigins: origins, networkMode: 'browser' }, owner);
     const ws = this.workspaces.get(created.workspaceId);
@@ -573,9 +630,33 @@ export class BrowserService {
     const tab = { id: pageId, page, nativePage: page.nativePage, lastOrigin: URL.parse(page.url())?.origin, documentId: randomUUID(), cursors:new Map(), frameRevision:0, title: '', documentInfo: undefined,
       heldKeys: new Set(), heldButtons: new Set(), consoleEntries: [], consoleSequence: 0 };
     tab.extensionSync = !!this.groupTab;
-    ws.securityChallenge = null;
     this.store.remember(ws.owner, ws.id, 'page', tab.id, {origin: ws.singleTab ? allowedPageOrigin(ws, tab) : null});
     ws.pages.set(tab.id, tab);
+    const updateVerification = (challenge = null) => {
+      if (tab.verification === challenge) return;
+      const previous = tab.verification;
+      tab.verification = challenge;
+      if (challenge) {
+        ws.securityChallenge = challenge;
+        this.store.event(ws.owner, ws.id, 'security', 'human_verification_required', null, null, {pageId:tab.id});
+      } else if (previous && ws.securityChallenge === previous) {
+        ws.securityChallenge = [...ws.pages.values()].find(t => t.verification)?.verification ?? null;
+      }
+    };
+    let pendingVerification;
+    const checkVerification = url => {
+      const origin = googleVerificationOrigin(url);
+      // Only the main-frame commit can pause a task. The response normally
+      // arrives first, but restored pages may have no network event.
+      const status = origin && pendingVerification?.origin === origin ? pendingVerification.status : 0;
+      pendingVerification = undefined;
+      if (origin && tab.verification?.provider === 'google' && tab.verification.origin === origin) {
+        if (status) tab.verification.status = status;
+        return;
+      }
+      updateVerification(origin ? {provider:'google', origin, status, detectedAt:Date.now()} : null);
+    };
+    checkVerification(page.url());
     const releaseDialogs = () => {
       const cleanup = tab.nativeDialogCleanup;
       tab.nativeDialogCleanup = undefined;
@@ -594,8 +675,10 @@ export class BrowserService {
       if (parsedOrigin) tab.lastOrigin = parsedOrigin;
       tab.documentInfo = pdfUrl(url) ? {kind:'pdf', status:'loading', origin:URL.parse(url)?.origin} :
         (pdfViewerUrl(url) && tab.documentInfo?.kind === 'pdf' ? tab.documentInfo : undefined);
-      ws.securityChallenge = null;
+      checkVerification(url);
       tab.documentId = randomUUID();
+      tab.keyReleaseUnknown=false;
+      void this.visual.release(tab).catch(()=>{});
       // Console entries are scoped to the current document. Keep the cursor
       // monotonic so a caller can poll without accidentally re-reading a
       // previous page after navigation.
@@ -612,6 +695,13 @@ export class BrowserService {
     const response = async response => {
       try {
         if (response.request().resourceType() !== 'document') return;
+        const verificationOrigin = googleVerificationOrigin(response.url());
+        if (verificationOrigin) {
+          pendingVerification = {origin:verificationOrigin, status:response.status()};
+          if (tab.verification?.provider === 'google' && tab.verification.origin === verificationOrigin)
+            tab.verification.status = pendingVerification.status;
+          return;
+        }
         const headers = await response.allHeaders();
         if (ws.pages.get(tab.id) !== tab || page.isClosed()) return;
         const contentType = headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase();
@@ -626,9 +716,8 @@ export class BrowserService {
         if (!mitigated && !(cloudflare && response.status() >= 403)) return;
         const url = URL.parse(response.url());
         if (!url || !['http:', 'https:'].includes(url.protocol)) return;
-        ws.securityChallenge = { provider: 'cloudflare', origin: url.origin,
-          status: response.status(), detectedAt: Date.now() };
-        this.store.event(ws.owner, ws.id, 'security', 'human_verification_required', null, null, {pageId:tab.id});
+        if (tab.verification?.provider === 'google') return;
+        updateVerification({provider:'cloudflare', origin:url.origin, status:response.status(), detectedAt:Date.now()});
         this.notify(ws);
       } catch { /* A closing page cannot change the workspace state. */ }
     };
@@ -637,13 +726,12 @@ export class BrowserService {
       // be in flight while a target is closing. Its completion must not leave
       // a listener attached to the adapter connection after unregister.
       tab.consoleClosing = true;
+      void this.visual.release(tab).catch(()=>{});
       // A native Target.targetDestroyed event may be delivered after the
       // service has begun shutdown. ReceiptStore is closed only after the
       // engine shutdown path, so skip late persistence safely.
       if (!this.stopped) this.store.pageDisposition(ws.owner, ws.id, tab.id, page.isClosed() ? 'closed' : 'released');
       releaseDialogs();
-      tab.actionNavigationCleanup?.();
-      tab.actionNavigationCleanup = undefined;
       void tab.summarySession?.detach().catch(() => {});
       clearRefs(tab);
       tab.nativeRefs?.clear();
@@ -653,6 +741,7 @@ export class BrowserService {
       void tab.nativeDownloadTracker?.close().catch(() => {});
       tab.nativeDownloadTracker = undefined;
       ws.pages.delete(tab.id);
+      updateVerification();
       ws.credentialRequests.delete(tab.id);
       this.notify(ws);
     };
@@ -751,9 +840,12 @@ export class BrowserService {
     return tab;
   }
 
-  requireControl(ws, generation) {
+  requireControl(ws, generation, openedPageId) {
     if (ws.finishing) fail('workspace_finishing');
-    if (ws.securityChallenge) fail('human_verification_required');
+    // Return the handle of a newly opened challenge so the user can take over.
+    // Subsequent actions still require an unblocked workspace.
+    if (ws.securityChallenge && (!openedPageId || ws.pages.get(openedPageId)?.verification !== ws.securityChallenge))
+      fail('human_verification_required');
     if (ws.mode !== 'agent') fail('workspace_under_user_control');
     if (ws.generation !== generation) fail('stale_control');
   }
@@ -791,7 +883,7 @@ export class BrowserService {
       this.notify(ws);
       const value = await work(job);
       if (job?.deadline !== undefined && Date.now() >= job.deadline) fail('run_timeout');
-      this.requireControl(ws, generation);
+      this.requireControl(ws, generation, job?.kind === 'openPage' ? value?.pageId : undefined);
       if (job?.receipt.state === 'running') {
         job.receipt.state = 'completed';
         job.receipt.phase = 'completed';
@@ -885,14 +977,28 @@ export class BrowserService {
     const protocol = await this.protocol;
     let targetId;
     let page;
+    const started = performance.now();
     try {
-      [page] = await Promise.all([
-        ws.context.waitForEvent('page', { predicate: candidate => candidate.url() === marker, timeout: 5000 }),
-        protocol.send('Target.createTarget', {
+      const create = async () => {
+        const target = await protocol.send('Target.createTarget', {
           url: marker, browserContextId: ws.browserContextId, background: true, focus: false,
-        }).then(target => { targetId = target.targetId; }),
-      ]);
-    } catch {
+        });
+        targetId = target.targetId;
+      };
+      if (ws.context.resolveCreatedPage) {
+        await create();
+        page = await ws.context.resolveCreatedPage(targetId, marker);
+      } else {
+        [page] = await Promise.all([
+          ws.context.waitForEvent('page', { predicate: candidate => candidate.url() === marker, timeout: 5000 }),
+          create(),
+        ]);
+      }
+      if (process.env.OPEN_BROWSER_STARTUP_TRACE === '1')
+        console.error('[startup]', process.arch, 'background', Math.round(performance.now()-started), 'ms');
+    } catch (error) {
+      if (process.env.OPEN_BROWSER_STARTUP_TRACE === '1')
+        console.error('[startup]', process.arch, targetId ? 'attach' : 'create', error.code || error.name, Math.round(performance.now()-started), 'ms');
       if (targetId) await protocol.send('Target.closeTarget', { targetId }).catch(() => {});
       fail('background_page_unavailable');
     }
@@ -987,6 +1093,7 @@ export class BrowserService {
       try {
         popup?.check();
         if (!this.nativeAdapter?.navigate || !tab.targetId) fail('native_cdp_required');
+        if (job) this.checkSearchRetry(ws.owner, url);
         await this.nativeAdapter.navigate(tab, url, {timeoutMs:15000, allowedOrigins:[...ws.origins]});
         popup?.check();
       } finally { /* Native CDP owns navigation and request policy. */ }
@@ -1118,7 +1225,18 @@ export class BrowserService {
     return {truncated:true,nextCursor};
   }
 
-  async observe(ws, tab, params = {}, readOnly = false) {
+  canvasAccess(ws, tab, origin) {
+    const actor = this.actors.getStore();
+    try {
+      this.visual.authority(ws, tab, actor, 'agent');
+      return {visualStatus:'available', visual:'captureVisual'};
+    } catch ({code}) {
+      return {visualStatus:code, ...(code === 'pixel_permission_required' && {origin,
+        grant:this.sharedContext && ws.owner === actor ? 'extension_pixel_permission' : 'admin.setPixelPermission'})};
+    }
+  }
+
+  async observe(ws, tab, params = {}, readOnly = false, probe) {
     const request=this.observationRequest(tab,ws,params,readOnly);
     const {includeFrames,frameControls,...options}=request;
     options.padding=Math.max(0,...Array.from(ws.credentials.values(),v=>v.length-1));
@@ -1130,93 +1248,53 @@ export class BrowserService {
       if(tab.documentId!==documentId || ws.pages.get(tab.id)!==tab || tab.page.isClosed() ||
           (frameControls && tab.frameRevision!==frameRevision)) fail('stale_observation');
     };
-    const nativeFrameResult = (frameControls || includeFrames)
-      ? await this.nativeAdapter.observeFrames(tab, [...ws.origins], {...options, frameControls}, tab.lastFrameObservation?.frames)
+    const origins = [...ws.origins];
+    const actor = this.actors.getStore();
+    // Previewing a page must not replace the live controller's frame bindings.
+    const frameResult = (frameControls || includeFrames)
+      ? await this.nativeAdapter.observeFrames(readOnly ? {...tab, page:undefined} : tab, origins,
+          {...options, frameControls}, tab.lastFrameObservation?.frames)
       : null;
-    const frameResult = nativeFrameResult;
-    const frames = frameResult?.frames;
-    if (readOnly) {
-      const publicFrames = frames?.map(({elements, frameId, documentId: frameDocumentId, ...frame}) =>
-        frameControls
-          ? {...frame, frameId, documentId: frameDocumentId, elements: (elements || []).map(({ref, ...element}) => element)}
-          : frame);
-      const {text,details,match,foreground,next,textWindowInfo}=await this.readOnlyObserver(tab,[...ws.origins],options);
-      check();
-      return { workspaceId: ws.id, pageId: tab.id, observationId: randomUUID(), documentId, controlGeneration, text:observationText(ws,text,textWindowInfo),
-        elements:details.map(({role,name,options,...state})=>({role,name:redact(ws,name),...state})),
-        ...(foreground && {foreground:{...foreground,name:redact(ws,foreground.name)}}), ...observationMatch(ws,match), ...this.continuation(tab,ws,true,request,next,frameResult?.next),
-        ...(publicFrames && {frames:publicFrames}), ...(documentStatus(tab) && {document:documentStatus(tab)}), blockedRequests: blockedRequests(tab.page) };
-    }
-    // Native CDP owns the semantic snapshot and reference registry for every
-    // actionable observation. Visual capture remains a separate permissioned
-    // CDP capability.
-    if (this.nativeAdapter?.observeControls && !frameControls && !includeFrames) {
-      const previous = tab.lastObservation?.documentId === documentId ? tab.lastObservation.elements : [];
-      const summary = await this.nativeAdapter.observeControls(tab, [...ws.origins], options, previous);
-      check();
-      const elements = (summary.elements || []).map(({role, name, ref, options: choices, ...state}) => ({
-        ref, role, name: redact(ws, name), ...state,
-        ...(choices && {options: choices.map(option => ({value: redact(ws, option.value), label: redact(ws, option.label)}))}),
-      }));
-      tab.nativeElements = new Map(elements.map(element => [element.ref, element]));
-      tab.nativeRefActors = new Map(elements.filter(element => element.ref).map(element => [element.ref, this.actors.getStore()]));
-      clearFrameRefs(tab);
+    const previous = tab.lastObservation?.documentId === documentId ? tab.lastObservation.elements : [];
+    if (!readOnly && !this.nativeAdapter?.observeControls) fail('native_observation_required');
+    const summary = readOnly
+      ? await this.readOnlyObserver(tab, origins, options)
+      : await this.nativeAdapter.observeControls(tab, origins, options, previous, probe);
+    check();
+
+    const clean = ({ref, name, options:choices, ...state}) => ({
+      ...(!readOnly && ref && {ref}), ...state, name:redact(ws,name),
+      ...(!readOnly && choices && {options:choices.map(option=>({
+        value:redact(ws,option.value), label:redact(ws,option.label)
+      }))})
+    });
+    const elements = (readOnly ? summary.details : summary.elements || []).map(clean);
+    const frames = frameResult?.frames.map(({elements,frameId,documentId,...frame}) => ({
+      ...frame, ...(frameControls && {frameId,documentId,elements:(elements || []).map(clean)})
+    }));
+    const view = {observationId:randomUUID(), documentId, controlGeneration,
+      text:observationText(ws,summary.text,summary.textWindowInfo), elements};
+    if (!readOnly) {
+      tab.nativeElements = new Map(elements.map(element=>[element.ref,element]));
+      tab.nativeRefActors = new Map(elements.map(element=>[element.ref,actor]));
+      // observeFrames publishes fresh per-frame maps, including the execution
+      // context used by Enter. Clear them only on a main-document-only read.
+      if (!frameResult) clearFrameRefs(tab);
+      else {
+        tab.nativeFrameRefActors = new Map();
+        for (const frame of frames) for (const el of frame.elements || [])
+          if (el.ref) tab.nativeFrameRefActors.set(el.ref,actor);
+        tab.lastFrameObservation = {frames};
+      }
       tab.strictLocator = options.locator;
-      tab.lastObservation = {observationId: randomUUID(), documentId, controlGeneration,
-        text: observationText(ws, summary.text, summary.textWindowInfo), elements};
-      return {workspaceId: ws.id, pageId: tab.id, ...tab.lastObservation,
-        ...(summary.foreground && {foreground:{...summary.foreground,name:redact(ws,summary.foreground.name)}}),
-        ...observationMatch(ws, summary.match), ...this.continuation(tab, ws, false, request, summary.next),
-        ...(documentStatus(tab) && {document:documentStatus(tab)}), blockedRequests: blockedRequests(tab.page)};
+      tab.lastObservation = view;
     }
-    if (nativeFrameResult && !readOnly) {
-      // A frame observation still has a main-document scope. Keep the main
-      // document in the same native snapshot so callers do not lose its text
-      // and controls merely by asking for frame controls. This also gives
-      // actions a single generation and native ref registry for both scopes.
-      const previous = tab.lastObservation?.documentId === documentId ? tab.lastObservation.elements : [];
-      const mainSummary = await this.nativeAdapter.observeControls(tab, [...ws.origins], options, previous);
-      check();
-      const elements = (mainSummary.elements || []).map(({role, name, ref, options: choices, ...state}) => ({
-        ref, role, name: redact(ws, name), ...state,
-        ...(choices && {options: choices.map(option => ({value: redact(ws, option.value), label: redact(ws, option.label)}))}),
-      }));
-      const observedFrames = (nativeFrameResult.frames || []).map(frame => ({
-        ...frame,
-        elements: (frame.elements || []).map(({role, name, ref, options: choices, ...state}) => ({
-          ref, role, name: redact(ws, name), ...state,
-          ...(choices && {options: choices.map(option => ({value: redact(ws, option.value), label: redact(ws, option.label)}))}),
-        })),
-      }));
-      const publishedFrames = frameControls ? observedFrames : observedFrames.map(({frameId, documentId: frameDocumentId, elements, ...frame}) => frame);
-      // observeFrames populates the native frame registry. clearFrameRefs
-      // intentionally empties the current maps, so snapshot them before
-      // clearing the previous observation instead of restoring an empty map.
-      const frameNativeRefs = new Map(tab.nativeFrameRefs || []);
-      const frameNativeOrigins = new Map(tab.nativeFrameRefOrigins || []);
-      const frameNativePages = new Map(tab.nativeFramePages || []);
-      const frameNativeRefActors = new Map();
-      for (const frame of observedFrames) for (const element of frame.elements || []) if (element.ref) frameNativeRefActors.set(element.ref, this.actors.getStore());
-      const frameNativeDocumentGenerations = new Map(tab.nativeFrameDocumentGenerations || []);
-      tab.nativeElements = new Map(elements.map(element => [element.ref, element]));
-      clearFrameRefs(tab);
-      tab.nativeFrameRefs = frameNativeRefs || new Map();
-      tab.nativeFrameRefOrigins = frameNativeOrigins || new Map();
-      tab.nativeFramePages = frameNativePages;
-      tab.nativeFrameRefActors = frameNativeRefActors;
-      tab.nativeFrameDocumentGenerations = frameNativeDocumentGenerations;
-      tab.lastFrameObservation = {frames: observedFrames};
-      tab.strictLocator = options.locator;
-      tab.lastObservation = {observationId: randomUUID(), documentId, controlGeneration,
-        text: observationText(ws, mainSummary.text, mainSummary.textWindowInfo), elements};
-      return {workspaceId: ws.id, pageId: tab.id, ...tab.lastObservation,
-        ...(mainSummary.foreground && {foreground:{...mainSummary.foreground,name:redact(ws,mainSummary.foreground.name)}}),
-        ...observationMatch(ws, mainSummary.match),
-        ...(publishedFrames.length && {frames: publishedFrames}),
-        ...this.continuation(tab, ws, false, request, mainSummary.next, frameResult?.next),
-        ...(documentStatus(tab) && {document:documentStatus(tab)}), blockedRequests: blockedRequests(tab.page)};
-    }
-    fail('native_observation_required');
+    return {workspaceId:ws.id, pageId:tab.id, ...view,
+      ...(!readOnly && summary.hasCanvas && {canvas:{inspect:'canvasSnapshot', ...this.canvasAccess(ws,tab,requirePageOrigin(ws,tab))}}),
+      ...(summary.foreground && {foreground:{...summary.foreground,name:redact(ws,summary.foreground.name)}}),
+      ...observationMatch(ws,summary.match), ...this.continuation(tab,ws,readOnly,request,summary.next,frameResult?.next),
+      ...((frames?.length || (readOnly && frames)) && {frames}),
+      ...(documentStatus(tab) && {document:documentStatus(tab)}), blockedRequests:blockedRequests(tab.page)};
   }
 
   async observeAndAct(ws, params) {
@@ -1258,6 +1336,7 @@ export class BrowserService {
       if (action?.kind === 'spatial') {
         stringParam(action.frameId,160);
         validateVisualAction(action.action);
+        if(['keyDown','keyRenew','keyUp'].includes(action.action.type) && actions.length!==1) fail('invalid_actions');
         continue;
       }
       if (action?.kind === 'wait') {

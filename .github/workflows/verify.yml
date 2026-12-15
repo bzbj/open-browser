@@ -14,6 +14,8 @@ jobs:
             target: win32-x64
           - os: macos-15
             target: macos
+          - os: macos-15-intel
+            target: macos-x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -25,6 +27,14 @@ jobs:
       - run: npm ci
       - run: npm run check:i18n
       - run: npm run browser:install
+      - if: runner.os == 'macOS'
+        name: Use the native runner's isolated development engine
+        run: |
+          test "$(node -p process.arch)" = "${{ matrix.target == 'macos-x64' && 'x64' || 'arm64' }}"
+          echo "OPEN_BROWSER_BUILD_PROFILE=dev" >> "$GITHUB_ENV"
+          echo "OPEN_BROWSER_STATE_DIR=$RUNNER_TEMP/ob-ci" >> "$GITHUB_ENV"
+          echo "OPEN_BROWSER_AUTO_INSTALL_SKILLS=0" >> "$GITHUB_ENV"
+          node --input-type=module -e 'import {engineExecutable} from "./runtime.mjs"; console.log("OPEN_BROWSER_DEV_CHROMIUM="+await engineExecutable())' >> "$GITHUB_ENV"
       - if: runner.os == 'Linux'
         run: |
           xvfb-run -a env OPEN_BROWSER_HEADED_TESTS=1 npm test
@@ -33,6 +43,8 @@ jobs:
         run: node --test --test-concurrency=1 clients.test.mjs control.test.mjs engine-service.test.mjs
       - if: runner.os == 'macOS'
         run: xcrun clang -fobjc-arc -framework AppKit -framework CoreGraphics desktop/Launcher.m desktop/OBControlBar.m -o "$RUNNER_TEMP/open-browser-launcher"
+      - if: runner.os == 'macOS'
+        run: node --test --test-concurrency=1 native-browser-host.test.mjs native-cdp-adapter.test.mjs
       - if: runner.os == 'Windows'
         run: node --test --test-concurrency=1 chromium-host.test.mjs extension-front-tab.test.mjs
       - if: runner.os != 'Linux'

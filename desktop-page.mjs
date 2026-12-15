@@ -68,123 +68,79 @@ function navigationKey(held, key) {
   if ((held.has('Meta') && key === ']') || (held.has('Alt') && key === 'ArrowRight')) return 'forward';
 }
 
-export async function pageLocation(ws, tab) {
-  // CDP reports pushState, redirects, back/forward and in-page navigation from
-  // Chromium's real history. The private session closes along with the tab.
-  const directPage = tab.nativePage || tab.page.nativePage;
-  if (directPage) {
-    let page = directPage;
-    let history;
-    try {
-      history = await page.send('Page.getNavigationHistory');
-    } catch (error) {
-      if (!page.manager || !/not attached|target.+closed|detached/i.test(String(error?.message))) throw error;
-      page.closed = true;
-      page.manager.pages.delete(page.targetId);
-      page = await page.manager.attach(page.targetId);
-      tab.nativePage = page;
-      tab.page.nativePage = page;
-      history = await page.send('Page.getNavigationHistory');
+async function withNativePage(tab, work, retry = true) {
+  let native = tab.nativePage || tab.page.nativePage;
+  if (!native.closed || !native.manager) {
+    try { return await work(native); }
+    catch (error) {
+      if (!retry || !native.manager || !/not attached|target.+closed|detached/i.test(String(error?.message))) throw error;
     }
-    const { entries, currentIndex } = history;
-    const urlAt = index => {
-      const url = URL.parse(entries[index]?.url);
-      return url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
-        ws.origins.has(url.origin) ? url.href : '';
-    };
-    return { url: urlAt(currentIndex), canGoBack: !!urlAt(currentIndex - 1),
-      canGoForward: !!urlAt(currentIndex + 1) };
   }
-  tab.historySession ??= tab.page.context().newCDPSession(tab.page).catch(error => {
+  native.manager.forget(native);
+  native = await native.manager.attach(native.targetId);
+  tab.nativePage = tab.page.nativePage = native;
+  return work(native);
+}
+
+// The public flags and the private dispatch IDs must come from one snapshot.
+async function historyFor(ws, tab) {
+  const read = session => session.send('Page.getNavigationHistory');
+  const native = tab.nativePage || tab.page.nativePage;
+  if (!native) tab.historySession ??= tab.page.context().newCDPSession(tab.page).catch(error => {
     tab.historySession = undefined;
     throw error;
   });
-  const session = await tab.historySession;
-  const { entries, currentIndex } = await session.send('Page.getNavigationHistory');
-  const urlAt = index => {
-    const url = URL.parse(entries[index]?.url);
-    return url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
-      ws.origins.has(url.origin) ? url.href : '';
-  };
-  return { url: urlAt(currentIndex), canGoBack: !!urlAt(currentIndex - 1),
-    canGoForward: !!urlAt(currentIndex + 1) };
+  const {entries,currentIndex} = native ? await withNativePage(tab, read) : await read(await tab.historySession);
+  function entry(offset) {
+    const item = entries[currentIndex + offset];
+    const url = URL.parse(item?.url);
+    if (url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && ws.origins.has(url.origin))
+      return {url:url.href, id:item.id};
+  }
+  const back = entry(-1), forward = entry(1), reload = entry(0);
+  return {back, forward, reload, location:{url:reload?.url || '', canGoBack:!!back, canGoForward:!!forward}};
+}
+
+export async function pageLocation(ws, tab) {
+  return (await historyFor(ws, tab)).location;
 }
 
 export async function navigatePage(ws, tab, action, url, check) {
-  const options = { waitUntil: 'domcontentloaded', timeout: 15000 };
-  const { page } = tab;
-  let directPage = tab.nativePage || tab.page.nativePage;
-  if (directPage?.closed && directPage.manager) {
-    directPage.manager.pages.delete(directPage.targetId);
-    directPage = await directPage.manager.attach(directPage.targetId);
-    tab.nativePage = directPage;
-    tab.page.nativePage = directPage;
-  }
-  if (directPage) {
-    let native = directPage;
-    const expected = action === 'go' ? new URL(url).href : undefined;
-    const location = action === 'go' ? null : await pageLocation(ws, tab);
-    native = tab.nativePage || tab.page.nativePage || native;
-    if (native.closed && native.manager) {
-      native.manager.pages.delete(native.targetId);
-      native = await native.manager.attach(native.targetId);
-      tab.nativePage = native;
-      tab.page.nativePage = native;
-    }
-    check();
-    await native.enablePageEvents();
-    const generation = native.documentGeneration;
-    if (action === 'go') await native.navigate(url);
-    else if (action === 'back' && location.canGoBack) {
-      const history = await native.send('Page.getNavigationHistory');
-      await native.send('Page.navigateToHistoryEntry', {entryId: history.entries[history.currentIndex - 1].id});
-    } else if (action === 'forward' && location.canGoForward) {
-      const history = await native.send('Page.getNavigationHistory');
-      await native.send('Page.navigateToHistoryEntry', {entryId: history.entries[history.currentIndex + 1].id});
-    } else if (action === 'reload' && location.url) {
-      try { await native.send('Page.reload', {ignoreCache: false}); }
-      catch (error) {
-        if (!native.manager || !/target is closed|not attached|detached/i.test(String(error?.message))) throw error;
-        native.manager.pages.delete(native.targetId);
-        native = await native.manager.attach(native.targetId);
-        tab.nativePage = native;
-        tab.page.nativePage = native;
-        await native.enablePageEvents();
-        await native.send('Page.reload', {ignoreCache: false});
-      }
-    }
-    if (action === 'go' || (action !== 'go' && location?.url)) {
-      const deadline = Date.now() + options.timeout;
-      for (;;) {
-        const current = (await native.info()).url;
-        const ready = await native.evaluate('document.readyState').catch(() => undefined);
-        if (native.documentGeneration > generation && (ready === 'interactive' || ready === 'complete')) break;
-        if (Date.now() >= deadline) reject('navigation_timeout');
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-    }
-    if (action === 'go' || (action !== 'go' && location?.url)) {
-      const deadline = Date.now() + options.timeout;
-      for (;;) {
-        const current = (await native.info()).url;
-        if (!expected || current === expected || current.startsWith(expected + '#')) break;
-        if (Date.now() >= deadline) reject('navigation_timeout');
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-    }
+  const options = {waitUntil:'domcontentloaded', timeout:15000};
+  const history = action === 'go' ? null : await historyFor(ws, tab);
+  check();
+  if (history && !history[action]) return history.location;
+  const {page} = tab;
+  if (!tab.nativePage && !page.nativePage) {
+    if (action === 'go') await page.goto(url, options);
+    else if (action === 'reload') await page.reload(options);
+    else if (action === 'back') await page.goBack(options);
+    else await page.goForward(options);
     return pageLocation(ws, tab);
   }
-  if (action === 'go') {
+
+  const expected = action === 'go' ? new URL(url).href : undefined;
+  const {native, generation, sameDocument} = await withNativePage(tab, async native => {
+    await native.enablePageEvents();
     check();
-    await page.goto(url, options);
-  } else {
-    const location = await pageLocation(ws, tab);
-    check();
-    if (action === 'back' && location.canGoBack) await page.goBack(options);
-    if (action === 'forward' && location.canGoForward) await page.goForward(options);
-    if (action === 'reload' && location.url) await page.reload(options);
+    const generation = native.documentGeneration;
+    const sameDocument = native.navigation?.routes;
+    if (action === 'go') await native.navigate(url);
+    else if (action === 'reload') await native.send('Page.reload', {ignoreCache:false});
+    else await native.send('Page.navigateToHistoryEntry', {entryId:history[action].id});
+    return {native, generation, sameDocument};
+  }, action === 'reload');
+  const deadline = Date.now() + options.timeout;
+  for (;;) {
+    const ready = await native.evaluate('document.readyState').catch(() => undefined);
+    const committed = native.documentGeneration > generation || (action !== 'reload' && native.navigation?.routes !== sameDocument);
+    if (committed && ['interactive','complete'].includes(ready)) {
+      const location = await pageLocation(ws, tab);
+      if (!expected || location.url === expected || location.url.startsWith(expected+'#')) return location;
+    }
+    if (Date.now() >= deadline) reject('navigation_timeout');
+    await new Promise(resolve => setTimeout(resolve, 25));
   }
-  return pageLocation(ws, tab);
 }
 
 async function dispatch(ws, tab, event, check) {

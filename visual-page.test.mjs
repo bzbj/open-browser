@@ -230,3 +230,55 @@ test('spatial key contract keeps holdMs optional and authority distinguishes own
   assert.throws(() => visual.authority(ws, tab, 'delegate-1', 'agent'), err =>
     err.code === 'pixel_permission_required' && err.nextAction === 'admin.setPixelPermission');
 });
+
+test('agent canvas holds survive calls, renew without repeating, and release before handoff',async t=>{
+  const {managedInput}=await import('./managed-input.mjs');
+  const site=createServer((req,res)=>res.writeHead(200,{'Content-Type':'text/html'}).end(`
+    <style>body{margin:0}</style><canvas width="100" height="100" tabindex=0></canvas>
+    <script>window.events=[];const c=document.querySelector('canvas');c.focus();
+    for(const type of ['keydown','keyup','click'])addEventListener(type,e=>{if(e.isTrusted)events.push(type)});</script>`));
+  site.listen(0,'127.0.0.1');await once(site,'listening');
+  const origin='http://127.0.0.1:'+site.address().port;
+  const browser=await launchBrowser();
+  const guard=managedInput({},()=>{},{forceFallback:true,allowFallback:true});
+  const engine=new BrowserService(browser,{setInputGuard:guard,withAgentInput:guard.withAgentInput});
+  t.after(async()=>{await engine.shutdown();await browser.close();site.closeAllConnections();await new Promise(r=>site.close(r))});
+  const call=(m,p,actor='owner')=>engine.call(m,p,'owner',actor);
+  const {workspaceId}=await call('createWorkspace',{name:'canvas hold',allowedOrigins:[origin]});
+  const h=await call('openPage',{workspaceId,url:origin});
+  const ws=engine.workspaces.get(workspaceId),tab=ws.pages.get(h.pageId);
+  const grant=(allow,principalId='owner')=>call('setPixelPermission',{workspaceId,principalId,origin,allow});
+  await grant(true);await grant(true,'peer');
+  const capture=async()=>{await delay(160);return call('captureVisual',{...h,liveCanvas:true,region:{x:0,y:0,width:100,height:100}})};
+  const run=async(frame,action,operationId=crypto.randomUUID(),actor='owner')=>{
+    const p={...h,documentId:frame.documentId,controlGeneration:frame.controlGeneration,operationId,
+      actions:[{kind:'spatial',frameId:frame.frameId,action}]};
+    await call('act',p,actor);await ws.tail;return call('getOperation',p,actor);
+  };
+  const down={type:'keyDown',x:15,y:15,key:'w',holdMs:2500},up={type:'keyUp'};
+  const events=()=>tab.page.evaluate(()=>window.events);
+  const first=await capture(),id=crypto.randomUUID();
+  for(let i=0;i<2;i++)assert.equal((await run(first,down,id)).state,'completed');
+  await tab.page.mouse.click(10,10);
+  assert.deepEqual(await events(),['keydown']);
+  assert.equal((await run(first,up,crypto.randomUUID(),'peer')).error,'stale_key_hold');
+  assert.equal((await run(await capture(),{type:'keyRenew',x:15,y:15,holdId:first.frameId,holdMs:1500})).state,'completed');
+  assert.deepEqual(await events(),['keydown']);
+  assert.equal((await run(first,up)).state,'completed');
+  for(const reason of ['expiry','blur','revoke','handoff']){
+    const frame=await capture();
+    assert.equal((await run(frame,{...down,holdMs:reason==='expiry'?180:2500})).state,'completed');
+    assert.equal((await run(first,up)).error,'stale_key_hold');
+    if(reason==='blur')await tab.page.evaluate(()=>document.querySelector('canvas').blur());
+    if(reason==='revoke')await grant(false);
+    if(reason==='handoff')await engine.handOff(ws,h.pageId,false);
+    if(reason!=='handoff'){
+      const deadline=Date.now()+1300;
+      while(Date.now()<deadline && (await events()).at(-1)!=='keyup') await delay(20);
+    }
+    assert.equal((await events()).at(-1),'keyup',reason);
+    if(reason==='blur')await tab.page.evaluate(()=>document.querySelector('canvas').focus());
+    if(reason==='revoke')await grant(true);
+  }
+  assert.deepEqual(await events(),Array(5).fill(['keydown','keyup']).flat());
+});

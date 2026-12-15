@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Brand the macOS CFT 159 UI resources in a staged app before signing."""
+"""Brand the macOS Chromium 161 UI resources in a staged app before signing."""
 import argparse
 from pathlib import Path
 import re
@@ -9,22 +9,19 @@ import struct
 HEADER = struct.Struct('<IB3xHH')
 ENTRY = struct.Struct('<HI')
 ALIAS = struct.Struct('<HH')
-# Reviewed against the pinned engine's English locale. 961 and 963 are
+# Reviewed against the pinned engine's English locale. 951 and 953 are
 # aliased window-title templates. Engine notices and credits have other IDs.
 DISPLAY = {
-    103: 'Google Chrome for Testing',
-    302: 'About &Google Chrome for Testing',
-    801: 'About Chrome for Testing',
-    802: 'Get help with Chrome for Testing',
-    925: 'Chrome for Testing',
-    961: '$1 - Google Chrome for Testing',
-    963: '$1 - Google Chrome for Testing',
-    1153: 'Customize Chrome for Testing',
+    103: 'Chromium',
+    302: 'About &Chromium',
+    801: 'About Chromium',
+    802: 'Get help with Chromium',
+    918: 'Chromium',
+    951: '$1 - Chromium',
+    953: '$1 - Chromium',
+    1127: 'Customize Chromium',
 }
-PRODUCT = re.compile(
-    r'(?:Google\s+)?Chrome(?:\s+for\s+Testing|\s+ya\s+(?:Majaribio|Kujaribia)'
-    r'|\s+para testes|\s+för testning|\s+na Pang-test|\s+для тестирования'
-    r'|-toetsweergawe|\s+สำหรับการทดสอบ|ን?\s+ለሙከራ)', re.IGNORECASE)
+PRODUCT = re.compile('Chromium|क्रोमियम|Çĥrömîûm', re.IGNORECASE)
 
 
 def resources(data):

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -17,6 +18,7 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   const {startApplication} = await import(entry('service.mjs'));
   const {OpenBrowserClient} = await import(entry('sdk.mjs'));
   const {extensionId} = await import(entry('chromium-host.mjs'));
+  const {stateDir} = await import(entry('paths.mjs'));
   const site = createServer((req, res) => {
     if (req.url === '/login') {
       res.writeHead(302, {'set-cookie':'fixture_session=active; Max-Age=3600; HttpOnly; SameSite=Strict; Path=/',location:'/'});
@@ -24,7 +26,7 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
     }
     if (req.headers.cookie !== 'fixture_session=active') return res.writeHead(401).end('Sign in');
     res.writeHead(200, {'content-type':'text/html'});
-    if (req.url === '/canvas') return res.end('<canvas tabindex="0" onclick="this.dataset.click=1" onkeydown="this.dataset.key=event.key"></canvas>');
+    if (req.url === '/canvas') return res.end('<canvas aria-label="Game board" tabindex="0" onclick="this.dataset.click=1" onkeydown="this.dataset.key=event.key">Your browser does not support the canvas tag.</canvas><canvas data-open-browser-private aria-label="Private board"></canvas><canvas hidden></canvas>');
     res.end('<button onclick="this.dataset.clicked=1">Save</button><main class="react-flow"><div class="react-flow__node selected" data-id="draft">Draft</div><span class="react-flow__edge" data-id="ab">Draft to output</span></main><article data-message-author-role="assistant">Finished <b data-open-browser-private>private</b></article><a download href="/result">Report</a>');
   });
   site.listen(0,'127.0.0.1');
@@ -39,31 +41,62 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
     await new Promise(resolve => site.close(resolve));
     await rm(dir, {recursive:true, force:true,maxRetries:6,retryDelay:200});
   });
+  function recoverable() {
+    const db = new DatabaseSync(path.join(stateDir, 'open-browser-access.sqlite'), {readOnly:true});
+    try {
+      return db.prepare('SELECT task FROM resumable_tabs WHERE expires > ?').all(Date.now() + 48 * 3600_000).map(row => row.task);
+    } finally { db.close(); }
+  }
   const start = () => startApplication({mode:'chromium',headless:true});
   app = await start();
   const ctx = app.sharedContext;
   const other = await ctx.newPage(), chosen = await ctx.newPage();
   await other.goto(origin + '/login');
   await chosen.goto(origin);
-  await chosen.evaluate(() => { document.querySelector('button').textContent = 'Selected session'; });
   const worker = ctx.serviceWorkers()[0];
   await chosen.bringToFront();
-  const target = await worker.evaluate(async () => {
-    const [tab] = await chrome.tabs.query({active:true, lastFocusedWindow:true});
+  const getActiveTarget = async worker => worker.evaluate(async () => {
+    const [tab] = await chrome.tabs.query({active:true,lastFocusedWindow:true});
     return (await chrome.debugger.getTargets()).find(t => t.tabId === tab.id && t.type === 'page');
   });
+  const target = await getActiveTarget(worker);
   const newTask = async () => ({workspaceId:(await api.createWorkspace({name:'Session review'})).workspaceId});
   const ws = await newTask();
-  const panel = await ctx.newPage();
-  await panel.goto('chrome-extension://' + extensionId + '/popup.html#tab-' + target.tabId);
-  await chosen.bringToFront();
-  await panel.locator('#adopt-alias').fill('Work');
+  await other.bringToFront();
+  const otherTarget = await getActiveTarget(worker);
+  const openMenu = async () => {
+    const panelURL = 'chrome-extension://' + extensionId + '/popup.html#tab-' + target.tabId;
+    await worker.evaluate(() => chrome.contextMenus.update('assign-tab', {enabled:true}));
+    const created = ctx.waitForEvent('page', {timeout:5000});
+    await worker.evaluate(async tabId => {
+      await openTabMenu(await chrome.tabs.get(tabId));
+    }, target.tabId);
+    const panel = await created;
+    await panel.waitForURL(panelURL, {timeout:3000});
+    return panel;
+  };
+  assert.notEqual(otherTarget.tabId, target.tabId);
+  const stale = await openMenu();
+  const offer = (panel, params) => panel.evaluate(params => chrome.runtime.sendMessage({
+    method:'offerCurrentTab', params,
+  }), params);
+  assert.equal((await offer(stale, {...ws,tabId:otherTarget.tabId,targetId:otherTarget.id,origin})).error, 'adoption_page_changed');
+  await chosen.goto(origin.replace('127.0.0.1','localhost'));
+  assert.equal((await offer(stale, {...ws,tabId:target.tabId,targetId:target.id,origin:origin.replace('127.0.0.1','localhost')})).error, 'adoption_page_changed');
+  await stale.close();
+  await chosen.goto(origin);
+  await chosen.evaluate(() => { document.querySelector('button').textContent = 'Selected session'; });
+  const panel = await openMenu();
+  assert.deepEqual(recoverable(), []);
+  assert.equal(await worker.evaluate(async id => (await chrome.tabs.get(id)).active, target.tabId), false);
+  assert.equal(await panel.evaluate(() => document.querySelectorAll('#adopt-alias, #resume-tab').length), 0);
   const startTime = performance.now();
   const {nextCursor} = await api.eventCursor(ws.workspaceId);
   await panel.locator('#adopt').click();
   const {event} = await api.waitForEvent(ws,{after:nextCursor,kind:'page_bound',timeoutMs:3000});
   assert.ok(event);
   const page = {...ws,pageId:event.pageId};
+  assert.deepEqual(recoverable(), [ws.workspaceId]);
   const first = await api.reattachPage(page);
   t.diagnostic('user selection to first observation: ' + Math.round(performance.now()-startTime) + ' ms');
   assert.match(first.text,/Selected session/);
@@ -88,7 +121,7 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   }
   const state = await api.getWorkspace(ws.workspaceId);
   await assert.rejects(api.call('getWorkspace',{...ws,profileId:'different'}),{code:'profile_mismatch'});
-  assert.equal(state.accountAlias, 'Work');
+  assert.ok(!Object.hasOwn(state, 'accountAlias'));
   assert.equal(state.pages.length, 1);
   assert.equal(state.pages[0].readyForAgent,true);
   assert.equal(state.pages[0].syncState,'synced');
@@ -112,14 +145,24 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   await chosen.locator('.react-flow__node').evaluate(el=>el.classList.remove('selected'));
   assert.notEqual((await api.canvasSnapshot(page)).snapshotVersion, canvas.snapshotVersion);
   await chosen.goto(origin + '/canvas');
+  const board = await api.observe(page);
+  assert.doesNotMatch(board.text, /does not support/);
+  assert.equal(board.canvas?.inspect, 'canvasSnapshot');
+  assert.equal(board.canvas.visualStatus, 'pixel_permission_required');
+  assert.equal(board.canvas.grant, 'extension_pixel_permission');
   const unsupported = await api.canvasSnapshot(page);
+  assert.deepEqual(unsupported.surfaces.map(s => s.label), ['Game board']);
+  assert.equal(unsupported.surfaces[0].bounds.width, 300);
+  assert.equal(unsupported.surfaces[0].bounds.height, 150);
   assert.equal(unsupported.reason,'canvas_without_semantic_adapter');
   assert.equal(unsupported.semanticStatus,'unsupported');
   assert.equal(unsupported.fallback.visualStatus,'pixel_permission_required');
   assert.equal(unsupported.fallback.grant,'extension_pixel_permission');
   await panel.reload();
   await panel.locator('#pixel-permission').filter({hasText:msg('Allow screenshots for this task · {0}', origin)}).click();
+  await panel.close();
   assert.equal((await api.canvasSnapshot(page)).fallback.visual,'captureVisual');
+  assert.equal((await api.observe(page)).canvas.visual, 'captureVisual');
   for (const type of ['click','key']) {
     await new Promise(resolve => setTimeout(resolve,160));
     const frame = await api.captureVisual(page,{region:{x:0,y:0,width:220,height:120}});
@@ -129,8 +172,8 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
     const result = await api.getOperation(ws.workspaceId,operationId,{waitMs:3000});
     assert.equal(result.state,'completed',JSON.stringify(result));
   }
-  assert.equal(await chosen.locator('canvas').getAttribute('data-key'),'a');
-  assert.equal(await chosen.locator('canvas').getAttribute('data-click'),'1');
+  assert.equal(await chosen.locator('canvas[tabindex]').getAttribute('data-key'),'a');
+  assert.equal(await chosen.locator('canvas[tabindex]').getAttribute('data-click'),'1');
   await chosen.goto(origin);
   const beforeBlock = await api.observe(page);
   const save = beforeBlock.elements.find(el => el.name === 'Save');
@@ -160,6 +203,7 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   const receipt = await api.finishWorkspace(ws.workspaceId,[],'done',preview.previewId);
   assert.equal(receipt.state,'completed');
   assert.equal(chosen.isClosed(),false);
+  assert.deepEqual(recoverable(), []);
   const next = await newTask();
   async function adopt(work) {
     const offer = await app.hostCall('offerCurrentTab',{...work,targetId:target.id,origin});
@@ -169,24 +213,23 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   await chosen.reload();
   await assert.rejects(api.adoptCurrentTab(next.workspaceId,oldOffer.adoptionToken),{code:'adoption_expired'});
   const adoptedAgain = await adopt(next);
+  assert.deepEqual(recoverable(), [next.workspaceId]);
   await api.closeWorkspace(next.workspaceId);
+  assert.deepEqual(recoverable(), []);
   assert.equal(chosen.isClosed(),false);
   const last = await newTask();
   const finalPage = await adopt(last);
   await chosen.close();
   await assert.rejects(api.reattachPage(finalPage),{code:'page_not_found'});
   assert.equal((await api.getWorkspace(last.workspaceId)).pageAvailability,'closed');
+  assert.deepEqual(recoverable(), []);
   assert.equal(await other.locator('button').innerText(),'Save');
   const restartTarget = await ctx.newPage();
   await restartTarget.goto(origin + '/resume');
   await restartTarget.bringToFront();
-  const getActiveTarget = async worker => worker.evaluate(async () => {
-    const [tab] = await chrome.tabs.query({active:true,lastFocusedWindow:true});
-    return (await chrome.debugger.getTargets()).find(t => t.tabId === tab.id && t.type === 'page');
-  });
   const restartWork = await newTask();
   const historyKey = await restartTarget.evaluate(() => navigation.currentEntry.key);
-  const bound = await app.hostCall('offerCurrentTab',{...restartWork,targetId:(await getActiveTarget(worker)).id,origin,bindOnApproval:true,resumeOnRestart:true});
+  const bound = await app.hostCall('offerCurrentTab',{...restartWork,targetId:(await getActiveTarget(worker)).id,origin,bindOnApproval:true});
   const live = await api.reattachPage(bound);
   const saveBeforeRestart = await api.observeAndAct(bound,{waitMs:3000,
     actions:[{kind:'click',ref:live.elements.find(el => el.name === 'Save').ref}]});

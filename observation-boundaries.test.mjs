@@ -28,6 +28,25 @@ async function setup(t,origin,allowedOrigins=[origin]) {
   return {workspaceId,call,ws,handle,page,act,observe};
 }
 
+test('canvas revisions track actual content when a site omits or reuses its version', async t => {
+  const origin=await site(t,()=>'<canvas></canvas>');
+  const {page,handle,call}=await setup(t,origin);
+  await page.evaluate(()=>{window.__openBrowserCanvasSnapshot=()=>({
+    snapshotVersion:window.tag, nodes:[{id:'current',label:window.label}],edges:[],messages:[],attachments:[]
+  });});
+  const read=async label=>{
+    await page.evaluate(value=>{window.label=value;},label);
+    return (await call('canvasSnapshot',handle)).snapshotVersion;
+  };
+  for(const tag of [null,'fixed']) {
+    await page.evaluate(value=>{window.tag=value;},tag);
+    const first=await read('before');
+    assert.equal(typeof first, 'string');
+    assert.equal(await read('before'),first);
+    assert.notEqual(await read('after'),first);
+  }
+});
+
 test('observation cursors bind identity, role, page document and control while redacting split credentials',async t=>{
   const secret='MASKLEFT-MASKRIGHT';
   const origin=await site(t,()=>'<p>'+'a'.repeat(7992)+secret+'z'.repeat(20)+'</p><button style="position:fixed;top:2px;left:2px">Inside</button><button style="position:fixed;top:500px">Outside</button>');
@@ -65,6 +84,34 @@ test('observation cursors bind identity, role, page document and control while r
   first=await observe({limit:1});
   await call('takeControl',handle);await call('returnToAgent',{workspaceId});
   await assert.rejects(observe({cursor:first.nextCursor}),{code:'stale_cursor'});
+});
+
+test('same-process private and hidden frame owners are excluded before binding controls', async t=>{
+  const origin=await site(t,url=>url==='/' ?
+    '<iframe src="/public"></iframe><iframe data-open-browser-private src="/private"></iframe><iframe hidden src="/hidden"></iframe>' :
+    '<button>'+url.slice(1)+'</button>');
+  const {observe,page}=await setup(t,origin);
+  await page.waitForLoadState('load');
+  for (const readOnly of [false,true]) {
+    const view=await observe({frameControls:true},'owner',readOnly);
+    assert.deepEqual(view.frames.map(f=>f.elements[0].name),['public']);
+  }
+});
+
+test('a frame observation keeps same-process Enter bound to the observed child', async t=>{
+  const origin=await site(t,url=>url==='/child'
+    ? '<button onclick="this.textContent=event.isTrusted?&quot;Pressed&quot;:&quot;Unexpected&quot;">Child</button>'
+    : '<button>Main</button><iframe src="/child"></iframe>');
+  const {observe,act,page}=await setup(t,origin);
+  await page.waitForLoadState('load');
+  const options={frameControls:true};
+  const view=await observe(options);
+  const child=view.frames[0].elements.find(e=>e.name==='Child');
+  const receipt=await act(view,{kind:'press',ref:child.ref,key:'Enter'});
+  assert.equal(receipt.state,'completed',JSON.stringify(receipt));
+  const after=await observe(options);
+  assert.equal(after.frames[0].elements[0].name,'Pressed');
+  assert.equal(after.elements[0].name,'Main');
 });
 
 test('authorized cross-origin references respect private, sandbox, read-only, credential scope, navigation and handoff',async t=>{

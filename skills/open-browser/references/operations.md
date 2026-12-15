@@ -2,12 +2,14 @@
 
 ## Agent 控制时的输入保护
 
-工作区进入 `agent` 状态后，受管页面的内容区域会强制锁定人工鼠标、触控板和键盘输入。Agent 的每个写入动作在服务端打开一次短暂的派发窗口，动作结束后立即重新锁定。地址栏、标签栏和工作区控制条仍可使用。页面底部的 **人工接管** 是唯一的人工输入入口，接管完成后页面会显示 **交回 Agent**。
+工作区进入 `agent` 状态后，受管页面会拦截人工鼠标、触控板和键盘输入。服务在派发 Agent 动作时短暂放行，完成后重新锁定。地址栏、标签栏和工作区控制条仍可使用。用户可通过工具栏接管，macOS 也可点击页面底部的 **人工接管**。点击 **交回 Agent** 后，用 `reattachPage` 获取新观察再继续。
 
-`getWorkspace` 的 `security.inputGuard` 会报告 `native` 或 `fallback`。`native` 使用带有 open-browser 输入补丁的 Chromium，`fallback` 使用受管页面的捕获层并保持相同的接管状态机。没有该补丁的 Dev 构建可启用 `fallback`。只有明确设置 `OPEN_BROWSER_INPUT_GUARD=off` 才会关闭保护，适合诊断场景。Agent 操作期间不要继续使用旧的人工输入结果，交回后先重新 `observe`。
+桌面版默认用 `fallback` 在受管页捕获输入。`getWorkspace` 返回的 `security.inputGuard` 表示输入保护方式。`native` 需要带输入保护补丁的 Chromium。两种模式都使用自研原生 CDP 驱动。
 
 
 单页授权绑定当前任务和站点。任务结束时原页自动保留。用 `previewFinish` 核对 `keptPageIds` 和 `closedPageIds`，将返回的 `previewId` 及原选择传入 `finishWorkspace`。遇到 `finish_preview_changed` 时重新预览。
+
+出现 `observe.canvas` 时先调用 `canvasSnapshot`。可选的 `surfaces` 列出可见画布的标签和 CSS 坐标范围。没有语义数据时按 `fallback.grant` 请求授权，获准后用 `captureVisual` 获取新画面。画布范围不能作为控件引用。
 
 对于 React Flow 画布或带消息角色标记的聊天区，`canvasSnapshot` 返回已渲染的节点、边、消息和下载链接标签。操作后可再读一次核对结果，`snapshotVersion` 随快照内容或控制代次变化。返回 `unsupported` 时使用普通观察或已授权的画面。
 
@@ -33,6 +35,10 @@ Godot 等持续重绘且只有一个画布的游戏可在 captureVisual 中传 l
 
 画布、拖拽或触摸操作先运行 `capabilities`。具有页面像素权限时，调用 `captureVisual`，传页面句柄及可选的 `region:{x,y,width,height}` 或最新元素 `ref`。PNG 的左上角对应返回的 `clip.x,clip.y`，坐标均为视口 CSS 像素。返回的 `frameId` 有效 8 秒，可用一次。通过 `act` 传同一帧的文档和控制代次，以及 `{"kind":"spatial","frameId":"<帧 ID>","action":{"type":"click","x":50,"y":50}}`。可用类型包括 click、hover、tap、drag（toX/toY）、scroll（deltaX/deltaY）、key（keys，可选 holdMs 1–5000）和 text（text）。表单控件及私有区域已遮盖，登录继续使用语义引用。遇到 `stale_visual_frame` 时重新截图；若操作回执为 `outcome_unknown`，先核对业务结果。工作区所有者可请用户在所选页面的扩展内点击「允许本任务截图」，核对任务和站点，也可在同处撤销。委托调用方的像素权限由本机管理员通过 `admin.setPixelPermission` 授予到指定工作区、调用方及来源。
 
+跨调用按住单个按键时，先聚焦已授权的唯一画布并用 `liveCanvas:true` 截图。用该帧发出单条 `spatial` 动作 `{"type":"keyDown","x":30,"y":30,"key":"w","holdMs":1500}`，保留原始 `frameId` 作为按住凭据。仅支持小写字母、数字、方向键和 Space。期限为 100 至 5000 毫秒。续期需在到期前重新截图，在新帧上使用 `{"type":"keyRenew","x":30,"y":30,"holdId":"原始帧 ID","holdMs":1500}`。松开时用原始 `frameId` 和 `{"type":"keyUp"}`，无需新截图。每条动作单独调用 act，使用不同的 operationId。每个页面同时只允许按住一个键。失焦、到期、撤权或接管会触发释放，遇到 key_release_unknown 应检查页面再决定是否交接。
+
+仅检查已运行的服务时，给 Skill 启动器设置 `OPEN_BROWSER_AUTOSTART=0`。通过 CLI 或 MCP 调用 `capabilities` 并传 `{"probeBrowser":true}`，核对 `connection.service` 和 `connection.browser` 是否为 `ready`。若缺少 `connection`，先核对服务端和客户端版本。外部 CUA 由独立宿主发现浏览器。
+
 PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表示等待后重新观察，`status:unsupported` 表示 Chromium 内置查看器没有语义文本适配器，应通过页面下载并用 `listDownloads`/`keepDownload` 交付。`nextAction` 给出下一步。原生 PDF 文本提取和 OCR 仍需显式能力与授权，不会隐式读取文档。
 
 ### 长页面、弹窗和下载
@@ -49,11 +55,13 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 
 点击前以 `eventCursor` 保存工作区 nextCursor，触发后调用 `waitForEvent`，传同一页面句柄、after、kind（popup / download / dialog）、可选 operationId 和 timeoutMs（1–10000）。也可先发起等待再点击。超时返回 event:null，可从原游标继续；收到事件后使用 nextCursor。resourceId 对应子页、下载或对话框 ID。异步下载只能可靠归到页面时，省略 operationId 过滤。只读委托可查看事件，响应对话框和上传仍需控制权。
 
-- 中断后用 `getRecoverySummary` 传工作区 ID。对 `observe` 标记的页重新观察，`handle_unavailable` 表示旧句柄已失效。对 `verify_site` 先核对网站结果，`already_completed` 表示已记录完成。交付回执的 `keptPageIds` 记录已移交的标签，`deliveries` 列出已确认保留的下载 ID，`outputs` 列出可续读的本地输出 ID。回执与资料分页分别使用 `nextCursor → after` 和 `nextObjectCursor → objectsAfter`。
+- 中断后用 `getRecoverySummary` 传工作区 ID。遇到 `handOff` 时停止重试，按工作区调用一次 `handOff`。遇到 `wait_for_agent_control` 时等待用户交回控制权。对 `observe` 标记的页重新观察，`handle_unavailable` 表示旧句柄已失效。对 `verify_site` 先核对网站结果，`already_completed` 表示已记录完成。交付回执的 `keptPageIds` 记录已移交的标签，`deliveries` 列出已确认保留的下载 ID，`outputs` 列出可续读的本地输出 ID。回执与资料分页分别使用 `nextCursor → after` 和 `nextObjectCursor → objectsAfter`。
 
 - 创建工作区可传 `profileId`，服务核对它与已连接账号资料一致，返回并在接管面板显示资料名。多个账号分别启动对应的 `OPEN_BROWSER_PROFILE` 实例。CLI、MCP 通过同名环境配置连接，SDK 可用 `new OpenBrowserClient({profileId:'work'})` 选择本机已启动的命名实例。
 
 ### 按网站运行流程
+
+例如，在键盘工作流的 steps 里填入 `[{"kind":"press","target":{"role":"button","name":"下一步"},"key":"Enter"},{"kind":"expect","target":{"role":"button","name":"继续"},"timeoutMs":3000}]`。每次按键重新定位目标。条件未满足时，流程停止。结果不明时先检查页面，再决定是否重试。
 
 将 [登录后导出](../workflows/login-export.json) 或 [上传后核对](../workflows/upload-verify.json) 保存为本地模板，按实际站点填写精确的 `origin`、控件角色、名称和成功条件。调用 `runWorkflow` 时传页面句柄、最新 `documentId`、`controlGeneration`、唯一 `operationId`、模板对象 `workflow`，以及本次运行的 `bindings`。例如 `{"attachment":"已授权 fileId"}` 或 `{"password":"已绑定 credentialRef"}`。模板仅保存参数名，每次运行时提供授权引用。服务端逐步重新观察、核对来源和控制权。
 
@@ -62,6 +70,8 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 - 使用 `capabilities` 确认服务提供的方法和限额，`--schema` 输出当前 CLI 的全部方法和参数。遇到不支持的方法时以服务端返回的能力为准。
 - `diagnoseOperation` 接受 `workspaceId` 和 `operationId`，返回已完成步数、是否记录过派发、故障类别和建议处置。桌面工作区面板也可预览并保存同一份脱敏 JSON。结果为 `check_site_result` 时先用页面的业务结果核实是否生效。
 
+下载事件为 `origin_denied` 时，在 `getWorkspace.blockedOrigins` 核对实际文件来源。确认后用 `grantOrigin` 授予该来源的 `download` 权限，仅允许接收附件。再次下载前先检查已有文件。单标签授权不支持扩展来源。
+
 当 `observe` 返回 `blockedRequests` 或 `getWorkspace` 返回 `blockedOrigins` 时，先核对来源和资源类型。用户或 Agent 取得当前工作区控制权后，可用 `grantOrigin` 传入最新 `controlGeneration`、完整 `origin` 和 `scope`。`resource` 只放行图片、字体、样式和媒体，`navigation` 才允许文档和脚本等完整站点能力。授权后重新 `observe` 或重新执行原操作。
 
-<!-- source-sha256: 4e3bf0d1354cfb34711c456bb60642d8530dc93e617797bf9fe696b74d33cd87 -->
+<!-- source-sha256: 24a92e35458d339a1d6cbe7f0adf253f8644ef40de4f264e8028c1e051459601 -->

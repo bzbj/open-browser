@@ -1,10 +1,14 @@
 # Open Browser desktop packages
 
+The bundled engine is an [upstream Chromium snapshot](https://www.chromium.org/getting-involved/download-chromium/) pinned to 161.0.8217.0 (r1770805). This build is for evaluation. It does not follow the Chrome Stable channel or update itself. Install a newer open-browser build to receive engine fixes. Use a separate profile for evaluation because newer Chromium versions may migrate profile data.
+
 ## Install and start
 
 - **macOS.** Download the DMG for Apple Silicon (arm64) or Intel (x64), open it, and drag the app to Applications. Launch `open-browser.app`.
 - **Windows x64.** Extract the entire `open-browser-win32-x64.zip` archive and run `open-browser.cmd`. To create a desktop shortcut, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\create-shortcut.ps1` in the extracted directory.
 - **Linux x64.** Extract `open-browser-linux-x64.tar.gz` and run `./open-browser` from a graphical desktop session. For a menu entry, run `./node/bin/node install-menu-entry.mjs`. Install the system libraries required by Chromium with the package manager for the target distribution.
+
+On Apple Silicon, use the arm64 package. The Intel build can time out during Chromium startup under Rosetta. If you installed the Intel build on an Apple Silicon Mac, quit it and install the arm64 build without deleting your browser profile.
 
 Both portable packages contain Node, Chromium, the extension and the local service. Recreate the shortcut or menu entry if you move the extracted directory. The portable package includes the Chinese instructions as `README.zh-CN.md`.
 

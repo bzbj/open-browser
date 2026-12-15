@@ -67,8 +67,10 @@ export class NativeCdpPage extends EventEmitter {
     this.closed = false;
     this.executionContextId = undefined;
     this.documentGeneration = 0;
+    this.navigation = {documents:0, routes:0};
     this.pageEventsEnabled = false;
     this.runtimeEventsEnabled = false;
+    this.documentContexts = new Map();
     this.frameContexts = new Map();
     let pointer = {x:0, y:0};
     this.mouse = {
@@ -132,17 +134,17 @@ export class NativeCdpPage extends EventEmitter {
     });
   }
 
-  async info() {
-    const result = await this.send('Target.getTargetInfo');
+  async info(options) {
+    const result = await this.send('Target.getTargetInfo', {}, options);
     this.targetInfo = result.targetInfo || this.targetInfo;
     return this.targetInfo;
   }
 
-  async navigate(url) {
+  async navigate(url, options) {
     if (typeof url !== 'string' || !/^(?:https?|chrome-extension|chrome|about|data):/i.test(url)) {
       throw Object.assign(new TypeError('navigate requires an HTTP(S), extension, data or internal browser URL'), {code: 'invalid_url'});
     }
-    const result = await this.send('Page.navigate', {url});
+    const result = await this.send('Page.navigate', {url}, options);
     if (result?.frameId) this.mainFrameId = result.frameId;
     return result;
   }
@@ -151,12 +153,13 @@ export class NativeCdpPage extends EventEmitter {
     return this.evaluate('document.title');
   }
 
-  async keyEvent(type, key) {
+  async keyEvent(type, key, text) {
     if (typeof key !== 'string' || !key) throw new TypeError('key must be a non-empty string');
     const special = {
       Enter: {key:'Enter',code:'Enter',keyCode:13}, Tab:{key:'Tab',code:'Tab',keyCode:9},
       Escape:{key:'Escape',code:'Escape',keyCode:27}, Backspace:{key:'Backspace',code:'Backspace',keyCode:8},
-      Delete:{key:'Delete',code:'Delete',keyCode:46}, ArrowLeft:{key:'ArrowLeft',code:'ArrowLeft',keyCode:37},
+      PageUp:{key:'PageUp',code:'PageUp',keyCode:33}, PageDown:{key:'PageDown',code:'PageDown',keyCode:34},
+      ' ':{key:' ',code:'Space',keyCode:32}, Delete:{key:'Delete',code:'Delete',keyCode:46}, ArrowLeft:{key:'ArrowLeft',code:'ArrowLeft',keyCode:37},
       ArrowRight:{key:'ArrowRight',code:'ArrowRight',keyCode:39}, ArrowUp:{key:'ArrowUp',code:'ArrowUp',keyCode:38},
       ArrowDown:{key:'ArrowDown',code:'ArrowDown',keyCode:40}, Space:{key:' ',code:'Space',keyCode:32},
       Home:{key:'Home',code:'Home',keyCode:36}, End:{key:'End',code:'End',keyCode:35},
@@ -165,15 +168,16 @@ export class NativeCdpPage extends EventEmitter {
     }[key] || (/^[0-9]$/.test(key)
       ? {key, code:`Digit${key}`, keyCode:key.charCodeAt(0)}
       : {key, code:key.length === 1 ? `Key${key.toUpperCase()}` : key, keyCode:key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0});
-    await this.send('Input.dispatchKeyEvent', {type, ...special, windowsVirtualKeyCode:special.keyCode});
+    await this.send('Input.dispatchKeyEvent', {type, ...special, windowsVirtualKeyCode:special.keyCode,
+      ...(text !== undefined && {text, unmodifiedText:text})});
     return {key};
   }
 
-  async evaluate(expression, {awaitPromise = false, returnByValue = true, userGesture = false} = {}) {
+  async evaluate(expression, {uniqueContextId, timeoutMs, awaitPromise = false, returnByValue = true, userGesture = false} = {}) {
     if (typeof expression !== 'string' || !expression.trim()) throw new TypeError('expression must be a non-empty string');
     const result = await this.send('Runtime.evaluate', {
-      expression, awaitPromise, returnByValue, userGesture,
-    });
+      expression, awaitPromise, returnByValue, userGesture, ...(uniqueContextId && {uniqueContextId}),
+    }, timeoutMs === undefined ? undefined : {timeoutMs});
     if (result.exceptionDetails) {
       const description = result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Evaluation failed';
       throw Object.assign(new Error(description), {code: 'evaluation_failed', details: result.exceptionDetails});
@@ -195,8 +199,7 @@ export class NativeCdpPage extends EventEmitter {
   async evaluateIsolatedInFrame(frameId, expression, options = {}) {
     if (frameId !== undefined && (typeof frameId !== 'string' || !frameId)) throw new TypeError('frameId is required');
     if (!frameId) {
-      const tree = await this.send('Page.getFrameTree');
-      frameId = tree.frameTree?.frame?.id;
+      frameId = (await this.frameTree())?.frame?.id;
     }
     if (!frameId) throw Object.assign(new Error('Frame is unavailable'), {code: 'target_unavailable'});
     const contextKey = frameId;
@@ -233,8 +236,7 @@ export class NativeCdpPage extends EventEmitter {
 
   async #evaluateIsolatedFresh(expression, options = {}, frameId = undefined) {
     if (!frameId) {
-      const tree = await this.send('Page.getFrameTree');
-      frameId = tree.frameTree?.frame?.id;
+      frameId = (await this.frameTree())?.frame?.id;
     }
     if (!frameId) throw Object.assign(new Error('Frame is unavailable'), {code:'target_unavailable'});
     const world = await this.send('Page.createIsolatedWorld', {
@@ -267,10 +269,10 @@ export class NativeCdpPage extends EventEmitter {
    * navigation or a renderer replacement, so callers must scope it to a page
    * snapshot and re-observe after a document change.
    */
-  async snapshot({root = undefined, interestingOnly = false} = {}) {
+  async snapshot({root = undefined, interestingOnly = false, frameId} = {}) {
     let result;
     if (root === undefined) {
-      result = await this.send('Accessibility.getFullAXTree', {interestingOnly});
+      result = await this.send('Accessibility.getFullAXTree', {interestingOnly, ...(frameId && {frameId})});
     } else {
       const backendNodeId = Number(root);
       if (!Number.isSafeInteger(backendNodeId) || backendNodeId < 1)
@@ -373,16 +375,12 @@ export class NativeCdpPage extends EventEmitter {
         await this.send('Runtime.releaseObject', {objectId: resolved.object.objectId}).catch(() => {});
       }
     }
-    // Background tabs in Chromium can stall Input.dispatchMouseEvent(mouseMoved)
-    // for ~5s until a compositor frame ack times out unless Blink focus is
-    // emulated for this WebContents. Emulated focus stays isolated to this page
-    // and never steals OS or active-tab focus.
+    // Emulate renderer focus without activating the tab or taking OS focus.
     const emulatedFocus = await this.send('Emulation.setFocusEmulationEnabled', {enabled: true})
       .then(() => true, () => false);
     let dialogListener;
     let dialogTriggered = false;
     try {
-      await this.send('Input.dispatchMouseEvent', {type: 'mouseMoved', ...point, button: 'none'});
       const dialogOpened = new Promise(resolve => {
         dialogListener = event => {
           if (event?.method === 'Page.javascriptDialogOpening') {
@@ -392,33 +390,27 @@ export class NativeCdpPage extends EventEmitter {
         };
         eventPage.on('cdpEvent', dialogListener);
       });
-      let pressedError;
-      const pressed = this.send('Input.dispatchMouseEvent', {type: 'mousePressed', ...point, button, clickCount})
-        .catch(error => { pressedError = error; throw error; })
-        .catch(() => {});
-      // A modal dialog can hold the pressed command open until it is answered.
-      // Do not wait for that response before giving the dialog event a chance to
-      // arrive on the observer session.
-      const result = await Promise.race([
-        dialogOpened.then(() => 'dialog'),
-        pressed.then(() => 'pressed'),
-        new Promise(resolve => setTimeout(() => resolve('timeout'), 200)),
-      ]);
-      if (result === 'dialog') {
-        pressed.catch(() => {});
-        return {point, backendNodeId: Number(backendNodeId), dialog: true};
+      // Dialogs can suspend either CDP command until the user responds.
+      // Otherwise await Chromium's acknowledgement, including a late error.
+      // Chromium buffers a lone pointer move until its next compositor frame.
+      // Queue the press on the same ordered session to flush that move even
+      // when the window is occluded. Release only after the press is confirmed.
+      const moved = this.send('Input.dispatchMouseEvent', {type: 'mouseMoved', ...point, button: 'none'});
+      // On a fresh document Chromium can drop the first pointerdown if the
+      // initial move has not arrived yet. Track the long-lived observer rather
+      // than the transient input session, and prime again after navigation.
+      if (eventPage.pointerDocument !== eventPage.documentGeneration) {
+        await Promise.race([moved, dialogOpened]);
+        if (dialogTriggered) return {point, backendNodeId: Number(backendNodeId), dialog: true};
+        eventPage.pointerDocument = eventPage.documentGeneration;
       }
-      if (pressedError) throw pressedError;
-      let releasedError;
-      const released = this.send('Input.dispatchMouseEvent', {type: 'mouseReleased', ...point, button, clickCount})
-        .catch(error => { releasedError = error; });
-      // A renderer can report the modal only after the pressed/released command
-      // pair has completed. Keep the listener alive through that turn so the
-      // dialog controller receives the event instead of treating the click as a
-      // normal completed action.
-      await Promise.race([dialogOpened, released, new Promise(resolve => setTimeout(resolve, 200))]);
+      const pressed = this.send('Input.dispatchMouseEvent', {type: 'mousePressed', ...point, button, clickCount});
+      const acknowledgements = await Promise.race([dialogOpened, Promise.allSettled([moved, pressed])]);
       if (dialogTriggered) return {point, backendNodeId: Number(backendNodeId), dialog: true};
-      if (releasedError) throw releasedError;
+      if (acknowledgements[1].status === 'rejected') throw acknowledgements[1].reason;
+      await Promise.race([dialogOpened, this.send('Input.dispatchMouseEvent', {type: 'mouseReleased', ...point, button, clickCount})]);
+      if (dialogTriggered) return {point, backendNodeId: Number(backendNodeId), dialog: true};
+      if (acknowledgements[0].status === 'rejected') throw acknowledgements[0].reason;
       return {point, backendNodeId: Number(backendNodeId)};
     } finally {
       if (dialogListener) eventPage.off('cdpEvent', dialogListener);
@@ -440,28 +432,40 @@ export class NativeCdpPage extends EventEmitter {
     return {point, backendNodeId: Number(backendNodeId)};
   }
 
-  async press(backendNodeId, key) {
+  async press(backendNodeId, key, target, {focused = false} = {}) {
     if (typeof key !== 'string' || !key) throw new TypeError('key must be a non-empty string');
-    const point = await this.#boxFor(backendNodeId);
-    // Keyboard events target the focused renderer element.  A native CDP
-    // backend node is not automatically focused by moving the pointer, so
-    // focus it explicitly before dispatching the key sequence.
-    await this.send('DOM.focus', {backendNodeId: Number(backendNodeId)}).catch(() => {});
-    const special = {
-      Enter: {key: 'Enter', code: 'Enter', keyCode: 13},
-      Tab: {key: 'Tab', code: 'Tab', keyCode: 9},
-      Escape: {key: 'Escape', code: 'Escape', keyCode: 27},
-      Backspace: {key: 'Backspace', code: 'Backspace', keyCode: 8},
-      Delete: {key: 'Delete', code: 'Delete', keyCode: 46},
-      ArrowLeft: {key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37},
-      ArrowRight: {key: 'ArrowRight', code: 'ArrowRight', keyCode: 39},
-      ArrowUp: {key: 'ArrowUp', code: 'ArrowUp', keyCode: 38},
-      ArrowDown: {key: 'ArrowDown', code: 'ArrowDown', keyCode: 40},
-    }[key] || {key, code: key.length === 1 ? `Key${key.toUpperCase()}` : key, keyCode: key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0};
-    await this.send('Input.dispatchMouseEvent', {type: 'mouseMoved', ...point});
-    await this.send('Input.dispatchKeyEvent', {type: 'keyDown', ...special});
-    if (key.length === 1) await this.send('Input.dispatchKeyEvent', {type: 'char', text: key, ...special});
-    await this.send('Input.dispatchKeyEvent', {type: 'keyUp', ...special});
+    if (!target) await this.#boxFor(backendNodeId);
+    // DOM.focus selects the element. Background renderers additionally need
+    // page-local focus emulation to receive trusted key events.
+    let received;
+    let emulate = !target || !focused;
+    const enableFocus = () => this.send('Emulation.setFocusEmulationEnabled', {enabled:true});
+    try {
+      const focus = await Promise.allSettled([
+        emulate ? enableFocus() : undefined,
+        target ? target.focus(key) : this.send('DOM.focus', {backendNodeId: Number(backendNodeId)}),
+      ]);
+      for (const command of focus) if (command.status === 'rejected') throw command.reason;
+      // The tab may have gone into the background since the hit test.
+      if (!emulate && focus[1].value?.focused === false) {
+        emulate = true;
+        await enableFocus();
+      }
+      const text = key === 'Enter' ? '\r' : key.length === 1 ? key : undefined;
+      // Send both events in order on this session. A lost acknowledgement
+      // for keyDown must not leave the renderer with a stuck key.
+      const events = await Promise.allSettled([
+        this.keyEvent(text === undefined ? 'rawKeyDown' : 'keyDown', key, text),
+        this.keyEvent('keyUp', key),
+      ]);
+      for (const event of events) if (event.status === 'rejected') throw event.reason;
+    } finally {
+      [received] = await Promise.all([
+        target?.finish().catch(() => false),
+        emulate && this.send('Emulation.setFocusEmulationEnabled', {enabled:false}).catch(() => {}),
+      ]);
+    }
+    if (target && !received) throw Object.assign(new Error('Key delivery could not be verified'), {code:'target_not_actionable'});
     return {backendNodeId: Number(backendNodeId), key};
   }
 
@@ -537,7 +541,8 @@ export class NativeCdpPage extends EventEmitter {
   }
 
   async #callNode(backendNodeId, functionDeclaration, value, options = {}) {
-    const resolved = await this.send('DOM.resolveNode', {backendNodeId: Number(backendNodeId)});
+    const resolved = await this.send('DOM.resolveNode', {backendNodeId: Number(backendNodeId),
+      ...(options.executionContextId && {executionContextId:options.executionContextId})});
     const objectId = resolved.object?.objectId;
     if (!objectId) throw Object.assign(new Error('Node could not be resolved'), {code: 'stale_ref'});
     try {
@@ -584,7 +589,7 @@ export class NativeCdpPage extends EventEmitter {
     if (this.closed) return;
     this.closed = true;
     await transportCall(this.transport, 'Target.closeTarget', {targetId: this.targetId});
-    this.manager.pages.delete(this.targetId);
+    this.manager.forget(this);
   }
 }
 
@@ -595,69 +600,71 @@ export class NativeTargetManager {
     this.transport = transport;
     this.pages = new Map();
     this.attaching = new Map();
-    this.attached = new Map();
+    this.sessions = new Map();
+    this.frameTargets = new Map();
     this.framePages = new Map();
   }
 
-  /**
-   * Apply browser-level target lifecycle events to the attached page cache.
-   * CDP sessions are scoped to a target and become invalid as soon as a
-   * renderer is closed or detached. Keeping the stale page object here makes
-   * the next action fail with a generic protocol error and prevents recovery
-   * from attaching a fresh session. The direct connection forwards events to
-   * this method without coupling the manager to a particular WebSocket class.
-   */
-  handleEvent(event = {}) {
-    const method = event.method;
-    const params = event.params || {};
-    if (method === 'Target.attachedToTarget' && params.sessionId) {
-      this.attached.set(params.sessionId, {targetId: params.targetInfo?.targetId, targetInfo: params.targetInfo || {}});
-      if (params.targetInfo?.type !== 'page') void this.#indexFrameSession(params.sessionId, params.targetInfo).catch(() => {});
-      return;
-    }
-    if (event.sessionId) {
-      const page = [...this.pages.values(), ...this.framePages.values()].find(candidate => candidate.sessionId === event.sessionId);
-      if (page) {
-        if (method === 'Page.frameNavigated' && !params.frame?.parentId) {
-          page.documentGeneration++;
-          page.executionContextId = undefined;
-          page.targetInfo = mergeTargetInfo(page.targetInfo, params.frame?.url ? {url: params.frame.url} : {});
-        }
-        page.emit('cdpEvent', event);
-        return true;
-      }
-    }
-    if (method === 'Target.targetDestroyed' && params.targetId) {
-      const page = this.pages.get(params.targetId);
-      if (page) {
-        page.closed = true;
-        this.pages.delete(params.targetId);
-      }
-      return;
-    }
-    if (method === 'Target.targetInfoChanged' && params.targetInfo?.targetId) {
-      const page = this.pages.get(params.targetInfo.targetId);
-      if (page) page.targetInfo = mergeTargetInfo(page.targetInfo, params.targetInfo);
-      return;
-    }
-    if (method === 'Target.detachedFromTarget' && params.sessionId) {
-      this.attached.delete(params.sessionId);
-      for (const [frameId, page] of this.framePages) if (page.sessionId === params.sessionId) this.framePages.delete(frameId);
-      for (const [targetId, page] of this.pages) {
-        if (page.sessionId !== params.sessionId) continue;
-        page.closed = true;
-        this.pages.delete(targetId);
-        break;
-      }
-      return;
-    }
+  // Lifecycle acknowledgements may arrive after a replacement was attached.
+  // Only the object that owns an index entry can retire it.
+  forget(page) {
+    if (!page) return;
+    page.closed = true;
+    if (this.sessions.get(page.sessionId) === page) this.sessions.delete(page.sessionId);
+    if (this.pages.get(page.targetId) === page) this.pages.delete(page.targetId);
+    if (this.frameTargets.get(page.targetId) === page) this.frameTargets.delete(page.targetId);
+    if (this.framePages.get(page.frameKey) === page) this.framePages.delete(page.frameKey);
   }
 
-  async #indexFrameSession(sessionId, targetInfo = {}) {
-    const page = new NativeCdpPage(this, targetInfo.targetId || '', sessionId, targetInfo);
-    const tree = await page.frameTree();
-    const frameId = tree?.frame?.id;
-    if (frameId) this.framePages.set(frameId, page);
+  reset() {
+    for (const page of this.sessions.values()) this.forget(page);
+    this.attaching.clear();
+  }
+
+  handleEvent(event = {}) {
+    const {method, sessionId, params = {}} = event;
+    if (method === 'Target.attachedToTarget' && params.sessionId) {
+      if (params.targetInfo?.type === 'iframe') void this.#indexFrameSession(params.sessionId, params.targetInfo);
+      return;
+    }
+    if (method === 'Target.detachedFromTarget') this.forget(this.sessions.get(params.sessionId));
+    if (method === 'Target.targetDestroyed') {
+      this.attaching.delete(params.targetId);
+      this.forget(this.pages.get(params.targetId));
+      this.forget(this.frameTargets.get(params.targetId));
+    }
+    if (method === 'Target.targetInfoChanged' && params.targetInfo) {
+      const page = this.pages.get(params.targetInfo.targetId);
+      if (page) page.targetInfo = mergeTargetInfo(page.targetInfo, params.targetInfo);
+    }
+    const page = this.sessions.get(sessionId);
+    if (!page || page.closed) return;
+    if (method === 'Runtime.executionContextCreated' && params.context?.auxData?.isDefault && params.context.uniqueId)
+      page.documentContexts.set(params.context.id, params.context.uniqueId);
+    if (method === 'Runtime.executionContextDestroyed') page.documentContexts.delete(params.executionContextId);
+    if (method === 'Runtime.executionContextsCleared') page.documentContexts.clear();
+    if (method === 'Page.frameNavigated' && params.frame && !params.frame.parentId) {
+      page.mainFrameId = params.frame.id;
+      page.navigation.documents++;
+      page.targetInfo = mergeTargetInfo(page.targetInfo, {url:params.frame.url});
+      page.invalidateExecutionContext();
+    }
+    if (method === 'Page.navigatedWithinDocument' && params.frameId === page.mainFrameId)
+      page.navigation.routes++;
+    page.emit('cdpEvent', event);
+    return true;
+  }
+
+  async #indexFrameSession(sessionId, targetInfo) {
+    const {targetId} = targetInfo;
+    this.forget(this.frameTargets.get(targetId));
+    const page = new NativeCdpPage(this, targetId, sessionId, targetInfo);
+    this.sessions.set(sessionId, page);
+    this.frameTargets.set(targetId, page);
+    const tree = await page.frameTree().catch(() => null);
+    if (!tree?.frame?.id || page.closed) return this.forget(page);
+    page.frameKey = tree.frame.id;
+    this.framePages.set(page.frameKey, page);
   }
 
   pageForFrame(frameId) {
@@ -666,8 +673,7 @@ export class NativeTargetManager {
   }
 
   async listTargets() {
-    const result = await transportCall(this.transport, 'Target.getTargets', {});
-    return (result.targetInfos || []).filter(target => PAGE_TARGET_TYPES.has(target.type));
+    return (await this.listAllTargets()).filter(target => PAGE_TARGET_TYPES.has(target.type));
   }
 
   async listAllTargets() {
@@ -686,28 +692,41 @@ export class NativeTargetManager {
     const pending = this.attaching.get(targetId);
     if (pending) return pending;
     const promise = (async () => {
-      const result = await transportCall(this.transport, 'Target.attachToTarget', {targetId, flatten: true});
-      if (!result.sessionId) throw Object.assign(new Error('Chromium did not return a sessionId'), {code: 'target_unavailable'});
-      const targetInfo = (await this.listTargets()).find(target => target.targetId === targetId) || {targetId};
-      const page = new NativeCdpPage(this, targetId, result.sessionId, targetInfo);
-      this.pages.set(targetId, page);
-      return page;
+      const page = await this.#connect(targetId);
+      this.sessions.set(page.sessionId, page);
+      try {
+        const info = (await this.listTargets()).find(target => target.targetId === targetId);
+        if (page.closed || this.attaching.get(targetId) !== promise)
+          throw Object.assign(new Error('Target closed during attach'), {code:'target_closed'});
+        this.forget(existing);
+        if (info) page.targetInfo = info;
+        this.pages.set(targetId, page);
+        return page;
+      } catch (error) {
+        this.forget(page);
+        void this.detachTransient(page);
+        throw error;
+      }
     })();
     this.attaching.set(targetId, promise);
     try { return await promise; }
     finally { if (this.attaching.get(targetId) === promise) this.attaching.delete(targetId); }
   }
 
-  // Attach a short-lived second session for commands that can block their
-  // originating CDP request, such as JavaScript dialogs. Chromium delivers
-  // Page.javascriptDialogOpening on the already-enabled observer session while
-  // the input session remains blocked until the dialog is answered.
+  async #connect(targetId) {
+    const {sessionId} = await transportCall(this.transport, 'Target.attachToTarget', {targetId, flatten:true});
+    if (!sessionId) throw Object.assign(new Error('Chromium did not return a sessionId'), {code:'target_unavailable'});
+    return new NativeCdpPage(this, targetId, sessionId, {targetId});
+  }
+
+  // A modal dialog can block the input session. Keep listening on the
+  // original observer and reuse its target metadata when available.
   async attachTransient(targetId) {
     if (typeof targetId !== 'string' || !targetId) throw new TypeError('targetId is required');
-    const result = await transportCall(this.transport, 'Target.attachToTarget', {targetId, flatten: true});
-    if (!result.sessionId) throw Object.assign(new Error('Chromium did not return a sessionId'), {code: 'target_unavailable'});
-    const targetInfo = (await this.listTargets()).find(target => target.targetId === targetId) || {targetId};
-    return new NativeCdpPage(this, targetId, result.sessionId, targetInfo);
+    const page = await this.#connect(targetId);
+    page.targetInfo = this.pages.get(targetId)?.targetInfo ??
+      (await this.listTargets()).find(target => target.targetId === targetId) ?? page.targetInfo;
+    return page;
   }
 
   async detachTransient(page) {
@@ -731,15 +750,12 @@ export class NativeTargetManager {
     if (!page || page.manager !== this) throw new TypeError('page must belong to this manager');
     if (page.closed) return;
     await transportCall(this.transport, 'Target.detachFromTarget', {sessionId: page.sessionId});
-    page.closed = true;
-    this.pages.delete(page.targetId);
+    this.forget(page);
   }
 
   async close() {
     await Promise.all([...this.pages.values()].map(page => this.detach(page).catch(() => {})));
-    this.pages.clear();
-    this.framePages.clear();
-    this.attached.clear();
+    this.reset();
   }
 }
 

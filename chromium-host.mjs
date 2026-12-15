@@ -9,7 +9,6 @@ import { extensionWorkspace } from './workspace-state.mjs';
 
 export const extensionId = 'ehmdmliolflappfnmopemgojhbiilmpl';
 const workerUrl = 'chrome-extension://' + extensionId + '/worker.js';
-const cockpitUrl = 'chrome-extension://' + extensionId + '/newtab.html';
 const isHost = worker => worker.url() === workerUrl;
 const WORKER_EVAL_TIMEOUT_MS = 5000;
 
@@ -54,8 +53,13 @@ export async function chromiumHost(context) {
     }
   };
   let initial = await worker();
-  const currentVersion = host => evaluateWorker(host, () => globalThis.openBrowserGroupVersion);
-  if (await currentVersion(initial) !== 16) {
+  const currentVersion = host => evaluateWorker(host, async () => {
+    // Chromium can expose the target before its extension script has run.
+    for (let attempt = 0; attempt < 20 && globalThis.openBrowserGroupVersion === undefined; attempt++)
+      await new Promise(resolve => setTimeout(resolve, 50));
+    return globalThis.openBrowserGroupVersion;
+  });
+  if (await currentVersion(initial) !== 17) {
     // A persistent Chromium profile can start the previous cached MV3 worker.
     const replacement = context.waitForEvent('serviceworker', { predicate: isHost, timeout: 10000 });
     try {
@@ -66,19 +70,27 @@ export async function chromiumHost(context) {
       // Chromium can defer the replacement worker until its next profile launch.
       throw Object.assign(new Error(t("The workspace extension requested an update."), { cause }), { code: 'extension_reload' });
     }
-    if (await currentVersion(initial) !== 16) throw new Error(t("Rebuild the Open Browser workspace extension."));
+    if (await currentVersion(initial) !== 17) throw new Error(t("Rebuild the Open Browser workspace extension."));
   }
   const updateLanguage = (host, settings) => evaluateWorker(host, value => globalThis.openBrowserSetLocale(value), settings);
   await updateLanguage(initial, interfaceLanguage());
-  const routeCockpit = async page => {
-    if (!['chrome://newtab/', 'chrome://newtab', 'chrome://new-tab-page/'].includes(page.url())) return;
-    await page.goto(cockpitUrl).catch(() => {});
-  };
-  if (typeof context.on === 'function') context.on('page', page => { void routeCockpit(page); });
-  // The initial target may be emitted before the extension worker is ready.
-  // Await the redirect so callers never receive Chromium's native new-tab
-  // document while the Open Browser cockpit is still attaching.
-  if (typeof context.pages === 'function') await Promise.all(context.pages().map(routeCockpit));
+  // The starter tab may load before unpacked extensions register. Give Chromium
+  // one chance to resolve its own new-tab URL, without redirecting future tabs.
+  const startupTabs = context.pages?.() ?? [];
+  const [home] = startupTabs;
+  if (home?.url() === 'chrome://newtab/') {
+    await home.evaluate(() => {
+      if (location.href === 'chrome://new-tab-page/' && !navigation.transition)
+        location.replace('chrome://newtab/');
+    }).catch(() => {});
+  }
+  // Only a restored pre-upgrade console needs a top-level migration. Never
+  // apply it to user navigation, newly created tabs, or the standalone shortcut.
+  const legacy = 'chrome-extension://' + extensionId + '/newtab.html';
+  await Promise.all(startupTabs.filter(page => page.url() === legacy).map(async page => {
+    await page.refreshInfo?.().catch(() => {});
+    if (page.url() === legacy) await page.goto('chrome://newtab/').catch(() => {});
+  }));
   let stopped = false;
   let lastState;
   const effects = pageActivity();
@@ -93,8 +105,13 @@ export async function chromiumHost(context) {
   const setInputGuard = guarded ? managedInput(context, tab => {
     void worker().then(host => evaluateWorker(host, pageId => globalThis.openBrowserInputHint?.(pageId), tab.id)).catch(() => {});
   }, { allowFallback: guardMode === 'fallback', forceFallback: guardMode === 'fallback' }) : undefined;
-  let revision = 0, wakeSync;
-  function changed() { revision++; wakeSync?.(); }
+  let revision = 0, wakeSync, activityTimer;
+  function changed() {
+    clearTimeout(activityTimer);
+    activityTimer = undefined;
+    revision++;
+    wakeSync?.();
+  }
   const allowed = new Set(desktopCapabilities);
 
   async function respond(host, request, call) {
@@ -190,7 +207,16 @@ export async function chromiumHost(context) {
     withAgentInput: setInputGuard?.withAgentInput,
     inputGuardMode: guarded ? guardMode : 'off',
     onActionTarget(event) { if (!stopped) effects.target(event); },
-    onActivity(view) { if (!stopped) { effects.update(view); changed(); } },
+    onActivity(view) {
+      if (stopped) return;
+      effects.update(view);
+      const {activity} = view;
+      // The toolbar reads the latest state when woken. Bound updates during
+      // bursts without deferring handoff, prompts, failures or lifecycle events.
+      if (view.mode !== 'agent' || activity.needsCredential || activity.needsHumanVerification ||
+          activity.needsVisualPermission || !['queued','running','completed'].includes(activity.phase)) changed();
+      else activityTimer ??= setTimeout(changed, 32);
+    },
     async groupTab(page, workspaceId, name, mode, agentName, pageId, controlGeneration, preserveGroup) {
       const session = await context.newCDPSession(page);
       let retained = false;

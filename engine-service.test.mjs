@@ -149,7 +149,13 @@ test('two visible background workspaces leave the foreground editor focused', {
     const call = (method, args) => service.call(method, args, marker);
     const { workspaceId } = await call('createWorkspace', { name: '测试任务' });
     const page = await call('openPage', { workspaceId, url: url + '/' + marker.toLowerCase() });
-    const observation = await call('observe', page);
+    // A late navigation event can invalidate the first read on a new tab.
+    // Repeat only the read, as instructed by the stale_observation contract.
+    const observe = () => call('observe', page).catch(error => {
+      if (error.code !== 'stale_observation') throw error;
+      return call('observe', page);
+    });
+    const observation = await observe();
     const ref = role => observation.elements.find(el => el.role === role).ref;
     await call('act', { ...page, operationId: 'input', documentId: observation.documentId,
       controlGeneration: observation.controlGeneration, actions: [
@@ -157,7 +163,7 @@ test('two visible background workspaces leave the foreground editor focused', {
         { kind: 'click', ref: ref('button') },
       ] });
     // A read in the same workspace is ordered after its preceding input.
-    assert.match((await call('observe', page)).text, new RegExp(marker + ':work-' + marker));
+    assert.match((await observe()).text, new RegExp(marker + ':work-' + marker));
   }));
   assert.deepEqual(await state(), initial);
 });

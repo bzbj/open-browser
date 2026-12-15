@@ -1,4 +1,5 @@
 "The local browser service exited. Check whether a service started from source is already running." = "The local browser service exited. Check whether a service started from source is already running.";
+"Could not start the manual browser." = "Could not start the manual browser.";
 "Open Browser control bar" = "Open Browser control bar";
 "Take over" = "Take over";
 "Finish" = "Finish";

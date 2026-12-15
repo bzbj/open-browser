@@ -69,6 +69,7 @@ export class DirectCdpConnection extends EventEmitter {
   #nextId = 0;
   #pending = new Map();
   #connectPromise;
+  #disconnect;
   #closed = false;
 
   constructor({ endpoint, timeoutMs = 10_000, WebSocket: WebSocketImpl = globalThis.WebSocket } = {}) {
@@ -84,7 +85,7 @@ export class DirectCdpConnection extends EventEmitter {
   get endpoint() { return this.#endpoint; }
   get connected() { return this.#socket?.readyState === socketOpen(this.#socket); }
 
-  async connect() {
+  async connect({timeoutMs = this.#timeoutMs} = {}) {
     if (this.#closed) throw new Error('CDP connection is closed');
     if (this.connected) return this;
     if (this.#connectPromise) return this.#connectPromise;
@@ -93,24 +94,37 @@ export class DirectCdpConnection extends EventEmitter {
       try { socket = new this.#WebSocket(this.#endpoint); }
       catch (error) { reject(error); return; }
       this.#socket = socket;
-      let settled = false;
-      const fail = error => {
-        if (!settled) { settled = true; reject(error); }
+      const timer = setTimeout(() => {
+        if (this.#socket !== socket) return;
+        this.#disconnect(new CdpTimeoutError('connect', timeoutMs));
+        try { socket.close(); } catch { /* handshake already failed */ }
+      }, timeoutMs);
+      const onOpen = () => {
+        if (this.#socket !== socket) return;
+        clearTimeout(timer);
+        this.emit('open');
+        resolve(this);
+      };
+      const onMessage = event => {
+        if (this.#socket === socket) this.#receive(event.data);
+      };
+      const onError = event => {
+        if (this.#socket !== socket) return;
+        clearTimeout(timer);
+        const error = event instanceof Error ? event : new Error('CDP WebSocket error');
+        reject(error);
         this.#rejectPending(error);
         if (this.listenerCount('error')) this.emit('error', error);
       };
-      const onOpen = () => {
-        if (!settled) { settled = true; this.emit('open'); resolve(this); }
-      };
-      const onMessage = event => this.#receive(event.data);
-      const onError = event => fail(event instanceof Error ? event : new Error('CDP WebSocket error'));
-      const onClose = event => {
-        const error = new Error(`CDP WebSocket closed${event?.code ? ` (${event.code})` : ''}`);
+      const disconnect = this.#disconnect = (error, event) => {
+        if (this.#socket !== socket) return;
+        clearTimeout(timer);
+        this.#socket = this.#disconnect = undefined;
+        reject(error);
         this.#rejectPending(error);
-        if (!settled) { settled = true; reject(error); }
         this.emit('close', event);
-        this.#socket = undefined;
       };
+      const onClose = event => disconnect(new Error(`CDP WebSocket closed${event?.code ? ` (${event.code})` : ''}`), event);
       // Browser WebSocket supports both APIs. Register exactly one form to
       // avoid dispatching every CDP event twice.
       if (typeof socket.addEventListener === 'function') {
@@ -164,10 +178,9 @@ export class DirectCdpConnection extends EventEmitter {
 
   async close(code = 1000, reason = '') {
     this.#closed = true;
-    this.#rejectPending(new Error('CDP connection closed'));
     const socket = this.#socket;
-    this.#socket = undefined;
     if (!socket) return;
+    this.#disconnect(new Error('CDP connection closed'), {code,reason});
     try { socket.close(code, reason); } catch { /* already closed */ }
     await delay(0);
   }

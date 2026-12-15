@@ -8,6 +8,7 @@ import path from 'node:path';
 import { setImmediate as tick, setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
 import { launchBrowser } from './control.mjs';
+import { launchNativeBrowser, createNativeBrowserSurface } from './native-browser-host.mjs';
 import { BrowserService } from './engine-service.mjs';
 import { ReceiptStore, durableOutcome } from './receipt-store.mjs';
 import { OutputStore } from './output-store.mjs';
@@ -57,16 +58,180 @@ test('site verification records the affected page and ignores late responses aft
   assert.equal(events().length,1);
 });
 
+test('Google Search verification pauses only managed work and survives unrelated tabs', async t => {
+  const service = new BrowserService({newBrowserCDPSession:async()=>({detach:async()=>{}})}, {sharedContext:{}});
+  t.after(() => service.shutdown());
+  const search = 'https://www.google.com/search?q=13';
+  const challenge = 'https://www.google.com/sorry/index?continue=private-search&q=private-token';
+  const add = (ws, url) => {
+    const frame = {url:()=>url};
+    const page = Object.assign(new EventEmitter(), {
+      isClosed:()=>false, url:frame.url, mainFrame:()=>frame, title:async()=>'', close:async()=>{},
+      commit(next) { url=next; this.emit('framenavigated',frame); },
+    });
+    return service.register(ws,page);
+  };
+  service.open = async ws => {
+    const tab=add(ws,search);
+    tab.page.commit(challenge);
+    return {workspaceId:ws.id, pageId:tab.id};
+  };
+  const handle=await service.call('open',{name:'Search',url:search},'owner');
+  const ws=service.workspaces.get(handle.workspaceId);
+  const tab=ws.pages.get(handle.pageId);
+  const state=()=>service.call('getWorkspace',{workspaceId:ws.id},'owner');
+  const blocked=await state();
+  assert.equal(blocked.activity.securityChallenge?.provider,'google');
+  const recovery=async()=> (await service.call('getRecoverySummary',{workspaceId:ws.id},'owner')).pages;
+  assert.equal(blocked.nextAction,'handOff');
+  assert.equal((await service.call('listWorkspaces',{},'owner'))[0].nextAction,'handOff');
+  assert.deepEqual((await recovery()).map(p=>[p.next,p.nextAction]),[['handOff','handOff']]);
+  assert.equal(blocked.pages[0].readyForAgent,false);
+  assert.doesNotMatch(JSON.stringify(blocked),/private-search|private-token/);
+  const other=add(ws,search);
+  other.page.commit('https://www.google.com/search?q=another');
+  assert.throws(()=>service.requireControl(ws,ws.generation),{code:'human_verification_required'});
+  assert.equal((await service.handOff(ws,tab.id,false)).mode,'human');
+  assert.equal((await state()).nextAction,'wait_for_agent_control');
+  assert.ok((await recovery()).every(p=>p.next==='wait_for_agent_control' && p.nextAction===p.next));
+  await assert.rejects(service.returnToAgent(ws),{code:'human_verification_required'});
+  assert.equal(ws.mode,'human');
+  tab.page.commit(search);
+  assert.equal((await service.returnToAgent(ws)).mode,'agent');
+  assert.equal((await state()).nextAction,'reattachPage');
+  assert.ok((await recovery()).every(p=>p.next==='observe' && p.nextAction==='reattachPage'));
+  for (const url of ['https://www.google.com.example.test/sorry/index', 'https://example.test/sorry/index',
+      'https://www.google.com/search?q=/sorry/index', 'https://www.google.com/sorry/index-copy']) {
+    tab.page.commit(url);
+    assert.equal((await state()).activity.needsHumanVerification,false);
+  }
+  tab.page.commit(challenge);
+  other.page.commit(challenge);
+  tab.unregister();
+  assert.equal((await state()).activity.needsHumanVerification,true);
+  other.unregister();
+  assert.equal((await state()).activity.needsHumanVerification,false);
+});
+
+test('a pending Google verification stops the same client replaying a search in another shared workspace', async t => {
+  const service = new BrowserService({newBrowserCDPSession:async()=>({detach:async()=>{}})}, {sharedContext:{}});
+  t.after(() => service.shutdown());
+  const url = 'https://www.google.com/search?q=private%20query';
+  const challenge = 'https://www.google.com/sorry/index?continue=' +
+    encodeURIComponent(url + '&sei=temporary') + '&q=private-token';
+  let current = challenge;
+  const frame = {url:()=>current};
+  const page = Object.assign(new EventEmitter(), {
+    isClosed:()=>false, url:frame.url, mainFrame:()=>frame, title:async()=>'', close:async()=>{},
+  });
+  const create = async name => (await service.call('createWorkspace',{name},'owner')).workspaceId;
+  const original = service.workspaces.get(await create('Original'));
+  const tab = service.register(original,page);
+  const workspaceId = await create('Other');
+  let navigations = 0;
+  service.open = async ws => ({workspaceId:ws.id,pageId:String(++navigations)});
+  const search = (target=url, owner='owner') => service.call('open',{name:'Search',url:target},owner);
+  const openPage = () => service.call('openPage',{workspaceId,url},'owner');
+  const blocked = {code:'human_verification_required'};
+  await assert.rejects(search(),blocked);
+  await assert.rejects(openPage(),blocked);
+  await service.handOff(original,tab.id,false);
+  await assert.rejects(search(url.replace('%20','+')),blocked);
+  const addressBar = url + '&oq=private+query&gs_lcrp=suggestion&sourceid=chrome&source=chrome.ob&ie=UTF-8';
+  await assert.rejects(search(addressBar),blocked);
+  current = 'https://www.google.com/sorry/index?continue=' + encodeURIComponent(addressBar + '&sei=temporary');
+  await assert.rejects(openPage(),blocked);
+  await assert.rejects(search(addressBar.replace('suggestion','another')),blocked);
+  assert.equal(navigations,0);
+  assert.equal(service.workspaces.size,2);
+  assert.doesNotMatch(JSON.stringify(await service.call('listWorkspaces',{},'owner')),/private|temporary/);
+  await search(url,'another-owner');
+  await search(url+'&start=10');
+  await search(url+'&udm=2');
+  await search(url+'&hl=en');
+  await search(url+'&q=another');
+  await search('https://www.google.com/search?q=other');
+  await search('https://www.google.com.example.test/search?q=private%20query');
+  assert.equal(navigations,7);
+  current = url;
+  page.emit('framenavigated',frame);
+  await openPage();
+  current = challenge;
+  page.emit('framenavigated',frame);
+  tab.unregister();
+  await search();
+  assert.equal(navigations,9);
+});
+
+test('native Chromium pauses at an offline Google verification redirect and waits for explicit return', async t => {
+  // Fail closed even if the local fixture fails to intercept a request.
+  const host = await launchNativeBrowser({headless:true, args:['--proxy-server=http://127.0.0.1:0']});
+  const {browser} = await createNativeBrowserSurface(host);
+  const page = await browser.newPage();
+  const service = new BrowserService(browser, {sharedContext:page.context()});
+  t.after(async () => { await service.shutdown(); await browser.close(); });
+  const origin = 'https://www.google.com';
+  const {workspaceId} = await service.call('createWorkspace', {name:'Offline fixture',allowedOrigins:[origin]}, 'owner');
+  const ws = service.workspaces.get(workspaceId);
+  const tab = service.register(ws,page);
+  let redirects = 0;
+  // Intercept every request locally. No Google searches or verification requests leave this fixture.
+  await page.route('*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin) return route.abort();
+    if (url.pathname === '/offline-fixture') {
+      redirects++;
+      const destination = encodeURIComponent(origin +
+        '/search?q=offline&oq=offline&gs_lcrp=local&sourceid=chrome&source=chrome.ob&ie=UTF-8&sei=local');
+      return route.fulfill({status:302, headers:{location:origin+'/sorry/index?continue='+destination}});
+    }
+    return route.fulfill({status:url.pathname==='/sorry/index' ? 429 : 200,
+      contentType:'text/html',body:'<title>Local fixture</title>'});
+  });
+  const commit = async path => {
+    const loaded = once(page,'framenavigated',{signal:AbortSignal.timeout(5000)});
+    await page.goto(origin+path);
+    await loaded;
+  };
+  // A successful first document may navigate again after open has returned.
+  await commit('/local-start');
+  const recoveryAction = async () => (await service.call('getRecoverySummary',{workspaceId},'owner')).pages[0].nextAction;
+  assert.equal(await recoveryAction(),'reattachPage');
+  const redirected = once(page,'framenavigated',{signal:AbortSignal.timeout(5000)});
+  await page.evaluate(() => { location.replace('/offline-fixture'); });
+  await redirected;
+  assert.equal(redirects,1);
+  assert.equal(await page.title(),'Local fixture');
+  await tick();
+  assert.equal(ws.securityChallenge?.provider,'google');
+  assert.equal(ws.securityChallenge.status,429);
+  assert.equal(await recoveryAction(),'handOff');
+  await assert.rejects(service.call('open',{name:'Retry',url:origin+'/search?q=offline'},'owner'),
+    {code:'human_verification_required'});
+  assert.equal(service.workspaces.size,1);
+  await assert.rejects(service.call('observe',{workspaceId,pageId:tab.id},'owner'),{code:'human_verification_required'});
+  await service.handOff(ws,tab.id,false);
+  await commit('/done');
+  assert.equal(ws.mode,'human');
+  assert.equal(await recoveryAction(),'wait_for_agent_control');
+  assert.equal((await service.returnToAgent(ws)).mode,'agent');
+  assert.equal(await recoveryAction(),'reattachPage');
+  assert.equal(redirects,1);
+});
+
 test('persisted receipts recover dispatched and undispatched states, with bounded cursor queries', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'open-browser-receipts-'));
   t.after(() => rm(directory,{recursive:true,force:true}));
   const db = path.join(directory, 'receipts.db');
   let store = new ReceiptStore(db);
+  assert.equal(store.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+  assert.equal(store.db.prepare('PRAGMA synchronous').get().synchronous, 2);
   const r = {operationId:'one',state:'running',phase:'dispatching',totalSteps:2,stepKind:'click',completedSteps:1,snapshot:'PRIVATE-PAGE',value:'PRIVATE-SECRET',
     outcome:{after:{documentId:'document-1',verifiedAt:'2026-12-06T00:00:00.000Z',textChanged:true,
       text:'safe result',changed:[{ref:'@save',role:'button',name:'Save',pressed:true}],added:[],removed:[]}}};
   store.save('owner','space','first',r,true);
   store.save('owner','space','second',{...r,operationId:'two'},false);
+  assert.doesNotMatch((await readFile(db + '-wal')).toString(), /PRIVATE-/);
   store.close();
   store = new ReceiptStore(db);
   t.after(() => store.close());
@@ -359,7 +524,7 @@ test('action run budgets cover queue wait and execution without changing idempot
   }
 });
 
-test('idle expiry preserves credential requests and unresolved submissions until the affected page is released', async t => {
+test('idle expiry preserves assigned tabs, pending verification, credential requests and unresolved submissions until release', async t => {
   t.mock.timers.enable({ apis:['setInterval'] });
   const nativeAdapter = {
     targetState: async () => ({code:null}),
@@ -371,13 +536,13 @@ test('idle expiry preserves credential requests and unresolved submissions until
   t.after(() => service.shutdown());
   const call = (method, params) => service.call(method, params, 'owner');
 
-  async function setup() {
+  async function setup(url = 'http://example.test/form') {
     const created = await call('createWorkspace',{name:'测试任务',allowedOrigins:['http://example.test']});
     const ws = service.workspaces.get(created.workspaceId);
     const page = new EventEmitter();
     let closed = false;
     const frame = {};
-    Object.assign(page, {mainFrame:()=>frame, url:()=> 'http://example.test/form', isClosed:()=>closed,
+    Object.assign(page, {mainFrame:()=>frame, url:()=>url, isClosed:()=>closed,
       close:async()=>{closed=true; page.emit('close');}});
     const tab = service.register(ws,page);
     tab.targetId = 'native-' + ws.id;
@@ -386,6 +551,9 @@ test('idle expiry preserves credential requests and unresolved submissions until
   }
 
   const credential = await setup(), uncertain = await setup(), idle = await setup();
+  const verification = await setup('https://www.google.com/sorry/index');
+  const adopted = await setup();
+  adopted.ws.singleTab = true;
   async function act(entry, action) {
     const params = {...entry.params, operationId:'op', actions:[action]};
     await call('act',params);
@@ -410,6 +578,10 @@ test('idle expiry preserves credential requests and unresolved submissions until
   }
   await expire();
   assert.equal(service.workspaces.has(idle.ws.id),false);
+  assert.equal(service.workspaces.has(verification.ws.id),true);
+  await call('closePage',verification.params);
+  assert.equal(service.workspaces.has(adopted.ws.id),true);
+  adopted.tab.unregister();
   assert.equal(service.workspaces.has(credential.ws.id),true);
   assert.equal(service.workspaces.has(uncertain.ws.id),true);
   await call('resolveCredential',{...credential.params,...credential.ws.credentialRequests.get(credential.tab.id),value:'bound'});

@@ -21,7 +21,7 @@ test('managed login popups follow the originating click across workspaces and co
       });return;
     }
     if(url.pathname.endsWith('/private')) return res.end(req.headers.cookie?.includes('session='+key)?'<h1>Private '+key+'</h1>':'Unauthorized');
-    res.end('<button onclick="window.open(\'login\');window.open(\'duplicate\')">Immediate</button><button onclick="window.setTimeout(()=>window.open(\'login\'),650)">Delayed</button>'+
+    res.end('<button onclick="window.open(\'login\');window.open(\'duplicate\')">Immediate</button><button onclick="window.setTimeout(()=>{document.body.dataset.timerFired=\'yes\';window.open(\'login\')},650)">Delayed</button>'+
       '<button onclick="window.open(\''+blocked+'/denied\');window.open(\'duplicate\')">Foreign</button><a href="private">Account page</a>');
   });
   site.listen(0,'127.0.0.1');await once(site,'listening');
@@ -64,15 +64,18 @@ test('managed login popups follow the originating click across workspaces and co
           await act(child,'Sign in',key);
           await act(p,'Account page');assert.ok((await cli('observe',p)).text.includes('Private '+key));
         }
-        assert.equal(await user.evaluate(()=>window.blurCount),0);
+        assert.equal(await user.evaluate(()=>window.blurCount),0,'Managed popup must leave the foreground tab focused');
         const {workspaceId}=await cli('createWorkspace',{name:'race'});const c={page:await cli('openPage',{workspaceId,url:base+'/race/'})};await act(c.page,'Foreign');await delay(100);
         assert.deepEqual(hits,[]);assert.equal((await cli('getWorkspace',c.page)).pages.length,1);
         assert.ok((await service.hostCall('getWorkspace',c.page)).blockedOrigins.some(item=>item.origin===blocked));
         await act(c.page,'Delayed');await service.hostCall('takeControl',c.page);await delay(850);
         assert.equal((await cli('getWorkspace',c.page)).pages.length,1);
         await service.hostCall('returnToAgent',c.page);
+        const kept = service.sharedContext.pages().find(page => page.url() === base + '/race/');
+        await kept.evaluate(() => { delete document.body.dataset.timerFired; });
         await act(c.page,'Delayed');await cli('finishWorkspace',{...c.page,operationId:'finish',keepPageIds:[c.page.pageId]});
-        await delay(850);assert.equal(service.sharedContext.pages().filter(page=>page.url()===base+'/race/login').length,0);
+        await delay(850);assert.equal(service.sharedContext.pages().filter(page=>page.url()===base+'/race/login').length,0,'A finished workspace must not leave a delayed login popup');
+        assert.equal(await kept.evaluate(() => document.body.dataset.timerFired),'yes','The kept page still runs the timer callback');
         return {opened:2,verifiedAuthenticatedOpeners:2,foreignRequests:hits.length};
       }
     },1);

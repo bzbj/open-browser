@@ -80,3 +80,36 @@ test('activity bursts deliver the last captured view even with a failing host', 
   await Promise.resolve();
   assert.deepEqual(phases, ['agent', 'human']);
 });
+
+test('a burst of keys keeps one running edge and relinquishes it immediately on handoff', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {EventEmitter} = await import('node:events');
+  const origin = 'https://keys.test';
+  const page = Object.assign(new EventEmitter(), {url:()=>origin, isClosed:()=>false});
+  const edges = [];
+  const effects = pageActivity();
+  effects.track(page, {async send(method, params) {
+    if (method === 'Page.getFrameTree') return {frameTree:{frame:{id:'main'}}};
+    if (method === 'Page.createIsolatedWorld') return {executionContextId:1};
+    if (params.expression.includes('function paintEdge')) edges.push(JSON.parse(params.expression.split(')(...').at(-1).slice(0,-1))[0]);
+  }}, 'w', 'p');
+  async function update(running,mode='agent') {
+    effects.update({workspaceId:'w',pages:[{pageId:'p',origin}],mode,controlGeneration:mode,
+      activity:{running:running ? [{pageId:'p',state:'running',stepKind:'press'}] : []}});
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await update(true);
+  await update(false);
+  await update(true);
+  assert.deepEqual(edges,['running']);
+  await update(false);
+  t.mock.timers.tick(100);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(edges,['running','idle']);
+  await update(true);
+  await update(false);
+  await update(false,'human');
+  t.mock.timers.tick(100);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(edges,['running','idle','running',null]);
+});

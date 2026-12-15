@@ -11,6 +11,8 @@ const [oldApp,newApp] = process.argv.slice(2);
 assert.ok(oldApp && newApp);
 const state = await mkdtemp(path.join(tmpdir(),'open-browser-upgrade-'));
 process.env.OPEN_BROWSER_STATE_DIR = state;
+// Neither test package should become the user's default Skill during an upgrade check.
+process.env.OPEN_BROWSER_AUTO_INSTALL_SKILLS = '0';
 delete process.env.OPEN_BROWSER_PROFILE;
 delete process.env.OPEN_BROWSER_CLIENT_TOKEN_FILE;
 const site = createServer((req,res) => {

@@ -422,3 +422,73 @@ test('observeAndAct reports scope_changed when navigation invalidates the delta 
   assert.equal(stored.scopeStatus, 'scope_changed');
   assert.equal(stored.scopeChanged, true);
 });
+
+test('a targeted Enter stops if the page redirects focus and never activates the other button', async t => {
+  const server = createServer((_req, res) => res.writeHead(200, {'content-type':'text/html'}).end(`
+    <button id="first" onfocus="document.querySelector('#other').focus()">First</button>
+    <button id="other" onclick="this.textContent='Wrong'">Other</button>
+    <button id="last" onclick="this.textContent='Continued'">Last</button>`));
+  server.listen(0, '127.0.0.1'); await once(server,'listening');
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const browser = await launchBrowser(), service = new BrowserService(browser);
+  t.after(async () => {
+    await service.shutdown(); await browser.close(); server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const call = (method, params) => service.call(method, params, 'key-target');
+  const {workspaceId,pageId} = await call('open',{name:'Focus transfer',url:origin});
+  const page = {workspaceId,pageId};
+  const view = await call('observe',page);
+  const press = name => ({kind:'press',key:'Enter',ref:view.elements.find(e => e.name === name).ref});
+  const request = {...page,operationId:randomUUID(),waitMs:5000,actions:[press('First'),press('Last')]};
+  const {receipt} = await call('observeAndAct',request);
+  assert.deepEqual((await call('observe',page)).elements.map(e=>e.name), ['First','Other','Last']);
+  assert.notEqual(receipt.state,'completed');
+  assert.equal(receipt.completedSteps,0);
+  assert.equal((await call('observeAndAct',request)).receipt.state, receipt.state);
+});
+
+test('keyboard workflows check the page after each action and stop on an unmet condition', async t => {
+  const server = createServer((_req, res) => res.writeHead(200, {'content-type':'text/html'}).end(`
+    <button onclick="this.textContent='One done'">One</button>
+    <button onclick="this.textContent='Two done'">Two</button>
+    <button onclick="this.textContent='Wrong'">Three</button>`));
+  server.listen(0,'127.0.0.1'); await once(server,'listening');
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const browser = await launchBrowser(), service = new BrowserService(browser);
+  t.after(async () => {
+    await service.shutdown(); await browser.close(); server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const call = (method,params) => service.call(method,params,'key-workflow');
+  const {workspaceId,pageId} = await call('open',{name:'Step conditions',url:origin});
+  const page = {workspaceId,pageId};
+  const {documentId,controlGeneration} = await call('observe',page);
+  const target = name => ({role:'button',name});
+  const press = name => ({kind:'press',key:'Enter',target:target(name)});
+  const expect = name => ({kind:'expect',target:target(name),timeoutMs:100});
+  const run = steps => call('runWorkflow',{...page,documentId,controlGeneration,operationId:randomUUID(),
+    workflow:{version:1,origin,steps}});
+  await assert.rejects(run([{...press('One'),key:''}]),{code:'invalid_workflow'});
+  const observe = t.mock.method(service, 'observe');
+  const pair = await run([expect('One'),press('One'),expect('One done')]);
+  const finished = await call('getOperation',{workspaceId,operationId:pair.operationId,waitMs:5000});
+  assert.equal(finished.completedSteps,3);
+  assert.deepEqual(observe.mock.calls.map(call => call.arguments[3]), [false,true]);
+  observe.mock.resetCalls();
+  const tab = service.workspaces.get(workspaceId).pages.get(pageId);
+  const reads = t.mock.method(tab.nativePage,'evaluateIsolatedInFrame');
+  const burst = await run([press('One done'),expect('One done'),press('One done'),expect('One done')]);
+  const after = await call('getOperation',{workspaceId,operationId:burst.operationId,waitMs:5000});
+  assert.equal(after.completedSteps,4);
+  const expressions=reads.mock.calls.map(c=>c.arguments[1]);
+  assert.equal(expressions.filter(s=>s.includes('?.arm(')).length,2);
+  assert.equal(expressions.filter(s=>s.includes('?.check(')).length,0);
+  observe.mock.resetCalls();
+  const {operationId} = await run([press('One done'),expect('One done'),press('Two'),expect('Missing'),press('Missing'),press('Three')]);
+  const receipt = await call('getOperation',{workspaceId,operationId,waitMs:5000});
+  assert.equal(receipt.error,'wait_timeout');
+  assert.equal(receipt.completedSteps,3);
+  assert.deepEqual(observe.mock.calls.slice(0,3).map(call => call.arguments[3]), [false,true,false]);
+  assert.deepEqual((await call('observe',page)).elements.map(e=>e.name),['One done','Two done','Three']);
+});

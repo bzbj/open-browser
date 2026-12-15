@@ -70,7 +70,7 @@ export class TabRecovery {
   }
 
   refresh(ws) {
-    if (this.closed || !ws.resumeOnRestart) return;
+    if (this.closed || !ws.adoptionConfirmed) return;
     let state = this.entries.get(ws);
     if (!state) {
       state = {};
@@ -101,11 +101,11 @@ export class TabRecovery {
       });
       return state.pending;
     }
-    if (!state.saved || Date.now() >= state.renewAt) {
-      const now = Date.now();
-      this.save.run(ws.id,tab.id,state.identity.origin,state.identity.entry,now+86400000);
+    if (!state.saved) {
+      // Existing databases require an integer expiry. Preserve old deadlines,
+      // but keep new authorizations until release, closure or invalidation.
+      this.save.run(ws.id,tab.id,state.identity.origin,state.identity.entry,Number.MAX_SAFE_INTEGER);
       state.saved = true;
-      state.renewAt = now + 60000;
     }
   }
 }
@@ -193,7 +193,7 @@ export async function restoreApprovedTabs(engine, registry) {
       await engine.create({name:row.name,agentName:row.agentName},row.owner,row.task);
       ws = engine.workspaces.get(row.task);
       const offer = await engine.call('offerCurrentTab',{workspaceId:row.task,targetId:match.targetId,
-        origin:row.origin,resumeOnRestart:true},row.owner,'desktop');
+        origin:row.origin},row.owner,'desktop');
       if ((await identify(match.page, {timeoutMs:wakeIdentifyTimeoutMs}))?.entry !== row.entry || !ws.offer) throw Error('navigation_changed');
       ws.offer.restoredPageId = row.page;
       await registry.call(engine,row.owner,'adoptCurrentTab',{workspaceId:row.task,adoptionToken:offer.adoptionToken});

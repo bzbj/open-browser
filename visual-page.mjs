@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const maxPixels = 2_400_000;
 const frameLifetime = 8000;
-export const visualActions = Object.freeze(['click','hover','drag','scroll','key','tap','text']);
+export const visualActions = Object.freeze(['click','hover','drag','scroll','key','keyDown','keyRenew','keyUp','tap','text']);
 const maxKeyHoldMs = 5000;
 const fail = code => { throw Object.assign(new Error(code), {code}); };
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -78,7 +78,19 @@ async function measure(session, contextId, guarded=false) {
   if(masks.length && complexPaint) fail('visual_redaction_unavailable');
   const protectedNodes=new Set([...sensitive].map(i=>doc.nodes.backendNodeId[i]));
   const hosts=[...new Set([...shadowHosts].map(i=>strings[doc.nodes.nodeName[i]].toLowerCase()))];
-  return {viewport,masks,protectedNodes,hosts,canvases,signature:hash(JSON.stringify([viewport,layout,masks]))};
+  const signature=hash(JSON.stringify([viewport,layout,masks]));
+  // Applying opacity:0 to private nodes can allocate new paint layers. Compare
+  // public paint order by rank only across that transition. Keep exact checks
+  // within each state, including the unmasked check before input.
+  let maskSignature=signature;
+  if (masks.length) {
+    const ranks = new Map();
+    for (const [id,,order] of layout) if (!protectedNodes.has(id)) ranks.set(order,0);
+    [...ranks.keys()].sort((a,b)=>a-b).forEach((order,i)=>ranks.set(order,i));
+    for (const row of layout) row[2]=protectedNodes.has(row[0]) ? null : ranks.get(row[2]);
+    maskSignature=hash(JSON.stringify([viewport,layout,masks]));
+  }
+  return {viewport,masks,protectedNodes,hosts,canvases,signature,maskSignature};
 }
 
 // Read the current compositor surface. CDP's screenshot clip can temporarily
@@ -144,7 +156,7 @@ async function maskedCapture(session,contextId,clip,initial) {
   if(!result.objectId) fail('visual_redaction_unavailable');
   try {
     const before=await measure(session,contextId,true);
-    if(before.signature!==initial.signature) fail('stale_visual_frame');
+    if(before.maskSignature!==initial.maskSignature) fail('stale_visual_frame');
     const data=await capturePixels(session,clip,before.viewport);
     const after=await measure(session,contextId,true);
     if(before.signature!==after.signature) fail('stale_visual_frame');
@@ -157,9 +169,15 @@ async function maskedCapture(session,contextId,clip,initial) {
 }
 
 export function validateVisualAction(action) {
-  const types={click:[],hover:[],tap:[],drag:['toX','toY'],scroll:['deltaX','deltaY'],key:['keys','holdMs'],text:['text']};
+  if(action?.type==='keyUp' && Object.keys(action).length===1) return;
+  const types={keyDown:['key','holdMs'],keyRenew:['holdId','holdMs'],click:[],hover:[],tap:[],drag:['toX','toY'],scroll:['deltaX','deltaY'],key:['keys','holdMs'],text:['text']};
   if(!action || !Object.hasOwn(types,action.type) || !finite(action.x) || !finite(action.y) ||
       Object.keys(action).some(k=>!['type','x','y',...types[action.type]].includes(k))) fail('invalid_visual_action');
+  if(action.type==='keyDown'||action.type==='keyRenew') {
+    if(!Number.isSafeInteger(action.holdMs)||action.holdMs<100||action.holdMs>maxKeyHoldMs) fail('invalid_visual_action');
+    if(action.type==='keyDown' ? typeof action.key!=='string'||!/^(?:[a-z0-9]|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Space)$/.test(action.key)
+      : typeof action.holdId!=='string'||!action.holdId||action.holdId.length>160) fail('invalid_visual_action');
+  }
   if(action.type==='drag' && ![action.toX,action.toY].every(finite)) fail('invalid_visual_action');
   if(action.type==='scroll' && ![action.deltaX,action.deltaY].every(v=>finite(v)&&Math.abs(v)<=1600)) fail('invalid_visual_action');
   if (action.type === 'key') {
@@ -176,13 +194,99 @@ export function validateVisualAction(action) {
 }
 
 export class VisualPages {
-  constructor(nativeAdapter) { this.nativeAdapter = nativeAdapter; }
+  constructor(nativeAdapter, withAgentInput) {
+    this.nativeAdapter = nativeAdapter;
+    this.dispatch = withAgentInput ?? ((_tab,work)=>work());
+  }
+
+  // One lease per tab. The first one-use frame UUID identifies this key for
+  // its entire lifetime. Only renewal consumes another live-canvas frame.
+  holds = new WeakMap();
+
+  activeHold(tab) { return this.holds.has(tab); }
+
+  checkHold(ws,tab,actor,id) {
+    const hold=this.holds.get(tab);
+    if(!hold || hold.id!==id || hold.actor!==actor || hold.ws!==ws || hold.releasing ||
+       hold.documentId!==tab.documentId || hold.controlGeneration!==ws.generation ||
+       hold.grant!==this.authority(ws,tab,actor,'agent').grant || performance.now()>=hold.deadline)
+      fail('stale_key_hold');
+    return hold;
+  }
+
+  expire(tab,hold,ms) {
+    clearTimeout(hold.timer);
+    hold.deadline=performance.now()+ms;
+    hold.timer=setTimeout(hold.stop,ms);
+    hold.timer.unref?.();
+  }
+
+  async release(tab) {
+    const hold=this.holds.get(tab);
+    if(!hold) return;
+    if(hold.releasing) return hold.releasing;
+    clearTimeout(hold.timer);
+    clearInterval(hold.watch);
+    hold.signal.removeEventListener('abort',hold.stop);
+    hold.releasing=Promise.resolve().then(async()=>{
+      try {
+        await hold.down.catch(()=>{});
+        const current=()=>!tab.page.isClosed() && tab.documentId===hold.documentId &&
+          hold.page.documentGeneration===hold.generation;
+        if(current()) await this.dispatch(tab,async()=>{
+          if(current()) await hold.page.keyboard.up(hold.key);
+        });
+      } catch(error) {
+        if(!tab.page.isClosed() && tab.documentId===hold.documentId) {
+          tab.keyReleaseUnknown=true;
+          throw error;
+        }
+      } finally {
+        this.holds.delete(tab);
+        await hold.dispose().catch(()=>{});
+      }
+    });
+    return hold.releasing;
+  }
+
+  begin(ws,tab,actor,frame,action,page,session,objectId,dispose) {
+    const hold={ws,actor,documentId:frame.documentId,controlGeneration:ws.generation,grant:frame.grant,
+      id:frame.frameId,origin:frame.origin,canvas:frame.canvasId,signal:ws.control.signal,key:action.key,
+      page,generation:page.documentGeneration,dispose};
+    // A callback that outlives its document must never stop a newer hold.
+    hold.stop=()=>{if(this.holds.get(tab)===hold) void this.release(tab).catch(()=>{});};
+    this.holds.set(tab,hold);
+    hold.signal.addEventListener('abort',hold.stop,{once:true});
+    this.expire(tab,hold,action.holdMs);
+    hold.watch=setInterval(async()=>{
+      if(hold.checking || hold.releasing) return;
+      hold.checking=true;
+      try {
+        this.checkHold(ws,tab,actor,hold.id);
+        const {result}=await session.send('Runtime.callFunctionOn',{objectId,returnByValue:true,
+          functionDeclaration:'function(){return this.isConnected && document.activeElement===this && !this.closest("[inert],[data-open-browser-private]")}'});
+        if(result?.value!==true) hold.stop();
+      } catch { hold.stop(); }
+      finally { hold.checking=false; }
+    },80);
+    hold.watch.unref?.();
+    hold.down=page.keyboard.down(hold.key);
+    return hold.down.catch(error=>{hold.stop();throw error;});
+  }
+
+  revokeHolds(ws,actor,origin) {
+    for(const tab of ws.pages?.values() ?? []) {
+      const hold=this.holds.get(tab);
+      if(hold?.actor===actor && (!origin || hold.origin===origin)) hold.stop();
+    }
+  }
   permissions = new WeakMap();
   frames = new WeakMap();
   active = 0;
   enabled = process.env.OPEN_BROWSER_DISABLE_VISUAL !== '1';
 
   revokeActor(ws, principalId) {
+    this.revokeHolds(ws,principalId);
     const grants=this.permissions.get(ws);
     if(!grants) return;
     for(const key of grants.keys()) if(JSON.parse(key)[0]===principalId) grants.delete(key);
@@ -195,6 +299,7 @@ export class VisualPages {
     let grants=this.permissions.get(ws);
     if(!grants){ grants=new Map(); this.permissions.set(ws,grants); }
     const key=JSON.stringify([principalId,origin]);
+    this.revokeHolds(ws,principalId,origin);
     if(allow) grants.set(key,randomUUID()); else grants.delete(key);
     return {principalId,origin,allow};
   }
@@ -276,6 +381,9 @@ export class VisualPages {
         fail('stale_visual_frame');
     };
     check(); validateVisualAction(params.action);
+    if(params.action.type==='keyUp') fail('invalid_visual_action');
+    const persistent=['keyDown','keyRenew'].includes(params.action.type);
+    if(persistent && (mode!=='agent'||!frame.canvasId)) fail('visual_target_denied');
     if(tab.visualBusy || this.active>=3) fail('frame_busy');
     tab.visualBusy=true;this.active++;
     this.frames.delete(tab);
@@ -312,11 +420,28 @@ export class VisualPages {
         const {node}=await session.send('DOM.describeNode',{objectId:result.objectId});
         if(!node.backendNodeId || (frame.canvasId && frame.canvasId !== node.backendNodeId) || layout.protectedNodes.has(node.backendNodeId)) fail('visual_target_denied');
         check();
+        return result.objectId;
       }
-      await point(action.x,action.y,['key','text'].includes(action.type));
+      const objectId=await point(action.x,action.y,persistent || ['key','text'].includes(action.type));
       if(action.type==='drag') for(let i=1;i<=12;i++) await point(action.x+(action.toX-action.x)*i/12,action.y+(action.toY-action.y)*i/12);
-      check(); dispatch();
-      if(action.type==='tap') {
+      check();
+      if(action.type==='keyRenew'){
+        const hold=this.checkHold(ws,tab,actor,action.holdId);
+        if(hold.canvas!==frame.canvasId) fail('stale_key_hold');
+        dispatch();
+        this.expire(tab,hold,action.holdMs);
+        return {accepted:true};
+      }
+      if(this.activeHold(tab)) fail('key_hold_active');
+      dispatch();
+      if(action.type==='keyDown'){
+        const bound=session,handle=visualHandle;
+        session=null;visualHandle=null;
+        await this.begin(ws,tab,actor,frame,action,inputPage,bound,objectId,async()=>{
+          await bound.send('Runtime.releaseObject',{objectId}).catch(()=>{});
+          await (handle?.detach?.() || bound.detach());
+        });
+      } else if(action.type==='tap') {
         await session.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:action.x,y:action.y}]});
         touch=true;check();await session.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});touch=false;
       } else if(action.type==='key') {

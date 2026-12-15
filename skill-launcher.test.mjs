@@ -16,6 +16,8 @@ test('Skill retries an undelivered request once and exposes lost replies after s
   process.env.OPEN_BROWSER_PROFILE = 'default';
   process.env.OPEN_BROWSER_BUILD_PROFILE = 'stable';
   delete process.env.OPEN_BROWSER_CLIENT_TOKEN_FILE;
+  // This fixture supplies its own start callback and tests opt-out separately.
+  delete process.env.OPEN_BROWSER_AUTOSTART;
   const { socketPath, tokenPath } = await import('./paths.mjs');
   const calls = [];
   let behavior = 'ready';

@@ -5,33 +5,19 @@ import { rememberBlock } from './network-policy.mjs';
 import { fail, requirePageOrigin, webOrigin } from './workspace-state.mjs';
 
 async function trackNavigation(tab) {
-  if (tab.actionNavigation) return tab.actionNavigation;
   const page = tab.nativePage || tab.page?.nativePage;
   if (!page) fail('native_cdp_required');
   await page.enablePageEvents();
-  const navigation={documents:0,routes:0};
-  let mainFrame;
-  const onEvent = event => {
-    if (event?.method === 'Page.frameNavigated' && !event.params?.frame?.parentId) {
-      mainFrame = event.params.frame.id;
-      navigation.documents++;
-    } else if (event?.method === 'Page.navigatedWithinDocument' && event.params?.frameId === mainFrame) {
-      navigation.routes++;
-    }
-  };
-  page.on('cdpEvent', onEvent);
-  const frameTree=await page.frameTree();
-  mainFrame=frameTree.frame.id;
-  tab.actionNavigation=navigation;
-  tab.actionNavigationCleanup=() => page.off('cdpEvent', onEvent);
-  return navigation;
+  if (!page.mainFrameId) await page.frameTree();
+  const {documents, routes} = page.navigation;
+  return () => page.navigation.documents > documents || page.navigation.routes > routes;
 }
 
 async function agentDispatch(service, tab, work) {
   return service.withAgentInput ? service.withAgentInput(tab, work) : work();
 }
 
-async function performNativeBasicAction(service, ws, tab, action, op, documentId, controlGeneration, origin) {
+async function performNativeBasicAction(service, ws, tab, action, op, documentId, controlGeneration, origin, probe) {
   const adapter = service.nativeAdapter;
   if ((!adapter?.nativeAction && !(adapter?.upload && action.kind === 'upload')) || ['spatial', 'wait'].includes(action.kind)) return false;
   const nativeRef = tab.nativeRefs?.get(action.ref) ?? tab.nativeFrameRefs?.get(action.ref);
@@ -107,7 +93,8 @@ async function performNativeBasicAction(service, ws, tab, action, op, documentId
   const actionabilityDeadline = Math.min(Date.now() + 5000, op.deadline ?? Infinity);
   let state;
   while (true) {
-    state = await adapter.targetState?.(tab, nativeRef, action.kind);
+    state = await adapter.targetState?.(tab, nativeRef, action.kind, probe);
+    probe = undefined;
     // Handoff aborts a queued native action and rotates the workspace
     // generation. Check the operation cancellation before validating that
     // generation so a target that is still disabled reports the committed
@@ -133,7 +120,7 @@ async function performNativeBasicAction(service, ws, tab, action, op, documentId
     }
     fail(state.code);
   }
-  service.notifyNativeTarget(ws, tab, nativeRef, documentId, controlGeneration, origin, action.kind);
+  service.notifyNativeTarget(ws, tab, nativeRef, documentId, controlGeneration, origin, action.kind, state?.center);
   action = value === undefined || action.kind !== 'fillCredential' ? action : {...action, value};
   if (action.kind === 'fill' || action.kind === 'fillCredential') action = {...action, value};
   let lease;
@@ -144,7 +131,7 @@ async function performNativeBasicAction(service, ws, tab, action, op, documentId
   }
   beforeDispatch(service, ws, tab, op, documentId, controlGeneration);
   try {
-    await agentDispatch(service, tab, () => adapter.nativeAction(tab, nativeRef, action));
+    await agentDispatch(service, tab, () => adapter.nativeAction(tab, nativeRef, action, {focused:state?.focused}));
     if (lease?.opening) await lease.opening;
   } catch (error) {
     if (error?.code === 'target_obscured' && error.obstruction) {
@@ -179,7 +166,7 @@ async function performNativeBasicAction(service, ws, tab, action, op, documentId
   return true;
 }
 
-async function performNativeWait(service, ws, tab, action, op, documentId, controlGeneration, navigationStart, allowDocumentChange = false) {
+async function performNativeWait(service, ws, tab, action, op, documentId, controlGeneration, hasNavigated, allowDocumentChange = false) {
   const adapter = service.nativeAdapter;
   if (!adapter?.waitForCondition) return false;
   const deadline = Date.now() + (action.timeoutMs ?? 5000);
@@ -191,7 +178,7 @@ async function performNativeWait(service, ws, tab, action, op, documentId, contr
     if (!allowDocumentChange && tab.documentId !== documentId) fail('stale_document');
     const stepTimeoutMs = Math.max(1, Math.min(deadline - Date.now(), op.deadline === undefined ? Infinity : op.deadline - Date.now()));
     const matched = action.navigation
-      ? (tab.actionNavigation && (tab.actionNavigation.documents > navigationStart.documents || tab.actionNavigation.routes > navigationStart.routes))
+      ? hasNavigated()
       : await adapter.waitForCondition(tab, [...ws.origins], action, {timeoutMs: stepTimeoutMs, signal: op.controller.signal});
     if (op.cancel) fail('operation_cancelled');
     if (matched) return true;
@@ -221,9 +208,9 @@ function ensureBudget(op) {
   if (op.deadline !== undefined && Date.now() >= op.deadline) fail('run_timeout');
 }
 
-function outcomeAfter(before, after) {
+function outcomeAfter(before, after, computed) {
   const comparable = before?.documentId === after.documentId;
-  const delta = comparable ? observationDelta(before, after) : {
+  const delta = comparable ? computed ?? observationDelta(before, after) : {
     textChanged: Boolean(before && before.text !== after.text),
     ...(after.text && {text: after.text}),
     added: after.elements.slice(0, 64).map(({role, name}) => ({role, name})),
@@ -237,17 +224,17 @@ function outcomeAfter(before, after) {
   };
   return { documentId: after.documentId, verifiedAt: new Date().toISOString(),
     textChanged: delta.textChanged, ...(delta.text && {text:delta.text.slice(0,512)}),
-    ...(delta.changed && {changed:delta.changed.map(trim).filter(Boolean).slice(0,64)}),
-    added:delta.added.map(trim).filter(Boolean).slice(0,64),
-    removed:delta.removed.map(trim).filter(Boolean).slice(0,64) };
+    ...(delta.changed && {changed:delta.changed.slice(0,64).map(trim)}),
+    added:delta.added.slice(0,64).map(trim),
+    removed:delta.removed.slice(0,64).map(trim) };
 }
 
-export async function perform(service, ws, tab, { documentId, controlGeneration, actions, observeAfter, observationOptions }, op, { finalize = true, before = tab.lastObservation } = {}) {
+export async function perform(service, ws, tab, { documentId, controlGeneration, actions, observeAfter, observationOptions }, op, { finalize = true, before = tab.lastObservation, probe } = {}) {
   const receipt = op.receipt;
   if (op.cancel) { receipt.state = 'cancelled'; receipt.phase = 'cancelled'; return; }
   receipt.state = 'running';
-  const navigationStart = actions.some(a=>a.kind==='wait' && a.navigation)
-    ? {...await trackNavigation(tab)} : null;
+  const hasNavigated = actions.some(a=>a.kind==='wait' && a.navigation)
+    ? await trackNavigation(tab) : null;
   ws.credentialRequests.delete(tab.id);
   for (const action of actions) {
     ensureBudget(op);
@@ -267,20 +254,27 @@ export async function perform(service, ws, tab, { documentId, controlGeneration,
         service.store.save(ws.owner, ws.id, op.digest, receipt);
         service.notify(ws);
       }
-      if (await performNativeWait(service, ws, tab, action, op, documentId, controlGeneration, navigationStart, followNavigation)) {
+      if (await performNativeWait(service, ws, tab, action, op, documentId, controlGeneration, hasNavigated, followNavigation)) {
         receipt.completedSteps++;
         service.notify(ws);
         continue;
       }
       fail('native_wait_required');
     }
-    if (await performNativeBasicAction(service, ws, tab, action, op, documentId, controlGeneration, origin)) {
+    if(tab.keyReleaseUnknown) fail('key_release_unknown');
+    if(service.visual?.activeHold?.(tab) && !(action.kind==='spatial' &&
+        ['keyRenew','keyUp'].includes(action.action.type))) fail('key_hold_active');
+    if (await performNativeBasicAction(service, ws, tab, action, op, documentId, controlGeneration, origin, probe)) {
       if (!['running', 'queued'].includes(op.receipt.state)) return;
       continue;
     }
     if (action.kind === 'spatial') {
       try {
-        await agentDispatch(service, tab, () => service.visual.input(ws,tab,service.actors.getStore(),{...action,documentId,controlGeneration},'agent',
+        if(action.action.type==='keyUp') {
+          service.visual.checkHold(ws,tab,service.actors.getStore(),action.frameId);
+          beforeDispatch(service,ws,tab,op,documentId,controlGeneration);
+          await service.visual.release(tab);
+        } else await agentDispatch(service, tab, () => service.visual.input(ws,tab,service.actors.getStore(),{...action,documentId,controlGeneration},'agent',
           () => beforeDispatch(service, ws,tab,op,documentId,controlGeneration)));
       } catch (error) {
         if (!op.dispatched) fail(error.code || 'visual_action_failed');
@@ -322,7 +316,7 @@ export async function perform(service, ws, tab, { documentId, controlGeneration,
       const comparable = !scopeChanged && before?.controlGeneration === controlGeneration && before.documentId === after.documentId;
       if (!comparable) scopeChanged = true;
       const afterDelta = comparable ? observationDelta(before, after) : null;
-      const afterOutcome = outcomeAfter(before, after);
+      const afterOutcome = outcomeAfter(before, after, afterDelta);
       const scopeStatus = scopeChanged ? 'scope_changed' : undefined;
       const payload = {
         outcome: { after: afterOutcome },

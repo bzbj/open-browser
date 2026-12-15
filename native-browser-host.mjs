@@ -5,22 +5,31 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { engineExecutable } from './runtime.mjs';
+import { macKeychainArgs } from './native-browser-config.mjs';
 import { chromiumPrivacyArgs } from './privacy-config.mjs';
 import { devtoolsEndpoint, DirectCdpConnection } from './direct-cdp.mjs';
 import { NativeTargetManager } from './native-cdp-driver.mjs';
 import { createNativePageFacade } from './native-page-facade.mjs';
 
 
-async function waitForPortFile(file, timeoutMs) {
+// Newly signed Intel Chromium can spend over 90s starting under Rosetta.
+// Only the initial port wait gets this allowance, never CDP requests.
+export function nativeStartupTimeout(timeoutMs, platform = process.platform, arch = process.arch, model) {
+  if (timeoutMs != null) return timeoutMs;
+  if (platform !== 'darwin' || arch !== 'x64') return 15_000;
+  return /^Apple M\d/.test(model ?? os.cpus()[0]?.model) ? 150_000 : 90_000;
+}
+
+async function waitForPortFile(file, timeoutMs, signal) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
-      await access(file);
       const raw = await readFile(file, 'utf8');
       if (raw.trim()) return;
     } catch { /* Chromium has not published its endpoint yet. */ }
     if (Date.now() >= deadline) throw Object.assign(new Error('Chromium did not publish DevToolsActivePort'), {code:'browser_start_timeout'});
-    await delay(25);
+    try { await delay(25, undefined, {signal}); }
+    catch { signal.throwIfAborted(); }
   }
 }
 
@@ -30,10 +39,34 @@ async function waitForPortFile(file, timeoutMs) {
  * applications that need a persistent browser process without a second
  * automation runtime.
  */
-export async function launchNativeBrowser({ executablePath, userDataDir, headless = true, args = [], timeoutMs = 15_000 } = {}) {
+export async function launchNativeBrowser(options = {}) {
+  const started = performance.now();
+  const deadline = started + nativeStartupTimeout(options.timeoutMs);
+  const report = phase => {
+    if (process.env.OPEN_BROWSER_STARTUP_TRACE === '1')
+      console.error('[startup]', process.arch, phase, Math.round(performance.now()-started), 'ms');
+  };
+  try { return await startBrowser(options, deadline, report); }
+  catch (error) {
+    // Cleanup has already completed. Only an early exit of our own temporary
+    // process is safe to retry. Never reopen an existing user profile.
+    if (options.userDataDir || options.args?.some(arg=>arg.startsWith('--user-data-dir')) ||
+        error.code !== 'browser_start_failed' || performance.now() >= deadline) throw error;
+    report('retry');
+    return startBrowser(options, deadline, report);
+  }
+}
+
+async function startBrowser({ executablePath, userDataDir, headless = true, args = [], timeoutMs }, deadline, report) {
+  const commandTimeout = timeoutMs ?? 15_000;
+  const remaining = () => {
+    const ms = Math.ceil(deadline-performance.now());
+    if (ms <= 0) throw Object.assign(new Error('Browser startup timed out'), {code:'browser_start_timeout'});
+    return ms;
+  };
+  const executable = executablePath || await engineExecutable();
   const ownedProfile = !userDataDir;
   const profile = userDataDir || await mkdtemp(path.join(os.tmpdir(), 'open-browser-native-profile-'));
-  const executable = executablePath || await engineExecutable();
   const portFile = path.join(profile, 'DevToolsActivePort');
   let child;
   let connection;
@@ -44,7 +77,7 @@ export async function launchNativeBrowser({ executablePath, userDataDir, headles
   // the existing browser still contains the tabs that recovery needs.
   try {
     await access(portFile);
-    connection = new DirectCdpConnection({ endpoint: await devtoolsEndpoint({portFile, browser:true}), timeoutMs });
+    connection = new DirectCdpConnection({ endpoint: await devtoolsEndpoint({portFile, browser:true}), timeoutMs: commandTimeout });
     connection.on('error', () => {});
     await connection.connect();
     await connection.send('Browser.getVersion');
@@ -54,48 +87,53 @@ export async function launchNativeBrowser({ executablePath, userDataDir, headles
     connection = undefined;
     await rm(portFile, {force:true}).catch(() => {});
   }
-  if (!reusedProcess) {
-    child = spawn(executable, [
-      '--user-data-dir=' + profile,
-      '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
-      '--no-first-run', '--no-default-browser-check', '--disable-sync',
-      ...(process.platform === 'darwin' ? ['--use-mock-keychain', '--password-store=basic'] : []),
-      ...(headless ? ['--headless=new'] : []),
-      ...chromiumPrivacyArgs(), ...args,
-    ], { stdio: ['ignore', 'ignore', 'pipe'], detached: false });
-  }
-  let stderr = '';
-  child?.stderr?.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-4096); });
-  let closed = false;
+  let stderr = '', closed = false, childClosed;
+  const cleanup = async () => {
+    if (child) {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+      await Promise.race([childClosed, delay(3000, undefined, {ref:false})]);
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      child.stderr?.destroy();
+      child.unref();
+    }
+    await connection?.close().catch(() => {});
+    if (ownedProfile) await rm(profile, {recursive:true, force:true, maxRetries:3}).catch(() => {});
+  };
   try {
     if (!reusedProcess) {
-      await waitForPortFile(portFile, timeoutMs);
-      connection = new DirectCdpConnection({ endpoint: await devtoolsEndpoint({portFile, browser:true}), timeoutMs });
+      remaining();
+      report('spawn');
+      const startup = new AbortController();
+      child = spawn(executable, [
+        '--user-data-dir=' + profile,
+        '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
+        '--no-first-run', '--no-default-browser-check', '--disable-sync',
+        ...await macKeychainArgs(userDataDir),
+        ...(headless ? ['--headless=new'] : []),
+        ...chromiumPrivacyArgs(), ...args,
+      ], { stdio: ['ignore', 'ignore', 'pipe'], detached: false });
+      childClosed = new Promise(resolve => child.once('close', resolve));
+      child.once('error', error => startup.abort(error));
+      child.once('exit', () => startup.abort(Object.assign(new Error('Chromium exited during launch'), {code:'browser_start_failed'})));
+      child.stderr.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-4096); });
+      await waitForPortFile(portFile, remaining(), startup.signal);
+      report('port');
+      connection = new DirectCdpConnection({ endpoint: await devtoolsEndpoint({portFile, browser:true}), timeoutMs: commandTimeout });
       connection.on('error', () => {});
-      await connection.connect();
+      await connection.connect({timeoutMs:Math.min(commandTimeout,remaining())});
+      report('handshake');
     }
     const targets = new NativeTargetManager({send: (method, params, sessionId, options) => connection.send(method, params, {...options, sessionId})});
     const dispatchedEvents = new WeakSet();
     connection.on('event', event => { if (targets.handleEvent(event) === true) dispatchedEvents.add(event); });
-    await connection.send('Target.setDiscoverTargets', {discover:true});
+    await connection.send('Target.setDiscoverTargets', {discover:true}, {timeoutMs:Math.min(commandTimeout,remaining())});
+    report('targets');
     const close = async () => {
       if (closed) return;
       closed = true;
-      const childClosed = new Promise(resolve => {
-        if (!child || child.exitCode !== null || child.signalCode !== null) resolve();
-        else child.once('close', resolve);
-      });
-      await connection?.send('Browser.close').catch(() => {});
-      if (!reusedProcess) {
-        if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-        await Promise.race([childClosed, delay(3000)]);
-        if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-        child?.stderr?.destroy();
-        child?.unref?.();
-      }
-      await connection?.close().catch(() => {});
-      await rm(portFile, {force:true}).catch(() => {});
-      if (ownedProfile) await rm(profile, {recursive:true, force:true, maxRetries:3}).catch(() => {});
+      await connection.send('Browser.close').catch(() => {});
+      await cleanup();
+      if (!ownedProfile) await rm(portFile, {force:true}).catch(() => {});
     };
     return {
       process: child,
@@ -124,16 +162,7 @@ export async function launchNativeBrowser({ executablePath, userDataDir, headles
       get startupDiagnostics() { return stderr; },
     };
   } catch (error) {
-    // A Chromium launch can fail immediately when the persistent profile is
-    // still owned by a browser left behind after a hard service kill. In that
-    // case the child has already emitted `exit` before this cleanup runs, so
-    // waiting for a future `close` event would hang startup indefinitely.
-    if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-    await new Promise(resolve => {
-      if (!child || child.exitCode !== null || child.signalCode !== null) return resolve();
-      child.once('close', resolve);
-    }).catch(() => {});
-    if (ownedProfile) await rm(profile, {recursive:true, force:true, maxRetries:3}).catch(() => {});
+    await cleanup();
     error.startupDiagnostics = stderr;
     throw error;
   }
@@ -195,10 +224,12 @@ export class NativeBrowserContext extends EventEmitter {
   }
 
   async #page(targetId, targetInfo, { deferDomainInit = false } = {}) {
-    const existing = this._pages.get(targetId);
-    if (existing && !existing.isClosed()) return existing;
+    // The facade is indexed before Page and Network finish enabling. Wait
+    // for setup before a caller starts the first navigation on this target.
     const pending = this._pagePromises.get(targetId);
     if (pending) return pending;
+    const existing = this._pages.get(targetId);
+    if (existing && !existing.isClosed()) return existing;
     const promise = (async () => {
       const native = await this.host.targets.attach(targetId);
       if (targetInfo) native.targetInfo = mergeTargetInfo(native.targetInfo, targetInfo);
@@ -253,13 +284,7 @@ export class NativeBrowserContext extends EventEmitter {
           const expression = typeof fn === 'function'
             ? `(${fn.toString()})(${JSON.stringify(arg)})`
             : String(fn);
-          let value;
-          for (let attempt = 0; attempt < 20; attempt++) {
-            value = await native.evaluate(expression, {awaitPromise: true});
-            if (value !== undefined) return value;
-            await new Promise(resolve => setTimeout(resolve, 50));
-          }
-          return value;
+          return native.evaluate(expression, {awaitPromise: true});
         },
       };
       this._workers.set(targetId, worker);
@@ -319,8 +344,9 @@ export class NativeBrowserContext extends EventEmitter {
       return;
     }
     if (!event.sessionId) return;
-    const page = [...this._pages.values()].find(candidate => candidate.nativePage.sessionId === event.sessionId);
-    if (!page) return;
+    const native = this.host.targets.sessions.get(event.sessionId);
+    const page = native && this._pages.get(native.targetId);
+    if (!page || page.nativePage !== native) return;
     // Forward the raw target event when the host has not already routed it
     // through NativeTargetManager. Avoids duplicate delivery to facade listeners.
     if (!this.host._dispatchedEvents?.has(event)) page.nativePage.emit('cdpEvent', event);
@@ -334,7 +360,6 @@ export class NativeBrowserContext extends EventEmitter {
       page.nativePage.targetInfo = mergeTargetInfo(page.nativePage.targetInfo,
         frameUrl && (frameUrl !== 'about:blank' || !/^https?:\/\//i.test(currentUrl))
           ? {url: frameUrl} : {});
-      page.nativePage.invalidateExecutionContext();
       page.emit('framenavigated', page.mainFrame());
     } else if (method === 'Page.frameNavigated' && params.frame?.parentId) {
       page.updateFrame?.(params.frame.id, params.frame.url || '');
@@ -403,6 +428,26 @@ export class NativeBrowserContext extends EventEmitter {
       return Promise.resolve();
     }));
     return this;
+  }
+
+  // A cold renderer may emit the page before its marker is visible, or take
+  // longer than the generic event wait to enable its domains. Join the exact
+  // target's pending setup instead of racing a one-shot event.
+  async resolveCreatedPage(targetId, marker) {
+    const page = await (this._pagePromises.get(targetId) || this.#page(targetId));
+    let info = page.nativePage.targetInfo;
+    if (info.url !== marker) {
+      const deadline = performance.now() + this.defaultTimeout;
+      do {
+        info = await page.nativePage.info({timeoutMs:Math.max(1, Math.ceil(deadline-performance.now()))});
+        if (info.url && info.url !== 'about:blank') break;
+        await delay(25);
+      } while (!page.isClosed() && performance.now() < deadline);
+    }
+    if (page.isClosed() || info.targetId !== targetId || info.url !== marker ||
+        (this.targetBrowserContextId && info.browserContextId !== this.targetBrowserContextId))
+      throw Object.assign(new Error('Unexpected background target'), {code:'background_page_unavailable'});
+    return page;
   }
 
   async newPage(options = {}) {

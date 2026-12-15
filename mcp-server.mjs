@@ -11,7 +11,10 @@ import { errorEnvelope, parameterDetails } from './error-envelope.mjs';
 const {version} = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
 export function createMcpServer() {
-  const server = new Server({ name: 'open-browser', version }, { capabilities: { tools: {} } });
+  const server = new Server({ name: 'open-browser', version }, {
+    capabilities: { tools: {} },
+    instructions: t("Open Browser controls its own Chromium through a local native CDP service. Use listWorkspaces to resume a task, open for a specific URL, or createWorkspace for a user-approved tab. Use only the returned page handles. Verify uncertain actions before retrying."),
+  });
   let api;
   server.onclose = () => {
     api?.close();
@@ -50,7 +53,7 @@ export function createMcpServer() {
         });
       }
       const result = params.name === 'capabilities'
-        ? await api.capabilities({signal}) : await api.call(params.name, args, {signal});
+        ? await api.capabilities({probeBrowser:args.probeBrowser, signal}) : await api.call(params.name, args, {signal});
       if (params.name === 'captureVisual') {
         const { data, mimeType, ...geometry } = result;
         return { content: [{ type: 'image', mimeType, data }, { type: 'text', text: JSON.stringify(geometry) }] };

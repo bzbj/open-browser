@@ -6,7 +6,27 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { chromiumBuild, chromiumRevision, chromiumVersion } from './chromium-metadata.mjs';
 import { launchBrowser, runBatch } from './control.mjs';
+
+test('all installers use pinned Chromium archives with platform-specific layouts', () => {
+  const hashes = new Set();
+  for (const [platform, arch, bucket, root, executable] of [
+    ['darwin', 'arm64', 'Mac_Arm', 'chrome-mac', 'Chromium.app/Contents/MacOS/Chromium'],
+    ['darwin', 'x64', 'Mac', 'chrome-mac', 'Chromium.app/Contents/MacOS/Chromium'],
+    ['linux', 'x64', 'Linux_x64', 'chrome-linux', 'chrome'],
+    ['win32', 'x64', 'Win_x64', 'chrome-win', 'chrome.exe'],
+  ]) {
+    const spec = chromiumBuild(platform, arch);
+    assert.equal(spec.url, `https://storage.googleapis.com/chromium-browser-snapshots/${bucket}/${chromiumRevision}/${root}.zip`);
+    assert.equal(spec.root, root);
+    assert.equal(spec.executable, executable);
+    assert.match(spec.sha256, /^[a-f0-9]{64}$/);
+    hashes.add(spec.sha256);
+  }
+  assert.equal(hashes.size, 4);
+  assert.throws(() => chromiumBuild('linux', 'ia32'), /unsupported/i);
+});
 
 test('the app launches its private engine with fresh disposable profiles', async () => {
   const root = await realpath(fileURLToPath(new URL('./.open-browser/engine/', import.meta.url)));
@@ -17,7 +37,10 @@ test('the app launches its private engine with fresh disposable profiles', async
       const browser = await launchBrowser();
       browsers.push(browser);
       const session = await browser.newBrowserCDPSession();
+      const { product } = await session.send('Browser.getVersion');
+      assert.equal(product.split('/')[1], chromiumVersion);
       const { arguments: args } = await session.send('Browser.getBrowserCommandLine');
+      assert.ok(args[0].endsWith(path.sep + path.normalize(chromiumBuild().executable)));
       assert.ok((await realpath(args[0])).startsWith(root + path.sep));
       const userDir = args.filter(arg => arg.startsWith('--user-data-dir='));
       assert.equal(userDir.length, 1);

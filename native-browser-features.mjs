@@ -280,14 +280,34 @@ export class NativePopupBridge {
     const expression = `(() => {
       if (globalThis.__openBrowserNativePopupCleanup) return;
       const binding=${JSON.stringify(this.binding)}, nativeOpen=window.open, nativeTimeout=window.setTimeout;
-      let armed, current;
+      let armed, current, released = false;
       const request=(...args)=>globalThis[binding]?.(JSON.stringify(args));
       const onClick=event=>{if(!event.isTrusted||!armed)return;const token=armed;armed=undefined;current=token;request(token,'');nativeTimeout.call(window,()=>{if(current===token)current=undefined},0)};
       window.addEventListener('click',onClick,true);
-      const managedOpen=(url,target='_blank')=>{if(!current||!url||['_self','_top','_parent'].includes(String(target).toLowerCase()))return null;try{request(current,new URL(String(url),document.baseURI).href)}catch{}return null};
-      const managedTimeout=(callback,ms,...args)=>{const token=current;if(!token||typeof callback!=='function')return nativeTimeout.call(window,callback,ms,...args);return nativeTimeout.call(window,function(...params){const previous=current;current=token;try{return callback.apply(this,params)}finally{current=previous}},ms,...args)};
+      const managedOpen=(url,target='_blank')=>{if(released||!current||!url||['_self','_top','_parent'].includes(String(target).toLowerCase()))return null;try{request(current,new URL(String(url),document.baseURI).href)}catch{}return null};
+      const managedTimeout = (callback, ms, ...args) => {
+        const token = current;
+        if (!token || typeof callback !== 'function') return nativeTimeout.call(window, callback, ms, ...args);
+        return nativeTimeout.call(window, function (...params) {
+          const previous = current;
+          current = token;
+          // A kept tab has its normal APIs back. A timer from the old click
+          // must still finish under that click's expired popup permission.
+          const wrapOpen = released && window.open === nativeOpen;
+          const wrapTimeout = released && window.setTimeout === nativeTimeout;
+          if (wrapOpen) window.open = managedOpen;
+          if (wrapTimeout) window.setTimeout = managedTimeout;
+          try {
+            return callback.apply(this, params);
+          } finally {
+            if (wrapOpen && window.open === managedOpen) window.open = nativeOpen;
+            if (wrapTimeout && window.setTimeout === managedTimeout) window.setTimeout = nativeTimeout;
+            current = previous;
+          }
+        }, ms, ...args);
+      };
       window.open=managedOpen;window.setTimeout=managedTimeout;window.__openBrowserArmPopup=token=>{armed=token};
-      window.__openBrowserNativePopupCleanup=()=>{window.removeEventListener('click',onClick,true);if(window.open===managedOpen)window.open=nativeOpen;if(window.setTimeout===managedTimeout)window.setTimeout=nativeTimeout;armed=current=undefined;delete window.__openBrowserArmPopup;delete window.__openBrowserNativePopupCleanup};
+      window.__openBrowserNativePopupCleanup=()=>{released=true;window.removeEventListener('click',onClick,true);if(window.open===managedOpen)window.open=nativeOpen;if(window.setTimeout===managedTimeout)window.setTimeout=nativeTimeout;armed=current=undefined;delete window.__openBrowserArmPopup;delete window.__openBrowserNativePopupCleanup};
     })()`;
     await page.send('Runtime.addBinding', {name:this.binding});
     const {identifier} = await page.send('Page.addScriptToEvaluateOnNewDocument', {source:expression});
