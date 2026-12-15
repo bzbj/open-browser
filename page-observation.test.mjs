@@ -33,7 +33,7 @@ test('workspace observation and scoped network permissions in Chromium', async t
       '<option value="blue">Blue</option><option value="green">Green</option></select></label><output>Choose</output>' +
       '<input type="password" value="never-print-this"><button onclick="setTimeout(()=>document.querySelector(\'output\').textContent=\'Ready\',150)">Next</button>' +
       '<link rel="stylesheet" href="' + assets + '/style.css"><script src="' + assets + '/run.js"></script>' +
-      '<iframe src="' + frame + '/visible"></iframe><iframe hidden src="' + frame + '/private"></iframe>' +
+      '<iframe onload="this.dataset.loaded=1" src="' + frame + '/visible"></iframe><iframe hidden src="' + frame + '/private"></iframe>' +
       '<iframe sandbox src="' + frame + '/opaque"></iframe><iframe src="' + assets + '/denied-frame"></iframe>');
   });
   const browser = await launchBrowser();
@@ -50,6 +50,10 @@ test('workspace observation and scoped network permissions in Chromium', async t
   const ws = await call('createWorkspace', { name: '测试任务', allowedOrigins: [root, frame] });
   await allowFixtureLoopback(service.workspaces.get(ws.workspaceId).context, root);
   const handle = await call('openPage', { workspaceId: ws.workspaceId, url: root });
+  // openPage waits for the main document commit. Exercise frame privacy
+  // only after the visible child has actually finished navigating.
+  const livePage = service.workspaces.get(ws.workspaceId).pages.get(handle.pageId).page;
+  await livePage.locator('iframe[data-loaded="1"]').waitFor();
   const snapshot = (includeFrames = false) => call('observe', { ...handle, includeFrames });
   const workspace = () => call('getWorkspace', {workspaceId: ws.workspaceId});
   const grant = (origin, scope, controlGeneration = ws.controlGeneration) =>
