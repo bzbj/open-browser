@@ -221,9 +221,12 @@ test('native Chromium pauses at an offline Google verification redirect and wait
 
 test('persisted receipts recover dispatched and undispatched states, with bounded cursor queries', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'open-browser-receipts-'));
-  t.after(() => rm(directory,{recursive:true,force:true}));
   const db = path.join(directory, 'receipts.db');
   let store = new ReceiptStore(db);
+  t.after(async () => {
+    if (store.db.isOpen) store.close();
+    await rm(directory,{recursive:true,force:true,maxRetries:5});
+  });
   assert.equal(store.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
   assert.equal(store.db.prepare('PRAGMA synchronous').get().synchronous, 2);
   const r = {operationId:'one',state:'running',phase:'dispatching',totalSteps:2,stepKind:'click',completedSteps:1,snapshot:'PRIVATE-PAGE',value:'PRIVATE-SECRET',
@@ -234,7 +237,6 @@ test('persisted receipts recover dispatched and undispatched states, with bounde
   assert.doesNotMatch((await readFile(db + '-wal')).toString(), /PRIVATE-/);
   store.close();
   store = new ReceiptStore(db);
-  t.after(() => store.close());
   assert.equal(store.get('owner','space','one').receipt.state, 'outcome_unknown');
   assert.equal(store.get('owner','space','one').receipt.phase, 'outcome_unknown');
   assert.equal(store.get('owner','space','one').receipt.totalSteps, 2);

@@ -411,13 +411,11 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
     async attachConsole(tab, onConsole) {
       if (!tab?.targetId) throw Object.assign(new Error('Page target is unavailable'), {code: 'native_target_unavailable'});
       if (typeof onConsole !== 'function') throw new TypeError('onConsole must be a function');
-      // The adapter owns a separate browser-level CDP connection from the
-      // service/browser surface. A tab may already carry a NativeCdpPage that
-      // belongs to that other connection. Listening on this adapter's
-      // connection while enabling Runtime on the foreign session loses every
-      // Runtime.consoleAPICalled event. Always attach through this adapter so
-      // the session and event stream share the same transport.
-      const page = await targets.attach(tab.targetId);
+      // Keep inline logs ordered with the host's main-frame commit. Using
+      // a second socket here can deliver the log just before the host clears
+      // the previous document's console. Target-only callers use our session.
+      const host = tab.page?.nativePage;
+      const page = host?.targetId === tab.targetId ? host : await targets.attach(tab.targetId);
       const executionContexts = new Map();
       const rememberContext = (params = {}, event = {}) => {
         if (event.sessionId !== page.sessionId || !params.context?.id) return;
@@ -483,29 +481,26 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
           timestamp: Number.isFinite(params.timestamp) ? params.timestamp : Date.now(),
         });
       };
-      connection.on('Runtime.executionContextCreated', rememberContext);
-      connection.on('Runtime.executionContextDestroyed', forgetContext);
-      connection.on('Runtime.executionContextsCleared', clearContexts);
-      connection.on('Runtime.consoleAPICalled', listener);
-      connection.on('Runtime.exceptionThrown', exceptionListener);
-      try {
-        await page.enableRuntimeEvents();
-      } catch (error) {
-        connection.off('Runtime.executionContextCreated', rememberContext);
-        connection.off('Runtime.executionContextDestroyed', forgetContext);
-        connection.off('Runtime.executionContextsCleared', clearContexts);
-        connection.off('Runtime.consoleAPICalled', listener);
-        connection.off('Runtime.exceptionThrown', exceptionListener);
-        throw error;
-      }
-      return async () => {
-        connection.off('Runtime.executionContextCreated', rememberContext);
-        connection.off('Runtime.executionContextDestroyed', forgetContext);
-        connection.off('Runtime.executionContextsCleared', clearContexts);
-        connection.off('Runtime.consoleAPICalled', listener);
-        connection.off('Runtime.exceptionThrown', exceptionListener);
+      const handlers = new Map([
+        ['Runtime.executionContextCreated', rememberContext],
+        ['Runtime.executionContextDestroyed', forgetContext],
+        ['Runtime.executionContextsCleared', clearContexts],
+        ['Runtime.consoleAPICalled', listener],
+        ['Runtime.exceptionThrown', exceptionListener],
+      ]);
+      const dispatch = event => handlers.get(event.method)?.(event.params, event);
+      const detach = async () => {
+        page.off('cdpEvent', dispatch);
         executionContexts.clear();
       };
+      page.on('cdpEvent', dispatch);
+      try {
+        await page.enableRuntimeEvents();
+        return detach;
+      } catch (error) {
+        await detach();
+        throw error;
+      }
     },
     async installPopupBridge(tab, accept) {
       const page = await targets.attach(tab.targetId);

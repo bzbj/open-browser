@@ -385,6 +385,18 @@ test('native CDP exposes real Chromium console events once per call and detaches
     await page.evaluate(() => console.error('after-detach'));
     await new Promise(resolve => setTimeout(resolve, 100));
     assert.equal(adapterMessages.length, 2);
+    // Service navigation invalidates the document on the host session. Its
+    // first inline log must use that same ordered stream, even when the
+    // adapter connection has a separate session for this target.
+    const host = page.nativePage;
+    const before = host.listenerCount('cdpEvent');
+    detachConsole = await adapter.attachConsole({targetId:targetInfo.targetId, page}, entry => adapterMessages.push(entry));
+    assert.equal(host.listenerCount('cdpEvent'), before + 1);
+    await page.evaluate(() => console.log('host-stream'));
+    assert.equal(adapterMessages.at(-1).text, 'host-stream');
+    await detachConsole();
+    detachConsole = undefined;
+    assert.equal(host.listenerCount('cdpEvent'), before);
   } finally {
     await detachConsole?.().catch(() => {});
     await adapter?.close().catch(() => {});

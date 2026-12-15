@@ -777,7 +777,9 @@ export class BrowserService {
     if (tab.consoleAttachPromise) return tab.consoleAttachPromise;
     tab.consoleAttachPromise = (async () => {
       const detach = await this.nativeAdapter.attachConsole(tab, entry => {
-        const pageOrigin = allowedPageOrigin(ws, tab);
+        // Read the top-level origin from the same event stream as the log.
+        const pageOrigin = allowedPageOrigin(ws, tab.page.nativePage?.targetId === tab.targetId
+          ? {page:tab.page} : tab);
         let sourceOrigin = entry?.origin;
         if (!sourceOrigin) {
           try { sourceOrigin = entry?.location?.url ? new URL(entry.location.url).origin : ''; }
