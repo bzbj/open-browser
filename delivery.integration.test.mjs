@@ -90,7 +90,9 @@ test('paired Skill clients deliver the human-edited result once and read redacte
   const popup = await app.sharedContext.newPage();
   await popup.goto('chrome-extension://' + extensionId + '/popup.html');
   await popup.getByRole('button',{name:msg("Return to agent")}).click();
-  const fresh = await cli('observe',page,'alpha');
+  // The popup click starts an asynchronous handoff. Wait for the service
+  // to confirm control before using the new generation, without replaying it.
+  const fresh = await cli('reattachPage',{...page,waitMs:5000},'alpha');
   assert.notEqual(fresh.controlGeneration,snap.controlGeneration);
   const submit = await act(fresh,'submit-once',[{kind:'click',ref:ref(fresh,'button')}],'alpha');
   await cli('act',submit,'alpha');
