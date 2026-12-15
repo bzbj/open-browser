@@ -175,6 +175,7 @@ export async function startApplication({ headless = false, mode = 'service', onS
       userDataDir: mode === 'chromium' ? persistentProfile : undefined,
       headless: mode === 'native' || headless,
       args: mode === 'chromium' ? ['--load-extension=' + persistentExtensions, '--window-size=1240,860',
+        ...(chromiumNetLog ? ['--log-net-log=' + chromiumNetLog, '--net-log-capture-mode=Default'] : []),
         ...(restoreSession ? ['--restore-last-session'] : []),
         ...(process.platform === 'linux' ? ['--class=open-browser', '--name=open-browser'] : [])] : [],
     });
