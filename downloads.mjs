@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmod, copyFile, mkdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { stateDir } from './paths.mjs';
+import { outputLimits } from './output-store.mjs';
 
 function fail(code) { throw Object.assign(new Error(code), {code}); }
 
@@ -41,7 +42,7 @@ async function removeNativeFile(filePath) {
 }
 
 export class WorkspaceDownloads {
-  constructor(ws, outputs, { onRejected } = {}) {
+  constructor(ws, outputs, { onRejected, onKept } = {}) {
     this.workspace = ws;
     this.entries = new Map();
     this.rejectedNativeIds = new Set();
@@ -49,6 +50,7 @@ export class WorkspaceDownloads {
     this.closed = false;
     this.outputs = outputs;
     this.onRejected = onRejected;
+    this.onKept = onKept;
     if (!this.outputs) throw new Error('output_store_required');
   }
 
@@ -71,11 +73,12 @@ export class WorkspaceDownloads {
       () => void discard(artifact).catch(() => {}));
     if (!info) return;
     const {downloadId} = info;
-    const entry = { info, artifact };
+    const entry = { info, artifact, auto:this.workspace.mode==='agent' };
     this.entries.set(downloadId, entry);
     entry.settled = artifact.failure().then(async failure => {
       if (info.state === 'receiving') {
         info.state = failure ? 'failed' : 'ready';
+        if (!failure) this.deliver(entry);
         if (failure) info.error = 'download_failed';
         if (!failure) info.bytes = await artifact.path().then(file => stat(file).then(result => result.size)).catch(() => undefined);
       }
@@ -102,7 +105,7 @@ export class WorkspaceDownloads {
     });
     if (!info) return;
     const {downloadId} = info;
-    const entry = {info, native:true, nativeItem:{...item}, nativeId:nativeId || downloadId};
+    const entry = {info, auto:this.workspace.mode==='agent', native:true, nativeItem:{...item}, nativeId:nativeId || downloadId};
     if (item.cancel) entry.nativeItem.cancel = item.cancel.bind(item);
     this.entries.set(downloadId, entry);
     this.nativeById ??= new Map();
@@ -125,18 +128,25 @@ export class WorkspaceDownloads {
       return;
     }
     const entry = this.nativeById?.get(id);
-    if (!entry || entry.info.state === 'cancelled' || entry.info.state === 'kept') return;
+    if (!entry || entry.info.state !== 'receiving') return;
     Object.assign(entry.nativeItem, item);
     const state = String(item.state || entry.nativeItem.state || 'receiving');
     if (state === 'completed') {
       entry.info.state = 'ready';
-      entry.nativeItem.filePath ||= item.filePath;
+      this.deliver(entry);
       void stat(entry.nativeItem.filePath).then(result => { entry.info.bytes = result.size; }).catch(() => {});
     } else if (state === 'canceled' || state === 'cancelled' || state === 'interrupted') {
       entry.info.state = state === 'interrupted' ? 'failed' : 'cancelled';
       if (state === 'interrupted') entry.info.error = 'download_failed';
     }
     return {...entry.info};
+  }
+
+  deliver(entry) {
+    if (!entry.auto || this.closed) return;
+    void this.keep(entry.info.downloadId).catch(error => {
+      entry.info.error = error.code === 'output_too_large' ? error.code : 'delivery_failed';
+    });
   }
 
   list() { return [...this.entries.values()].map(entry => ({...entry.info})); }
@@ -164,27 +174,33 @@ export class WorkspaceDownloads {
   async keep(id) {
     const entry = this.get(id);
     if (entry.saving) return entry.saving;
-    if (entry.info.state !== 'ready') fail('download_not_ready');
-    if (entry.native && (!entry.nativeItem.filePath || !(await stat(entry.nativeItem.filePath).catch(() => null))))
-      fail('download_not_ready');
+    if (entry.info.state !== 'ready' || (entry.native && !entry.nativeItem.filePath)) fail('download_not_ready');
     const directory = path.join(stateDir,'open-browser-deliveries',this.workspace.id,id);
     const destination = path.join(directory,entry.info.filename);
+    entry.info.state = 'saving';
+    delete entry.info.error;
     entry.saving = (async () => {
       const partial = path.join(directory,'.' + randomUUID() + '.part');
       let savedFile = partial;
       try {
         await mkdir(directory,{recursive:true, mode:0o700});
-        if (entry.native) await copyFile(entry.nativeItem.filePath, partial);
+        if (entry.native) {
+          if ((await stat(entry.nativeItem.filePath)).size > outputLimits.maxOutputBytes) fail('output_too_large');
+          await copyFile(entry.nativeItem.filePath, partial);
+        }
         else await entry.artifact.saveAs(partial);
         await chmod(partial,0o600);
         await rename(partial, destination);
         savedFile = destination;
         const output = await this.outputs.publishFile(this.workspace.id, destination, entry.info.filename, entry.info.mimeType);
+        entry.info.bytes = output.parts[0].bytes;
+        entry.info.outputId = output.id;
         entry.info.state = 'kept';
+        this.onKept?.(id,output.id);
         return {download:{...entry.info},path:destination,output};
       } catch (error) {
         try { await rm(savedFile,{force:true}); }
-        finally { entry.saving = undefined; }
+        finally { entry.saving = undefined; entry.info.state = 'ready'; }
         throw error;
       }
     })();

@@ -20,7 +20,7 @@ export function previewFinish(service, ws, keepPageIds) {
 }
 
 function stopOperations(ws, controlTransferred = false) {
-  ws.uploads?.clear();
+  if (!controlTransferred) ws.uploads?.clear();
   ws.control.abort();
   for (const job of ws.jobs) {
     if (controlTransferred) job.controlTransferred = true;
@@ -121,6 +121,7 @@ export async function finish(service, ws, {operationId, keepPageIds, controlGene
 export async function handOff(service, ws, pageId, focus = true, expectedGeneration) {
   if (expectedGeneration !== undefined && expectedGeneration !== ws.generation) fail('stale_control');
   if (ws.returning) fail('control_transition');
+  ws.verificationReturn = null;
   const hasDialog = () => [...ws.pages.values()].some(page => page.dialog);
   if (ws.handoff) return hasDialog() ? workspaceView(ws) : ws.handoff;
   if (ws.mode === 'human') return workspaceView(ws);
@@ -190,6 +191,7 @@ export async function returnToAgent(service, ws, expectedGeneration) {
   if (ws.mode !== 'human') fail('not_in_human_control');
   const waitingForGoogle = () => [...ws.pages.values()].some(tab => tab.verification?.provider === 'google');
   if (waitingForGoogle()) fail('human_verification_required');
+  ws.verificationReturn = null;
   ws.mode = 'transferring';
   service.store.event(ws.owner, ws.id, 'control', ws.mode);
   ws.generation = randomUUID();

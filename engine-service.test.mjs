@@ -245,11 +245,19 @@ test('service keeps login, ownership, receipts and control generation scoped to 
     documentId: state.documentId, controlGeneration: state.controlGeneration,
   });
   assert.equal((await call('listWorkspaces', {}))[0].activity.credentialRequest, null);
+  await assert.rejects(call('reattachPage', {...page,waitMs:30}),{code:'credential_required'});
+  const resume = call('reattachPage',{...page,waitMs:5000});
   await call('setCredential', { workspaceId, origin, credentialRef: 'other', value: 'unrelated-secret' });
   assert.equal((await call('getWorkspace', { workspaceId })).activity.needsCredential, true);
   await call('setCredential', { workspaceId, origin, credentialRef: 'site-password', value: 'local-test-only' });
   assert.equal((await call('getWorkspace', { workspaceId })).activity.needsCredential, false);
-  const retry = { ...request, operationId: 'next' };
+  const resumed = await resume;
+  assert.equal(resumed.documentId, state.documentId);
+  assert.equal(submits,0);
+  const retry = { ...request, operationId: 'next', actions: [
+    {...request.actions[0],ref:resumed.elements.find(el=>el.name==='Password').ref},
+    {...request.actions[1],ref:resumed.elements.find(el=>el.role==='button').ref},
+  ] };
   await call('act', retry);
   assert.equal((await waitFor(workspaceId, 'next')).state, 'completed');
   assert.ok(targets.length > 0);

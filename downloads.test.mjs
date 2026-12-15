@@ -8,7 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
-test('two Chromium workspaces download distinct PDFs with the same filename, retain one copy and clean up the other',async t=>{
+test('two Chromium workspaces download distinct PDFs with the same filename, automatically deliver both and clean up staging',async t=>{
   const state = await mkdtemp(path.join(tmpdir(),'open-browser-download-test-'));
   process.env.OPEN_BROWSER_STATE_DIR = state;
   const {startApplication} = await import('./service.mjs');
@@ -75,7 +75,7 @@ test('two Chromium workspaces download distinct PDFs with the same filename, ret
   const temporary = await Promise.all(files.map(f=>f.path()));
   const get = task=>sdk.call('listDownloads',{workspaceId:task.workspaceId});
   async function ready(task) {
-    for(let n=0;n<80;n++){const [file]=await get(task);if(file?.state==='ready')return file;await delay(50);}
+    for(let n=0;n<80;n++){const [file]=await get(task);if(file?.state==='kept')return file;await delay(50);}
     assert.fail('file not ready');
   }
   const [first,second] = await Promise.all([ready(a),ready(b)]);
@@ -99,15 +99,9 @@ test('two Chromium workspaces download distinct PDFs with the same filename, ret
   await assert.rejects(viewer.call('cancelDownload',entry(a,first.downloadId)),{code:'forbidden'});
   await assert.rejects(localRequest(socketPath,tokenPath,'/v1/call','keepDownload',entry(a,first.downloadId)),{code:'forbidden'});
 
-  const { OutputStore } = await import('./output-store.mjs');
-  t.mock.method(OutputStore.prototype, 'publishFile', async () => {
-    throw Object.assign(new Error('Output volume unavailable'), {code:'output_unavailable'});
-  }, {times:1});
-  await assert.rejects(app.hostCall('keepDownload',entry(a,first.downloadId)), {code:'output_unavailable'});
-  assert.equal((await get(a))[0].state, 'ready');
-  await assert.rejects(stat(path.join(state,'open-browser-deliveries',a.workspaceId,first.downloadId,first.filename)),
-    {code:'ENOENT'});
-
+  assert.ok(first.outputId);
+  assert.deepEqual((await sdk.listOutputs(a.workspaceId)).map(o=>o.id),[first.outputId]);
+  assert.deepEqual((await sdk.listOutputs(b.workspaceId)).map(o=>o.id),[second.outputId]);
   const ui = await app.sharedContext.newPage();
   await ui.goto('chrome-extension://'+extensionId+'/popup.html');
   // The popup loads workspaces after navigation. Both reports have the same
@@ -117,7 +111,7 @@ test('two Chromium workspaces download distinct PDFs with the same filename, ret
   assert.equal(await ui.locator('#workspaces').selectOption(a.workspaceId), a.workspaceId);
   await ui.waitForFunction(id => document.querySelector('#pages').value === id, a.page.pageId);
   await ui.locator('#downloads summary').click();
-  await ui.getByRole('button',{name:msg("Keep file")}).click();
+  assert.equal(await ui.getByRole('button',{name:msg("Keep file")}).count(),0);
   await ui.getByRole('button',{name:msg("Show saved location")}).waitFor({timeout:5000});
   const saved = await app.hostCall('keepDownload',entry(a,first.downloadId));
   assert.ok(saved.path.startsWith(path.join(state,'open-browser-deliveries',a.workspaceId,first.downloadId)+path.sep));
@@ -125,6 +119,15 @@ test('two Chromium workspaces download distinct PDFs with the same filename, ret
   assert.equal(saved.output.parts[0].mimeType,'application/pdf');
   const outputs = await sdk.call('listOutputs',{workspaceId:a.workspaceId});
   assert.deepEqual(outputs,[saved.output]);
+  const target=await sdk.observe(a.page);
+  const prepare={...a.page,origin:new URL(a.tab.url()).origin,documentId:target.documentId,
+    controlGeneration:target.controlGeneration,outputId:saved.output.id};
+  await assert.rejects(viewer.prepareUpload(prepare),{code:'forbidden'});
+  await assert.rejects(sdk.prepareUpload({...prepare,outputId:second.outputId}),{code:'output_not_found'});
+  const file=await sdk.prepareUpload(prepare);
+  assert.equal(file.name,first.filename);
+  assert.equal(file.size,reports.get('alpha').length);
+  assert.deepEqual(await sdk.listUploads(a.workspaceId),[file]);
   assert.deepEqual(await viewer.listOutputs(a.workspaceId),[saved.output]);
   assert.equal((await viewer.readOutput(a.workspaceId,saved.output.id,{limit:64*1024})).done,true);
   const firstChunk = await sdk.call('readOutput',{workspaceId:a.workspaceId,outputId:saved.output.id,limit:32});
@@ -136,8 +139,7 @@ test('two Chromium workspaces download distinct PDFs with the same filename, ret
   assert.equal(otherRequests,0);
   assert.equal((await get(b)).length,1);
   assert.ok((await sdk.getWorkspace(b.workspaceId)).blockedOrigins.some(item => item.origin === otherOrigin && item.reason === 'origin_denied'));
-  await sdk.call('cancelDownload',entry(b,second.downloadId));
-  assert.equal((await get(b))[0].state,'cancelled');
+  await assert.rejects(sdk.call('cancelDownload',entry(b,second.downloadId)),{code:'download_already_kept'});
   assert.equal((await sdk.finishWorkspace(a.workspaceId,[],'finish-a')).state,'completed');
   assert.deepEqual(await sdk.listOutputs(a.workspaceId),[saved.output]);
   const afterFinish = await sdk.readOutput(a.workspaceId,saved.output.id,{limit:64*1024});
@@ -191,4 +193,46 @@ test('two Chromium workspaces download distinct PDFs with the same filename, ret
   await denied;
   assert.equal((await finish).state,'completed');
   assert.equal(lateDownloads,0);
+});
+
+test('automatic delivery is idempotent, fails without publishing partial files, and excludes manual downloads',async t=>{
+  const {WorkspaceDownloads}=await import('./downloads.mjs');
+  const {stateDir}=await import('./paths.mjs');
+  const {OutputStore}=await import('./output-store.mjs');
+  const origin='https://files.example.test';
+  const ws={id:crypto.randomUUID(),mode:'agent',origins:new Set([origin])};
+  const root=path.join(stateDir,'open-browser-deliveries');
+  const store=new OutputStore(root);
+  const delivered=[];
+  const files=new WorkspaceDownloads(ws,store,{onKept:(...ids)=>delivered.push(ids)});
+  t.after(async()=>{
+    await files.close();
+    await rm(path.join(root,ws.id),{force:true,recursive:true});
+  });
+  const source=async id=>{
+    const directory=path.join(stateDir,'open-browser-downloads',ws.id);
+    const {mkdir,writeFile}=await import('node:fs/promises');
+    await mkdir(directory,{recursive:true});
+    const filePath=path.join(directory,id);
+    await writeFile(filePath,id);
+    return files.receiveNative('page',{id,url:origin+'/file',filePath,suggestedFilename:'same.txt'});
+  };
+  t.mock.method(store,'publishFile',async()=>{throw Object.assign(Error(),{code:'output_unavailable'})},{times:1});
+  const id=await source('agent');
+  files.updateNative('agent',{state:'completed'});
+  files.updateNative('agent',{state:'completed'});
+  await assert.rejects(files.keep(id),{code:'output_unavailable'});
+  assert.equal(files.get(id).info.error,'delivery_failed');
+  assert.deepEqual(await files.listOutputs(),[]);
+  await assert.rejects(stat(path.join(root,ws.id,id,'same.txt')),{code:'ENOENT'});
+  const [a,b]=await Promise.all([files.keep(id),files.keep(id)]);
+  assert.equal(a.output.id,b.output.id);
+  assert.deepEqual(delivered,[[id,a.output.id]]);
+  ws.mode='human';
+  const manual=await source('manual');
+  ws.mode='agent';
+  files.updateNative('manual',{state:'completed'});
+  assert.equal(files.get(manual).info.state,'ready');
+  assert.equal(files.get(manual).saving,undefined);
+  assert.deepEqual(await files.listOutputs(),[a.output]);
 });

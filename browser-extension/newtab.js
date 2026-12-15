@@ -32,7 +32,6 @@ function friendlyError(error) {
 
 function stateLabel(workspace) {
   if (workspace.activity?.needsHumanVerification) return t("Human verification required");
-  if (workspace.activity?.needsVisualPermission) return t("Screenshot permission required");
   if (workspace.activity?.needsCredential) return t("Waiting for credentials");
   return modes[workspace.mode] || phases[workspace.activity?.current?.phase] || phases[workspace.activity?.phase] || t("Idle");
 }

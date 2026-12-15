@@ -1,4 +1,3 @@
-import { t as msg } from './i18n.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -92,7 +91,7 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   assert.equal(await panel.evaluate(() => document.querySelectorAll('#adopt-alias, #resume-tab').length), 0);
   const startTime = performance.now();
   const {nextCursor} = await api.eventCursor(ws.workspaceId);
-  await panel.locator('#adopt').click();
+  await panel.locator('[data-assign-task="'+ws.workspaceId+'"]').click({timeout:3000});
   const {event} = await api.waitForEvent(ws,{after:nextCursor,kind:'page_bound',timeoutMs:3000});
   assert.ok(event);
   const page = {...ws,pageId:event.pageId};
@@ -109,6 +108,7 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   let lastGeneration = first.controlGeneration;
   for (let i=0; i<10; i++) {
     const human = await api.handOff(ws.workspaceId);
+    if (i === 0) await assert.rejects(api.captureVisual(page), {code:'workspace_under_user_control'});
     await assert.rejects(api.reattachPage(page), {code:'workspace_under_user_control'});
     const waiting = api.reattachPage(page,{waitMs:3000});
     const returned = await app.hostCall('returnToAgent',{...page,controlGeneration:human.controlGeneration});
@@ -141,28 +141,23 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   assert.equal(adoptedDownload.event?.state, 'receiving');
   const adoptedDownloads = await api.listDownloads(ws.workspaceId);
   assert.equal(adoptedDownloads.length, 1);
-  await api.cancelDownload(ws.workspaceId, adoptedDownloads[0].downloadId);
+  for(let i=0;i<60 && !(await api.listOutputs(ws.workspaceId)).length;i++) await new Promise(r=>setTimeout(r,50));
+  assert.equal((await api.listOutputs(ws.workspaceId)).length,1);
   await chosen.locator('.react-flow__node').evaluate(el=>el.classList.remove('selected'));
   assert.notEqual((await api.canvasSnapshot(page)).snapshotVersion, canvas.snapshotVersion);
   await chosen.goto(origin + '/canvas');
   const board = await api.observe(page);
   assert.doesNotMatch(board.text, /does not support/);
   assert.equal(board.canvas?.inspect, 'canvasSnapshot');
-  assert.equal(board.canvas.visualStatus, 'pixel_permission_required');
-  assert.equal(board.canvas.grant, 'extension_pixel_permission');
+  assert.equal(board.canvas.visualStatus, 'available');
+  assert.equal(board.canvas.visual, 'captureVisual');
   const unsupported = await api.canvasSnapshot(page);
   assert.deepEqual(unsupported.surfaces.map(s => s.label), ['Game board']);
   assert.equal(unsupported.surfaces[0].bounds.width, 300);
   assert.equal(unsupported.surfaces[0].bounds.height, 150);
   assert.equal(unsupported.reason,'canvas_without_semantic_adapter');
   assert.equal(unsupported.semanticStatus,'unsupported');
-  assert.equal(unsupported.fallback.visualStatus,'pixel_permission_required');
-  assert.equal(unsupported.fallback.grant,'extension_pixel_permission');
-  await panel.reload();
-  await panel.locator('#pixel-permission').filter({hasText:msg('Allow screenshots for this task · {0}', origin)}).click();
-  await panel.close();
-  assert.equal((await api.canvasSnapshot(page)).fallback.visual,'captureVisual');
-  assert.equal((await api.observe(page)).canvas.visual, 'captureVisual');
+  assert.deepEqual(unsupported.fallback,{dom:'observe',visualStatus:'available',visual:'captureVisual'});
   for (const type of ['click','key']) {
     await new Promise(resolve => setTimeout(resolve,160));
     const frame = await api.captureVisual(page,{region:{x:0,y:0,width:220,height:120}});
@@ -172,6 +167,13 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
     const result = await api.getOperation(ws.workspaceId,operationId,{waitMs:3000});
     assert.equal(result.state,'completed',JSON.stringify(result));
   }
+  await panel.reload();
+  const status = panel.locator('#visual-status');
+  await status.waitFor({state:'visible',timeout:5000});
+  assert.ok((await status.innerText()).includes(origin));
+  assert.match(await status.innerText(),/220 × 120/);
+  assert.equal(await panel.locator('#pixel-permission').count(),0);
+  await panel.close();
   assert.equal(await chosen.locator('canvas[tabindex]').getAttribute('data-key'),'a');
   assert.equal(await chosen.locator('canvas[tabindex]').getAttribute('data-click'),'1');
   await chosen.goto(origin);
@@ -249,6 +251,9 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   assert.notEqual(fresh.controlGeneration, live.controlGeneration);
   assert.notEqual(fresh.documentId,live.documentId);
   assert.match(fresh.text,/Save/);
+  const restoredFrame = await api.captureVisual(bound,{region:{x:0,y:0,width:80,height:50}});
+  assert.equal(restoredFrame.documentId,fresh.documentId);
+  assert.equal(restoredFrame.controlGeneration,fresh.controlGeneration);
   const recovered = app.sharedContext.pages().find(p => p.url() === origin + '/resume');
   assert.equal(await recovered.evaluate(() => navigation.currentEntry.key),historyKey);
   assert.deepEqual((await api.listWorkspaces()).map(ws => ws.workspaceId),[restartWork.workspaceId]);

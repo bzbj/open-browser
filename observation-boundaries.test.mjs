@@ -152,7 +152,6 @@ test('authorized cross-origin references respect private, sandbox, read-only, cr
   await frame.goto(child+'/reload');
   assert.equal((await act(view,fill)).error,'stale_ref');
   view=await observe(options);field=view.frames[0].elements[0].ref;
-  await call('setPixelPermission',{workspaceId,principalId:'owner',origin:parent,allow:true});
   await assert.rejects(call('captureVisual',{...handle,ref:field}),{code:'stale_ref'});
   await call('takeControl',handle);await call('returnToAgent',{workspaceId});
   await assert.rejects(act(view,{kind:'click',ref:field}),{code:'stale_control'});

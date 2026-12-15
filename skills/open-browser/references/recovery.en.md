@@ -1,17 +1,19 @@
 # Recover a page or read a CLI error
 
+If an existing task only needs a public page for reading and the user already provided its URL, use `open` with that URL when recovery fails. Check receipts first. Never reconstruct a private tab, reopen a deliberately closed task, or replay a submission.
+
 | Result | Next step |
 | --- | --- |
 | `mode:agent` with `pages:[]` | Inspect `pageAvailability`. Wait for `page_bound` on first assignment. Select the page again if it closed. |
 | `sync_pending` | Retry `reattachPage` with the original workspace and page IDs. |
-| `workspace_not_found` | Check the profile and calling client, then call `getRecoverySummary` with the original workspace ID. Read `closeReason`, the page dispositions and operation receipts. If the summary says `nextAction:request_tab_selection`, ask the user to select the tab again. Older records may report `unknown`. |
+| `workspace_not_found` | Check the profile and calling client, then call `getRecoverySummary` with the original workspace ID. Read `closeReason`, the page dispositions and operation receipts. When the original tab or its unsaved state is essential and `nextAction` is `request_tab_selection`, request that specific tab once. Older records may report `unknown`. |
 | `service_shutdown` | Assigned tabs resume by default. Restarting with the same profile can restore the last browser session and reconnect the task to the original tab. Use `reattachPage` with the original IDs and check receipts before continuing. Closing the tab or ending the task removes the binding. If the user took over, identity cannot be confirmed or a submission needs review, follow the recovery summary. Never replay an unconfirmed action. |
-| `page_not_found`, `origin_denied` | Check the selected tab and site with the user. Several tabs may share a URL. |
+| `page_not_found`, `origin_denied` | Check page identity and the allowed origin first. In a regular task, use `grantOrigin` for a recorded block within scope. Do not guess which private tab belongs to this task. |
 | `stale_document`, `stale_control`, `stale_ref` | Observe the original page again and use the current target. |
 | `outcome_unknown`, timeout | Keep the operation ID. Check its receipt and the site’s result before deciding to retry. |
 | `RESPONSE_LOST` | The service may already have processed the request. After creating a workspace, verify its name and page with `listWorkspaces`. Query `getOperation` when you have an operation ID. |
 | `target_obscured` | Inspect `obstruction` in the receipt and the foreground dialog in the latest observation before clearing the obstruction. |
-| `human_verification_required` | Stop retries. If `open` or `openPage` returned no new handle, find the original search task with `listWorkspaces` and check `activity.needsHumanVerification`. Use `handOff` on that task. Once the user leaves the Google verification page and returns control, call `reattachPage` with the original handle and check the result. |
+| `human_verification_required` | Stop retries. If `open` or `openPage` returned no new handle, find the original search task with `listWorkspaces` and check `activity.needsHumanVerification`. Use `handOff` on that task. Wait with `reattachPage` and `waitMs:30000` on the original handle. Check the result after automatic or manual return. |
 
 Closing the host ends the current Chromium context. A restored tab has a new document and needs fresh control refs and visual frames. For manual authorization, the user can click **Generate backup authorization code**. Redeem it once with `adoptCurrentTab` within two minutes.
 

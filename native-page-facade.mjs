@@ -173,7 +173,8 @@ export class NativePageFacade extends EventEmitter {
   }
 
   async title() {
-    return this.evaluate(() => document.title);
+    // Reading metadata must not activate the page as a user gesture.
+    return this.nativePage.title?.() ?? this.nativePage.evaluateIsolated('document.title');
   }
 
   async goto(url) {

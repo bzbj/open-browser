@@ -169,7 +169,7 @@ test('a pending Google verification stops the same client replaying a search in 
   assert.equal(navigations,9);
 });
 
-test('native Chromium pauses at an offline Google verification redirect and waits for explicit return', async t => {
+test('native Chromium distinguishes manual takeover from temporary verification in an offline fixture', async t => {
   // Fail closed even if the local fixture fails to intercept a request.
   const host = await launchNativeBrowser({headless:true, args:['--proxy-server=http://127.0.0.1:0']});
   const {browser} = await createNativeBrowserSurface(host);
@@ -180,6 +180,8 @@ test('native Chromium pauses at an offline Google verification redirect and wait
   const {workspaceId} = await service.call('createWorkspace', {name:'Offline fixture',allowedOrigins:[origin]}, 'owner');
   const ws = service.workspaces.get(workspaceId);
   const tab = service.register(ws,page);
+  await service.ensureNativeAdapter();
+  tab.targetId=page.nativePage.targetId;
   let redirects = 0;
   // Intercept every request locally. No Google searches or verification requests leave this fixture.
   await page.route('*', route => {
@@ -192,7 +194,7 @@ test('native Chromium pauses at an offline Google verification redirect and wait
       return route.fulfill({status:302, headers:{location:origin+'/sorry/index?continue='+destination}});
     }
     return route.fulfill({status:url.pathname==='/sorry/index' ? 429 : 200,
-      contentType:'text/html',body:'<title>Local fixture</title>'});
+      contentType:'text/html',body:'<title>Local fixture</title>' + (url.pathname==='/search'?'<main id=search>Offline result</main>':'')});
   });
   const commit = async path => {
     const loaded = once(page,'framenavigated',{signal:AbortSignal.timeout(5000)});
@@ -223,6 +225,16 @@ test('native Chromium pauses at an offline Google verification redirect and wait
   assert.equal((await service.returnToAgent(ws)).mode,'agent');
   assert.equal(await recoveryAction(),'reattachPage');
   assert.equal(redirects,1);
+
+  // Simulate the site returning the user to a result after manual verification.
+  await commit('/offline-fixture');
+  await service.call('handOff',{workspaceId},'owner');
+  assert.equal(ws.mode,'human');
+  await commit('/search?q=offline');
+  const view=await service.call('reattachPage',{workspaceId,pageId:tab.id,waitMs:5500},'owner');
+  assert.match(view.text,/Offline result/);
+  assert.equal(ws.mode,'agent');
+  assert.equal(redirects,2);
 });
 
 test('persisted receipts recover dispatched and undispatched states, with bounded cursor queries', async t => {
@@ -658,4 +670,44 @@ test('handoff commits ownership when the selected page closes, focus fails or th
   assert.equal((await service.returnToAgent(ws)).mode, 'agent');
   page.bringToFront = () => page.close();
   assert.equal((await service.handOff(ws, tab.id)).mode, 'human');
+});
+
+test('only a temporary verification handoff resumes on a successful, idle result document',async t=>{
+  const service=new BrowserService({newBrowserCDPSession:async()=>({detach:async()=>{}})}, {sharedContext:{}});
+  t.after(()=>service.shutdown());
+  const origin='https://www.google.com';
+  const {workspaceId}=await service.call('createWorkspace',{name:'Verify',allowedOrigins:[origin]},'owner');
+  const ws=service.workspaces.get(workspaceId);
+  let url=origin+'/sorry/index',idle=true;
+  const frame={url:()=>url};
+  const page=Object.assign(new EventEmitter(),{url:frame.url,mainFrame:()=>frame,
+    isClosed:()=>false,title:async()=>'',close:async()=>{},bringToFront:async()=>{}});
+  const tab=service.register(ws,page);
+  page.nativePage={mainFrameId:'main',async send(method){
+    if(method==='Page.createIsolatedWorld')return {executionContextId:5};
+    if(method==='Runtime.evaluate')return {result:{value:idle}};
+  }};
+  const commit=async (next,status)=>{
+    url=origin+next;
+    const loaderId=randomUUID();
+    page.emit('response',{url:frame.url,status:()=>status,request:()=>({resourceType:()=>'document'}),allHeaders:async()=>({}),loaderId,frameId:'main'});
+    await tick();
+    page.nativePage.mainLoaderId=loaderId;
+    page.emit('framenavigated',frame);
+    page.emit('domcontentloaded');
+    await tick();await tick();
+  };
+  const control=method=>service.call(method,{workspaceId},'owner');
+  await control('handOff');
+  await commit('/search?q=test',200);
+  assert.equal(ws.mode,'agent');
+  for(const reason of ['manual','active','error','unrelated']){
+    await commit('/sorry/index',429);
+    await control(reason==='manual'?'takeControl':'handOff');
+    idle=reason!=='active';
+    await commit(reason==='unrelated'?'/account':'/search?q=test',reason==='error'?403:200);
+    assert.equal(ws.mode,'human',reason);
+    await control('returnToAgent');
+  }
+  tab.unregister();
 });

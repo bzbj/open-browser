@@ -38,10 +38,11 @@ async function performNativeBasicAction(service, ws, tab, action, op, documentId
   if (tab.documentId !== documentId) fail('stale_document');
   if (action.kind === 'upload') {
     const grant = ws.uploads.get(ws, tab, action.fileId);
+    const targetOrigin = tab.nativeFrameRefOrigins?.get(action.ref) || tab.nativeRefOrigins?.get(action.ref) || origin;
+    if (grant.info.origin !== targetOrigin) fail('file_grant_invalid');
     beforeDispatch(service, ws, tab, op, documentId, controlGeneration);
     try {
       await agentDispatch(service, tab, () => adapter.upload(tab, nativeRef, grant));
-      ws.uploads.remove(action.fileId);
     } catch (error) {
       if (!op.dispatched) throw error;
       tab.needsSubmissionReview = true;

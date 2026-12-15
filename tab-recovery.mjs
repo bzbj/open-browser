@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
 
 const defaultIdentifyTimeoutMs = 1500;
 const wakeIdentifyTimeoutMs = 2500;
@@ -131,6 +132,18 @@ export async function restoreApprovedTabs(engine, registry) {
       return {page, identity:null, timedOut:isTimeoutError(error)};
     }
   }));
+  // A just-restored renderer can briefly have no history entry or lose its
+  // execution context. Retry the identity lookup in the background before
+  // dropping a binding. Never infer page identity from the URL alone.
+  const cold = probed.filter(item=>!item.identity && !item.timedOut);
+  if (cold.length) {
+    await delay(120);
+    await Promise.all(cold.map(async item=>{
+      try {
+        item.identity=await identify(item.page,{timeoutMs:defaultIdentifyTimeoutMs,includeVisibility:true});
+      } catch (error) { item.timedOut=isTimeoutError(error); }
+    }));
+  }
   const candidates = probed.map(item => item.identity).filter(Boolean);
   const deferredByOrigin = new Map();
   for (const item of probed) {

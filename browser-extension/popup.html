@@ -14,8 +14,11 @@
 <p data-i18n id="empty" hidden>No active tasks. Open a new tab to see the Agent Console.</p>
 <section id="adoption" hidden>
 <p id="adopt-site"></p>
+<div id="assign-tasks"></div>
+<details id="backup"><summary data-i18n>Generate backup authorization code</summary>
 <label data-i18n for="adopt-task">Agent task to authorize</label><select id="adopt-task"></select>
-<div class="action"><button data-i18n id="adopt" type="button" disabled>Give this tab to the agent</button><button data-i18n class="secondary" id="adopt-manual" type="button" disabled>Generate backup authorization code</button></div>
+<button data-i18n class="secondary" id="adopt-manual" type="button" disabled>Generate backup authorization code</button>
+</details>
 <label data-i18n id="adopt-result" hidden>Send this authorization to the selected agent within two minutes<input id="adopt-token" readonly></label>
 </section>
 <section id="workspace" hidden>
@@ -28,9 +31,10 @@
 <div id="dialogs"></div>
 <div id="blocked"></div>
 <details id="uploads"><summary data-i18n>Allow file uploads</summary><p id="upload-origin"></p>
-<input id="upload-file" type="file"><div id="upload-list"></div></details>
+<input id="upload-file" type="file" multiple>
+<label data-i18n for="upload-folder">Share all files in a folder with this task and site</label>
+<input id="upload-folder" type="file" webkitdirectory multiple><div id="upload-list"></div></details>
 <details id="downloads" hidden><summary data-i18n>Task downloads</summary><div id="download-list"></div></details>
-<button id="pixel-permission" type="button" class="secondary" hidden></button>
 <p id="visual-status" hidden></p>
 <details><summary data-i18n>Export error log</summary>
 <p data-i18n>Export redacted failures for this task to help diagnose problems.</p>

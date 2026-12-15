@@ -29,9 +29,7 @@ test('scoped pixels and one-shot spatial input use a real masked canvas fixture'
   const handle=await call('openPage',{workspaceId,url:origin});
   const tab=engine.workspaces.get(workspaceId).pages.get(handle.pageId);
   const region={x:0,y:0,width:200,height:100}, params={...handle,region};
-  await assert.rejects(call('captureVisual',params),{code:'pixel_permission_required'});
   const grant=allow=>call('setPixelPermission',{workspaceId,principalId:'owner',origin,allow});
-  await grant(true);
   const capture=async()=>{await delay(155);return call('captureVisual',params);};
   const run=async(frame,action)=>{
     const p={...handle,documentId:frame.documentId,controlGeneration:frame.controlGeneration,operationId:crypto.randomUUID(),
@@ -48,7 +46,9 @@ test('scoped pixels and one-shot spatial input use a real masked canvas fixture'
   assert.equal((await run(frame,action)).error,'stale_visual_frame');
   assert.deepEqual(await tab.page.evaluate(()=>window.log.filter(e=>e[0]==='click').map(e=>e.slice(0,3))),[['click',30,30]]);
   assert.equal((await run(await capture(),{...action,x:120,y:6})).error,'visual_target_denied');
-  await assert.rejects(call('captureVisual',params,'peer'),{code:'pixel_permission_required'});
+  await delay(155);
+  const peerFrame=await call('captureVisual',params,'peer');
+  assert.equal((await run(peerFrame,action)).error,'stale_visual_frame');
   const stale=await capture();
   await tab.page.evaluate(()=>scrollTo(0,40));
   assert.equal((await run(stale,action)).error,'stale_visual_frame');
@@ -68,7 +68,7 @@ test('scoped pixels and one-shot spatial input use a real masked canvas fixture'
   await tab.page.waitForFunction(()=>scrollY>0);
   await tab.page.evaluate(()=>scrollTo(0,0));
   const revoke=await capture();await grant(false);
-  assert.equal((await run(revoke,action)).error,'pixel_permission_required');
+  assert.equal((await run(revoke,action)).error,'visual_disabled');
   await grant(true);
   assert.equal((await run(revoke,action)).error,'stale_visual_frame');
   const changed=await capture();
@@ -165,7 +165,6 @@ test('desktop zoom and pinch keep decoded canvas pixels, redaction, scroll and i
   const {workspaceId}=await call('createWorkspace',{name:'测试任务',allowedOrigins:[origin]});
   const handle=await call('openPage',{workspaceId,url:origin});
   const ws=engine.workspaces.get(workspaceId), page=ws.pages.get(handle.pageId).page;
-  await call('setPixelPermission',{workspaceId,principalId:'owner',origin,allow:true});
   await page.bringToFront();
   const worker=context.serviceWorkers().find(w=>w.url().startsWith('chrome-extension://')) ||
     await context.waitForEvent('serviceworker',{timeout:10000});
@@ -207,7 +206,7 @@ test('desktop zoom and pinch keep decoded canvas pixels, redaction, scroll and i
   }
 });
 
-test('spatial key contract keeps holdMs optional and authority distinguishes owner vs delegate nextAction', async () => {
+test('spatial key contract keeps holdMs optional and automatic capture stays scoped to the actor, page and origin', async () => {
   const { checkAgentRequest } = await import('./contract-validation.mjs');
   const { VisualPages } = await import('./visual-page.mjs');
   const base = {workspaceId:'ws-1', pageId:'pg-1', documentId:'doc-1', controlGeneration:'gen-1', operationId:'op-1'};
@@ -225,10 +224,23 @@ test('spatial key contract keeps holdMs optional and authority distinguishes own
   const page = {url: () => 'https://example.test/', isClosed: () => false};
   const tab = {id:'pg-1', documentId:'doc-1', page};
   const ws = {owner:'owner-1', mode:'agent', finishing:false, generation:'gen-1', origins:new Set(['https://example.test']), pages:new Map([['pg-1', tab]])};
-  assert.throws(() => visual.authority(ws, tab, 'owner-1', 'agent'), err =>
-    err.code === 'pixel_permission_required' && err.nextAction === 'extension_pixel_permission');
-  assert.throws(() => visual.authority(ws, tab, 'delegate-1', 'agent'), err =>
-    err.code === 'pixel_permission_required' && err.nextAction === 'admin.setPixelPermission');
+  const access = actor => visual.authority(ws, tab, actor, 'agent');
+  const owner = access('owner-1'), delegate = access('delegate-1');
+  assert.deepEqual(access('owner-1'), owner);
+  assert.notEqual(delegate.grant, owner.grant);
+  visual.revokeActor(ws, 'delegate-1');
+  assert.notEqual(access('delegate-1').grant, delegate.grant);
+  assert.deepEqual(access('owner-1'), owner);
+  assert.throws(() => access(''), {code:'forbidden'});
+  assert.throws(() => visual.authority(ws, {...tab}, 'owner-1', 'agent'), {code:'page_not_found'});
+  ws.mode = 'human';
+  assert.throws(() => access('owner-1'), {code:'stale_control'});
+  assert.throws(() => visual.authority(ws, tab, 'owner-1', 'human'), {code:'visual_disabled'});
+  ws.mode = 'agent';
+  page.url = () => 'https://another.test/';
+  assert.throws(() => access('owner-1'), {code:'origin_denied'});
+  visual.enabled = false;
+  assert.throws(() => access('owner-1'), {code:'visual_disabled'});
 });
 
 test('agent canvas holds survive calls, renew without repeating, and release before handoff',async t=>{
@@ -248,7 +260,6 @@ test('agent canvas holds survive calls, renew without repeating, and release bef
   const h=await call('openPage',{workspaceId,url:origin});
   const ws=engine.workspaces.get(workspaceId),tab=ws.pages.get(h.pageId);
   const grant=(allow,principalId='owner')=>call('setPixelPermission',{workspaceId,principalId,origin,allow});
-  await grant(true);await grant(true,'peer');
   const capture=async()=>{await delay(160);return call('captureVisual',{...h,liveCanvas:true,region:{x:0,y:0,width:100,height:100}})};
   const run=async(frame,action,operationId=crypto.randomUUID(),actor='owner')=>{
     const p={...h,documentId:frame.documentId,controlGeneration:frame.controlGeneration,operationId,

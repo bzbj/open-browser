@@ -22,7 +22,6 @@ export const recoveryHints = Object.freeze({
   stale_control: t("Call observe again for the current controlGeneration."),
   stale_observation: t("Observe the current page again to get its new document ID."),
   target_obscured: t("Check the receipt's obstruction and the foreground dialog in the current observation. Wait for it to clear before acting."),
-  pixel_permission_required: t("Ask the user to allow screenshots for the task owner in the tab extension. An administrator can grant a delegated client access by principalId and origin."),
   stale_visual_frame: t("Capture the stable target region again and act before the new frame expires."),
   target_ambiguous: t("Narrow the target with the observe locator or within."),
   target_missing: t("Observe again and verify the page state or target name."),
@@ -103,6 +102,7 @@ export class OpenBrowserClient {
   }
   captureVisual(page, options = {}) { return this.call('captureVisual',{...options,...page}); }
   respondDialog(page, response) { return this.call('respondDialog',{...response,...page}); }
+  prepareUpload(params) { return this.call('prepareUpload',params); }
   listUploads(workspaceId) { return this.call('listUploads',{workspaceId}); }
   listDownloads(workspaceId) { return this.call('listDownloads', {workspaceId}); }
   listConsole(page, options = {}) { return this.call('listConsole', { ...options, ...page }); }

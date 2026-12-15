@@ -292,20 +292,19 @@ export class VisualPages {
     for(const key of grants.keys()) if(JSON.parse(key)[0]===principalId) grants.delete(key);
   }
 
+  grantsFor(ws) {
+    let grants=this.permissions.get(ws);
+    if(!grants){ grants=new Map(); this.permissions.set(ws,grants); }
+    return grants;
+  }
+
   permission(ws, {principalId,origin,allow}) {
     const u=URL.parse(origin);
     if(typeof principalId!=='string'||!principalId||principalId.length>160||typeof allow!=='boolean'||
       !u||!['http:','https:'].includes(u.protocol)||u.origin!==origin||!ws.origins.has(origin)) fail('invalid_pixel_permission');
-    let grants=this.permissions.get(ws);
-    if(!grants){ grants=new Map(); this.permissions.set(ws,grants); }
-    const key=JSON.stringify([principalId,origin]);
     this.revokeHolds(ws,principalId,origin);
-    if(allow) grants.set(key,randomUUID()); else grants.delete(key);
+    this.grantsFor(ws).set(JSON.stringify([principalId,origin]),allow ? {id:randomUUID(),explicit:true} : null);
     return {principalId,origin,allow};
-  }
-
-  hasPermission(ws, principalId, origin) {
-    return this.permissions.get(ws)?.has(JSON.stringify([principalId,origin])) ?? false;
   }
 
   authority(ws,tab,actor,mode) {
@@ -314,13 +313,17 @@ export class VisualPages {
     if(ws.pages.get(tab.id)!==tab || tab.page.isClosed()) fail('page_not_found');
     const url=URL.parse(tab.page.url());
     if(!url || !['http:','https:'].includes(url.protocol)||url.username||url.password||!ws.origins.has(url.origin)) fail('origin_denied');
-    const grant=this.permissions.get(ws)?.get(JSON.stringify([actor,url.origin]));
+    if(typeof actor!=='string' || !actor) fail('forbidden');
+    // Task access covers agent screenshots. Keep an epoch per caller and origin
+    // so revocation invalidates in-flight captures, frames and held keys.
+    const grants=this.grantsFor(ws), key=JSON.stringify([actor,url.origin]);
+    let grant=grants.get(key);
+    if(grant===null || (mode!=='agent' && !grant?.explicit)) fail('visual_disabled');
     if(!grant) {
-      const error = Object.assign(new Error('pixel_permission_required'), {code:'pixel_permission_required'});
-      error.nextAction = actor === ws.owner ? 'extension_pixel_permission' : 'admin.setPixelPermission';
-      throw error;
+      grant={id:randomUUID(),explicit:false};
+      grants.set(key,grant);
     }
-    return {origin:url.origin,grant,documentId:tab.documentId,controlGeneration:ws.generation};
+    return {origin:url.origin,grant:grant.id,documentId:tab.documentId,controlGeneration:ws.generation};
   }
 
   async capture(ws,tab,actor,params,mode) {

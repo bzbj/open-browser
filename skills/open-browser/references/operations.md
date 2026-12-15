@@ -9,7 +9,7 @@
 
 单页授权绑定当前任务和站点。任务结束时原页自动保留。用 `previewFinish` 核对 `keptPageIds` 和 `closedPageIds`，将返回的 `previewId` 及原选择传入 `finishWorkspace`。遇到 `finish_preview_changed` 时重新预览。
 
-出现 `observe.canvas` 时先调用 `canvasSnapshot`。可选的 `surfaces` 列出可见画布的标签和 CSS 坐标范围。没有语义数据时按 `fallback.grant` 请求授权，获准后用 `captureVisual` 获取新画面。画布范围不能作为控件引用。
+出现 `observe.canvas` 时先调用 `canvasSnapshot`。可选的 `surfaces` 列出可见画布的标签和 CSS 坐标范围。没有语义数据且 `fallback.visualStatus` 为 `available` 时，直接用 `captureVisual` 获取新画面。画布范围不能作为控件引用。
 
 对于 React Flow 画布或带消息角色标记的聊天区，`canvasSnapshot` 返回已渲染的节点、边、消息和下载链接标签。操作后可再读一次核对结果，`snapshotVersion` 随快照内容或控制代次变化。返回 `unsupported` 时使用普通观察或已授权的画面。
 
@@ -33,25 +33,25 @@ macOS 桌面版把任务页面放进 Chromium 原生标签组。新建工作区�
 
 Godot 等持续重绘且只有一个画布的游戏可在 captureVisual 中传 liveCanvas:true。此帧只接受命中同一画布的输入，键盘操作还要求画布已获得焦点。普通截图仍核对像素是否变化。
 
-画布、拖拽或触摸操作先运行 `capabilities`。具有页面像素权限时，调用 `captureVisual`，传页面句柄及可选的 `region:{x,y,width,height}` 或最新元素 `ref`。PNG 的左上角对应返回的 `clip.x,clip.y`，坐标均为视口 CSS 像素。返回的 `frameId` 有效 8 秒，可用一次。通过 `act` 传同一帧的文档和控制代次，以及 `{"kind":"spatial","frameId":"<帧 ID>","action":{"type":"click","x":50,"y":50}}`。可用类型包括 click、hover、tap、drag（toX/toY）、scroll（deltaX/deltaY）、key（keys，可选 holdMs 1–5000）和 text（text）。表单控件及私有区域已遮盖，登录继续使用语义引用。遇到 `stale_visual_frame` 时重新截图；若操作回执为 `outcome_unknown`，先核对业务结果。工作区所有者可请用户在所选页面的扩展内点击「允许本任务截图」，核对任务和站点，也可在同处撤销。委托调用方的像素权限由本机管理员通过 `admin.setPixelPermission` 授予到指定工作区、调用方及来源。
+画布、拖拽或触摸操作先运行 `capabilities`。Agent 控制期间，有任务读取权限即可在已授权站点直接调用 `captureVisual`，传页面句柄及可选的 `region:{x,y,width,height}` 或最新元素 `ref`。PNG 的左上角对应返回的 `clip.x,clip.y`，坐标均为视口 CSS 像素。返回的 `frameId` 有效 8 秒，可用一次。通过 `act` 传同一帧的文档和控制代次，以及 `{"kind":"spatial","frameId":"<帧 ID>","action":{"type":"click","x":50,"y":50}}`。可用类型包括 click、hover、tap、drag（toX/toY）、scroll（deltaX/deltaY）、key（keys，可选 holdMs 1–5000）和 text（text）。表单控件及私有区域已遮盖，登录继续使用语义引用。遇到 `stale_visual_frame` 时重新截图；若操作回执为 `outcome_unknown`，先核对业务结果。截图无需单独确认，空间操作仍需控制权限。收到 `visual_disabled` 时改用 `observe`。
 
 跨调用按住单个按键时，先聚焦已授权的唯一画布并用 `liveCanvas:true` 截图。用该帧发出单条 `spatial` 动作 `{"type":"keyDown","x":30,"y":30,"key":"w","holdMs":1500}`，保留原始 `frameId` 作为按住凭据。仅支持小写字母、数字、方向键和 Space。期限为 100 至 5000 毫秒。续期需在到期前重新截图，在新帧上使用 `{"type":"keyRenew","x":30,"y":30,"holdId":"原始帧 ID","holdMs":1500}`。松开时用原始 `frameId` 和 `{"type":"keyUp"}`，无需新截图。每条动作单独调用 act，使用不同的 operationId。每个页面同时只允许按住一个键。失焦、到期、撤权或接管会触发释放，遇到 key_release_unknown 应检查页面再决定是否交接。
 
 仅检查已运行的服务时，给 Skill 启动器设置 `OPEN_BROWSER_AUTOSTART=0`。通过 CLI 或 MCP 调用 `capabilities` 并传 `{"probeBrowser":true}`，核对 `connection.service` 和 `connection.browser` 是否为 `ready`。若缺少 `connection`，先核对服务端和客户端版本。外部 CUA 由独立宿主发现浏览器。
 
-PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表示等待后重新观察，`status:unsupported` 表示 Chromium 内置查看器没有语义文本适配器，应通过页面下载并用 `listDownloads`/`keepDownload` 交付。`nextAction` 给出下一步。原生 PDF 文本提取和 OCR 仍需显式能力与授权，不会隐式读取文档。
+PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表示等待后重新观察，`status:unsupported` 表示 Chromium 内置查看器没有语义文本适配器，应通过页面下载并用 `listDownloads`/`readOutput` 交付。`nextAction` 给出下一步。原生 PDF 文本提取和 OCR 仍需显式能力与授权，不会隐式读取文档。
 
 ### 长页面、弹窗和下载
 
 - `observe` 返回 `truncated:true` 和 `nextCursor` 时，把页面句柄与 `cursor:nextCursor` 一起传给下一次 `observe`。知道目标名称时可直接传 `name` 做子串匹配。也可以传 `region:{x,y,width,height}` 按页面视口 CSS 像素选区。每批控件数量可用 `limit` 指定，取值 1 到 180。收到 `stale_cursor` 时重新观察。
 - 点击持续被遮罩挡住会以 `target_obscured` 结束。读取最新页面、等待遮罩消失后，用新的操作号点击。收到 `inspect_before_retry` 时，先查站点提交结果再决定下一步。
 - 登录流程从一次受管点击打开获准的 HTTP(S) 地址后，读操作回执的 `openedPageIds`。延迟开窗时也可通过 `getWorkspace` 找到发起这次操作的子页，以其句柄继续登录。
-- 下载发生后用 `listDownloads` 查询当前工作区，通过 `downloadId` 区分同名文件。条目包含按文件名推断的 `mimeType`，下载完成后可能提供 `bytes`。`cancelDownload` 需要工作区控制权限。用户在工作区面板保留所需文件后再交付任务，查看文件时以面板显示的路径为准。
-- 用户保留文件后，`listOutputs` 返回本地 manifest。Agent 可用 `readOutput` 按 `offset` 和 `limit`（最多 64 KiB）读取 base64 分块，使用 `nextOffset` 续读。输出默认只保留 24 小时，凭据和页面正文不会写入 manifest。
+- Agent 控制期间的下载自动交付。用 `listDownloads` 按 `downloadId` 查询，等到 `state:"kept"` 并获得 `outputId` 后再结束任务。如有错误先处理。人工控制期间下载的文件仍由用户选择是否保留。
+- `listOutputs` 返回本地清单。`readOutput` 按 `offset` 和 `limit`（最多 64 KiB）读取 base64 分块，使用 `nextOffset` 续读。输出接口默认保留 24 小时，本地交付副本单独保留。
 
 原生对话框出现时，读取 `getWorkspace.pendingDialogs`，按页面、操作号、来源及对话框类型核实用途。用 `respondDialog` 传工作区、页面、dialogId、controlGeneration、accept，prompt 可另传 text。每个对话框只回应一次。用户可以在工作区扩展接管并处理。多来源的 frame 树无法安全归属时按取消处理。
 
-上传时，用户在工作区扩展选定页面、核对来源并选择文件。调用 `listUploads` 取得该工作区的 fileId，再发送 `act` 动作 `{"kind":"upload","ref":"最近观察中的文件选择按钮","fileId":"用户授权的 ID"}`。单文件至多 8 MiB，只在当前页面、文档、来源和控制代次有效，五分钟失效。发给站点后即消耗授权。结果待核实时应先检查站点。
+上传前用 `listUploads` 查已有文件。用户可一次选择多个文件或文件夹。在本任务和目标站点内复用 `fileId`，直到撤销或任务结束。单文件至多 8 MiB，最多 128 份、总量 64 MiB。任务文件可直接用 `prepareUpload` 准备，传页面句柄、当前 `origin`、`documentId`、`controlGeneration` 和 `outputId`，或将 `outputId` 替换为生成文件的 `name` 与 base64 `data`（编码前至多 144 KiB）。通过 `act` 发送 `{"kind":"upload","ref":"当前上传控件引用","fileId":"文件 ID"}`。重试前核对站点结果。
 
 点击前以 `eventCursor` 保存工作区 nextCursor，触发后调用 `waitForEvent`，传同一页面句柄、after、kind（popup / download / dialog）、可选 operationId 和 timeoutMs（1–10000）。也可先发起等待再点击。超时返回 event:null，可从原游标继续；收到事件后使用 nextCursor。resourceId 对应子页、下载或对话框 ID。异步下载只能可靠归到页面时，省略 operationId 过滤。只读委托可查看事件，响应对话框和上传仍需控制权。
 
@@ -74,4 +74,4 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 
 当 `observe` 返回 `blockedRequests` 或 `getWorkspace` 返回 `blockedOrigins` 时，先核对来源和资源类型。用户或 Agent 取得当前工作区控制权后，可用 `grantOrigin` 传入最新 `controlGeneration`、完整 `origin` 和 `scope`。`resource` 只放行图片、字体、样式和媒体，`navigation` 才允许文档和脚本等完整站点能力。授权后重新 `observe` 或重新执行原操作。
 
-<!-- source-sha256: 24a92e35458d339a1d6cbe7f0adf253f8644ef40de4f264e8028c1e051459601 -->
+<!-- source-sha256: 25732d6ffafd5cdc8796fe52215acf00a090cab5bdbe70fa906f1c5ce4fbd7cb -->

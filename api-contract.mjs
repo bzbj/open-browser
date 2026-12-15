@@ -69,9 +69,9 @@ const definitions = {
   },['workspaceId','pageId','documentId','controlGeneration','operationId','workflow']],
 
   capabilities: ['Check runtime, version, enabled actions, limits and privacy. Set probeBrowser to true to check the local service and Chromium connection. External CUA is independent.',{probeBrowser:{type:'boolean'}},[]],
-  captureVisual: ['Capture approved masked viewport pixels. Coordinates use viewport CSS pixels. For an animated game set liveCanvas to bind input to its sole canvas across repaints.',{...page,region,ref:id,liveCanvas:{type:'boolean'}},Object.keys(page)],
+  captureVisual: ['Capture a masked viewport with task read access, without separate approval. Coordinates use viewport CSS pixels. For an animated game set liveCanvas to bind input to its sole canvas across repaints.',{...page,region,ref:id,liveCanvas:{type:'boolean'}},Object.keys(page)],
   listWorkspaces: ['List the workspaces available to this agent.', {}],
-  createWorkspace: ['Create an empty workspace with a clear task name and optional agentName. For an existing tab, save eventCursor.nextCursor before asking the user to right-click the tab, choose Give to Agent and approve this task. Wait for page_bound.', {
+  createWorkspace: ['Create an empty workspace with a clear task name and optional agentName. For an existing tab, save eventCursor.nextCursor before asking the user to right-click the tab, choose Give to Agent and click this task once. Wait for page_bound.', {
     profileId:{type:'string',pattern:'^[a-z0-9][a-z0-9_-]{0,47}$'},
     name: { type: 'string', minLength: 1, maxLength: 120 },
     agentName: { type: 'string', maxLength: 80 },
@@ -92,7 +92,7 @@ const definitions = {
   }, ['workspaceId','controlGeneration','origin','scope']],
   canvasSnapshot: ['Read visible React Flow nodes and edges, chat turns and download labels. Sites may expose __openBrowserCanvasSnapshot for bounded native Canvas semantics. Compare snapshotVersion after an action. Unsupported markup is reported explicitly with a visual fallback.',page],
   adoptCurrentTab: ['Redeem a user-generated backup code once within two minutes for this empty workspace. Direct tab approval uses waitForEvent with page_bound instead.', {...workspace,adoptionToken:{type:'string',pattern:'^[0-9a-f]{64}$'}}],
-  reattachPage: ['Get a fresh observation using the original workspaceId and pageId after approval, session recovery or handoff. Set waitMs to wait for the user to return control.',{...page,waitMs:{type:'integer',minimum:1,maximum:30000}},Object.keys(page)],
+  reattachPage: ['Get a fresh observation using the original workspaceId and pageId after approval, session recovery or handoff. Set waitMs to await control or a missing credential. Resume with fresh refs.',{...page,waitMs:{type:'integer',minimum:1,maximum:30000}},Object.keys(page)],
   previewFinish: ['Preview which pages will stay open and which will close. Pass previewId to finishWorkspace to require this plan.',{...workspace,keepPageIds:{type:'array',uniqueItems:true,items:id}}],
   getWorkspace: ['Read workspace control, page availability and extension synchronization. Supply profileId to verify the expected profile.', {...workspace,profileId:id},['workspaceId']],
   openPage: ['Open a page in the workspace.', { ...workspace, url: { type: 'string', format: 'uri' } }],
@@ -110,8 +110,12 @@ const definitions = {
     actions: { type: 'array', minItems: 1, maxItems:32, items: action },
   }, ['workspaceId','pageId','operationId','documentId','controlGeneration','actions']],
   respondDialog:['Respond once to a pending JavaScript dialog in the controlled page.',{...page,dialogId:id,controlGeneration:id,accept:{type:'boolean'},text:{type:'string',maxLength:2048}},[...Object.keys(page),'dialogId','controlGeneration','accept']],
-  listUploads:['List live desktop file grants for this workspace.',workspace],
-  listDownloads:['List downloads for this workspace and their current state.',workspace],
+  prepareUpload:['Prepare a reusable upload for this task and origin from a task outputId or generated base64 data and name. Never pass a local path.',
+    {...page,origin:id,documentId:id,controlGeneration:id,outputId:id,name:{...id,maxLength:180},
+      data:{type:'string',maxLength:196608},mimeType:{type:'string',maxLength:128}},
+    ['workspaceId','pageId','documentId','controlGeneration','origin']],
+  listUploads:['List reusable files for this task and their destination origins.',workspace],
+  listDownloads:['List task downloads. Wait for kept and outputId before reading an automatic delivery or finishing.',workspace],
   listConsole:['Read bounded, redacted browser console entries for a managed page. Entries include type, text, source location and document identity. Uncaught JavaScript exceptions are returned as type error. Only entries whose frame origin is allowed by the workspace are retained. Use after with the returned nextCursor to poll.',{...page,after:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:100}},Object.keys(page)],
   listOutputs:['List locally delivered output manifests for this workspace.',workspace],
   readOutput:['Read one locally delivered output in bounded base64 chunks. Use nextOffset to continue.',{...workspace,outputId:id,partName:{type:'string',maxLength:180},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:65536}},['workspaceId','outputId']],
@@ -128,7 +132,7 @@ const definitions = {
   diagnoseOperation: ['Preview a redacted diagnostic with the next safe action. Use it after a timeout, disconnect or outcome_unknown.', operation],
   getOperation: ['Read an operation receipt, including its completed step count. Set waitMs to wait briefly for a pending action.', {...operation,waitMs:{type:'integer',minimum:1,maximum:10000}},Object.keys(operation)],
   cancelOperation: ['Cancel the remaining steps of an operation.', operation],
-  handOff: ['Hand control of the workspace to its user.', workspace],
+  handOff: ['Hand control to the user. A temporary verification handoff may resume automatically after a successful, idle result page.', workspace],
   closeWorkspace: ['Close the workspace and its managed pages.', workspace],
 };
 export const tools = Object.freeze(Object.entries(definitions).map(([name, [description, fields, required]]) =>

@@ -99,13 +99,15 @@ export interface ObservedElement {
   orientation?: 'horizontal'|'vertical';
   options?: Array<{label:string; value:string}>;
 }
+export interface TaskFile { fileId:string; origin:string; name:string; size:number }
 export interface WorkspaceDownload extends PageHandle {
   downloadId: string;
   filename: string;
   mimeType: string;
   bytes?: number;
-  error?: 'download_failed';
-  state: 'receiving'|'ready'|'cancelled'|'failed'|'kept';
+  outputId?: string;
+  error?: 'download_failed'|'delivery_failed'|'output_too_large';
+  state: 'receiving'|'saving'|'ready'|'cancelled'|'failed'|'kept';
 }
 export interface OutputManifest {
   id: string;
@@ -124,8 +126,6 @@ export interface OutputChunk {
 interface CanvasAccess {
   visualStatus:string;
   visual?:'captureVisual';
-  grant?:'admin.setPixelPermission'|'extension_pixel_permission';
-  origin?:string;
 }
 export interface PageObservation extends PageHandle {
   canvas?:CanvasAccess & {inspect:'canvasSnapshot'};
@@ -239,6 +239,7 @@ export interface OpenBrowserV1 {
     diagnostics:'redacted';
     credentials:'memory-scoped';
   };visual:{enabled:boolean;actions:readonly string[]}}>;
+  /** Task read access includes masked screenshots of managed pages in agent mode. */
   captureVisual(page:PageHandle,options?:{region?:VisualRect;ref?:string;liveCanvas?:boolean}):Promise<VisualFrame>;
   createWorkspace(options?: CreateWorkspaceOptions): Promise<WorkspaceInfo>;
   open(options: OpenOptions): Promise<PageHandle>;
@@ -277,7 +278,9 @@ export interface OpenBrowserV1 {
   /** SDK convenience. Generates a fresh idempotency key for finishing a workspace. */
   finish(workspaceId:string, keepPageIds?:string[]): Promise<OperationReceipt>;
   respondDialog(page:PageHandle, response:{controlGeneration:string;dialogId:string;accept:boolean;text?:string}):Promise<{dialogId:string;accepted:boolean}>;
-  listUploads(workspaceId:string):Promise<Array<{fileId:string;pageId:string;documentId:string;controlGeneration:string;origin:string;name:string;size:number;expiresAt:number}>>;
+  prepareUpload(params:PageHandle & {origin:string;documentId:string;controlGeneration:string} &
+    ({outputId:string}|{name:string;data:string;mimeType?:string})):Promise<TaskFile>;
+  listUploads(workspaceId:string):Promise<TaskFile[]>;
   listDownloads(workspaceId:string): Promise<WorkspaceDownload[]>;
   listConsole(page:PageHandle, options?:{after?:number;limit?:number}): Promise<{workspaceId:string;pageId:string;documentId:string;entries:readonly ConsoleEntry[];nextCursor:number|null}>;
   listOutputs(workspaceId:string): Promise<OutputManifest[]>;

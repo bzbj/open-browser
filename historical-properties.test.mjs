@@ -47,7 +47,7 @@ test('profile normalization is idempotent and preserves unrelated preferences', 
 });
 
 // 6cbe57b, ed34eb2. Independently enumerate presentation and authority states.
-test('handoff, prompts, visual grants and extension diagnostics agree for every phase', () => {
+test('handoff, prompts, disabled screenshots and extension diagnostics agree for every phase', () => {
   for (const mode of ['human','agent','transferring']) for (const queued of flags)
     for (const challenge of flags) for (const visual of flags) for (const credential of flags)
       for (const lost of flags) for (const synced of flags) {
@@ -56,9 +56,9 @@ test('handoff, prompts, visual grants and extension diagnostics agree for every 
           credentials:new Map(), guardLost:lost, securityChallenge:challenge?{provider:'test'}:null,
           jobs:new Set(queued?[{kind:'act',receipt:{state:'queued'}}]:[]),
           credentialRequests:new Map(credential?[['r',{id:'private'}]]:[]),
-          recent:visual?{kind:'act',receipt:{state:'failed',error:'pixel_permission_required'}}:null};
+          recent:visual?{kind:'act',receipt:{state:'failed',error:'visual_disabled'}}:null};
         const view=workspaceView(ws);
-        const phase=challenge?'needs_human_verification':queued?'queued':visual?'needs_visual_permission':credential?'needs_credential':'idle';
+        const phase=challenge?'needs_human_verification':queued?'queued':credential?'needs_credential':visual?'failed':'idle';
         assert.equal(view.activity.phase,phase);
         assert.equal(workspaceSyncView(ws).phase,phase);
         assert.equal(view.pages[0].readyForAgent,mode==='agent' && synced && !lost && !challenge);

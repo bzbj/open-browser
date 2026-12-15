@@ -111,6 +111,19 @@ test('restoreApprovedTabs bounds identify timeout, wakes deferred match, and res
   assert.equal(adopted[0].method, 'adoptCurrentTab');
   assert.equal(adopted[0].restoredPageId, 'page-1');
   assert.equal(activations.at(-1), 't-active', 'originally visible foreground tab must be restored');
+  // An initializing renderer may have no history entry during the first probe.
+  const send=deferredMatch.nativePage.send.bind(deferredMatch.nativePage);
+  let cold=true;
+  deferredMatch.nativePage.send=async (method,...args)=>{
+    if(method==='Runtime.evaluate' && cold){cold=false;return {result:{value:null}};}
+    return send(method,...args);
+  };
+  workspaces.clear();
+  activations.length=0;
+  await restoreApprovedTabs(engine,registry);
+  assert.equal(adopted.length,2);
+  assert.deepEqual(activations,[]);
+  assert.deepEqual(consumed,[]);
 });
 
 test('Chromium session restore recovers a deep-background approved tab within readiness budget', { timeout: 45_000 }, async t => {

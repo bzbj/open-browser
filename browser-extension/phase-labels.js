@@ -5,7 +5,7 @@ const { messageLabels } = globalThis.openBrowserI18n;
 export const phases = messageLabels({
   idle: "Waiting for instructions", queued: "Queued", running: "Running", actionability: "Checking target",
   dispatching: "Dispatching", waiting: "Waiting for page", verifying: "Checking result",
-  needs_credential: "Waiting for credentials", needs_human_verification: "Human verification required", needs_visual_permission: "Screenshot permission required", completed: "Completed", failed: "Failed",
+  needs_credential: "Waiting for credentials", needs_human_verification: "Human verification required", completed: "Completed", failed: "Failed",
   cancelled: "Cancelled", outcome_unknown: "Outcome unknown",
   closed: "Closed", finished: "Completed", opened: "Opened", managed: "Managed",
   receiving: "Downloading", expired: "Expired", service_shutdown: "Service stopped",

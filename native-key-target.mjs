@@ -115,7 +115,11 @@ export function keyTarget(page, frameId, backendId, inspect) {
       page.on('cdpEvent', onEvent);
       armedContext = page.frameContexts.get(frameId);
       const name = JSON.stringify(key === 'Space' ? ' ' : key);
-      const arm = () => lookup(`arm(${id},${name},${encoded})`);
+      // A child frame may need activation to focus its control. Associate
+      // it only with the requested press, never with observation or title reads.
+      const arm = () => page.evaluateIsolatedInFrame(frameId,
+        `globalThis[${keyTargetSlot}]?.arm(${id},${name},${encoded})`,
+        {userGesture:frameId !== page.mainFrameId});
       let result = await arm();
       if (!result || result.code === 'stale_ref') {
         result = await check();

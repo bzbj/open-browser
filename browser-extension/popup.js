@@ -23,7 +23,6 @@ function describe(w) {
   if (w.mode === 'human') return t("Human in control");
   if (w.mode === 'transferring') return t("Transferring");
   if (w.activity?.needsCredential) return t("Waiting for credentials");
-  if (w.activity?.needsVisualPermission) return t("Screenshot permission required");
   const current = w.activity?.current;
   const stage = current?.dispatchState;
   if (stage) return stage === 'dispatched' ? t("Dispatched") : t("Waiting for page");
@@ -55,12 +54,12 @@ function clearToken() {
   el('adopt-token').value = '';
   el('adopt-result').hidden = true;
 }
-el('adopt-task').onchange = () => { clearToken(); el('adopt-manual').disabled = el('adopt').disabled = !el('adopt-task').value; };
-function authorizeTab(bindOnApproval) {
+el('adopt-task').onchange = () => { clearToken(); el('adopt-manual').disabled = !el('adopt-task').value; };
+function authorizeTab(workspaceId, bindOnApproval) {
   return perform(async () => {
     clearToken();
     const {id:targetId, origin} = ordinaryTarget;
-    const reply = await call('offerCurrentTab',{workspaceId:el('adopt-task').value, tabId:popupTabId,
+    const reply = await call('offerCurrentTab',{workspaceId, tabId:popupTabId,
       targetId, origin, bindOnApproval});
     if (bindOnApproval && reply.pageId) {
       notify(t("This tab is now assigned to the selected task."));
@@ -72,8 +71,7 @@ function authorizeTab(bindOnApproval) {
     tokenTimer = setTimeout(clearToken, Math.max(0, reply.expiresAt - Date.now()));
   });
 }
-el('adopt').onclick = () => authorizeTab(true);
-el('adopt-manual').onclick = () => authorizeTab(false);
+el('adopt-manual').onclick = () => authorizeTab(el('adopt-task').value, false);
 
 let deliveryKey = '', finishId;
 function renderDelivery(w) {
@@ -198,10 +196,24 @@ async function sync() {
       el('empty').hidden = true;
       el('status').textContent = t("Ordinary tab");
       el('adopt-site').textContent = origin.origin + (tasks.length ? '' : t(" · Ask the agent to create a named workspace first"));
+      const actions = el('assign-tasks');
+      const signature = JSON.stringify([ordinaryTarget,tasks.map(w=>[w.workspaceId,workspaceTitle(w)])]);
+      if (actions.dataset.signature !== signature) {
+        actions.dataset.signature = signature;
+        actions.replaceChildren(...tasks.map(w => {
+          const button=document.createElement('button');
+          button.type='button';
+          button.dataset.assignTask=w.workspaceId;
+          button.textContent=t("Give to {0}",workspaceTitle(w)+' · '+w.workspaceId.slice(0,8));
+          button.onclick=()=>authorizeTab(w.workspaceId,true);
+          return button;
+        }));
+      }
+      el('backup').hidden = !tasks.length;
       const chooser = el('adopt-task');
       options(chooser, tasks.map(w => [w.workspaceId, workspaceTitle(w) + ' · ' + w.workspaceId.slice(0,8)]),
         tasks.some(w => w.workspaceId === chooser.value) ? chooser.value : tasks.length === 1 ? tasks[0].workspaceId : '');
-      el('adopt-manual').disabled = el('adopt').disabled = !chooser.value;
+      el('adopt-manual').disabled = !chooser.value;
       return;
     }
     const list = contextTab ? (selected ? [await call('getWorkspace', {workspaceId: selected })] : []) : await call('listWorkspaces');
@@ -235,17 +247,6 @@ async function sync() {
         return button;
       }));
       renderDownloads(downloads);
-      const permission = captureReply.pagePermission;
-      const button = el('pixel-permission');
-      const pageId = selectedTab;
-      button.hidden = !permission;
-      if (permission) {
-        button.textContent = permission.allow ? t("Revoke screenshot permission for this task · {0}", permission.origin) : t("Allow screenshots for this task · {0}", permission.origin);
-        button.onclick = () => perform(() => call('setPagePixelPermission',{
-          workspaceId:w.workspaceId, pageId, documentId:permission.documentId, controlGeneration:w.controlGeneration,
-          origin:permission.origin, allow:!permission.allow
-        }));
-      }
       const status=el('visual-status');
       status.hidden=!capture;
       if (capture) {
@@ -323,7 +324,7 @@ export function updateLanguage() {
 
 function renderDownloads(items) {
   el('downloads').hidden = !items.length;
-  const labels = {receiving:t("Downloading"),ready:t("Ready to keep"),failed:t("Failed"),cancelled:t("Cancelled"),kept:t("Kept")};
+  const labels = {receiving:t("Downloading"),saving:t("Saving"),ready:t("Ready to keep"),failed:t("Failed"),cancelled:t("Cancelled"),kept:t("Kept")};
   el('download-list').replaceChildren(...items.map(item => {
     const row = document.createElement('p');
     row.textContent = item.filename + ' · ' + labels[item.state] + ' ';
@@ -373,33 +374,46 @@ function selectedUploadTarget() {
   return {workspaceId:detail.workspaceId,pageId:target.pageId,controlGeneration:detail.controlGeneration,
     documentId:target.documentId,origin:target.origin};
 }
-el('upload-file').onclick = event => {
-  uploadTarget = selectedUploadTarget();
-  if (!uploadTarget) event.preventDefault();
-};
-el('upload-file').onchange = event => {
-  const file=event.target.files[0];
-  event.target.value='';
-  if (!file) return;
-  const target=uploadTarget, current=selectedUploadTarget();
-  uploadTarget=null;
-  if (!target || !current || Object.keys(target).some(key=>target[key]!==current[key])) {
-    notify(t("The page or control changed. Select the file again."));
-    return;
-  }
-  const params={...target,name:file.name,mimeType:file.type};
-  void perform(async()=>{
-    if (file.size>8*1024*1024) throw Error(t("Each file must be 8 MiB or smaller."));
-    const data=await new Promise((resolve,reject)=>{
-      const reader=new FileReader();
-      reader.onload=()=>resolve(reader.result.split(',')[1]);
-      reader.onerror=()=>reject(Error(t("Could not read the file.")));
-      reader.readAsDataURL(file);
+for (const picker of [el('upload-file'),el('upload-folder')]) {
+  picker.onclick = event => {
+    uploadTarget = selectedUploadTarget();
+    if (!uploadTarget) event.preventDefault();
+  };
+  picker.onchange = () => {
+    const files = Array.from(picker.files);
+    picker.value='';
+    const target=uploadTarget, current=selectedUploadTarget();
+    uploadTarget=null;
+    if (!files.length) return;
+    if (!target || !current || Object.keys(target).some(key=>target[key]!==current[key])) {
+      notify(t("The page or control changed. Select the file again."));
+      return;
+    }
+    void perform(async()=>{
+      if (files.some(file=>file.size>8*1024*1024)) throw Error(t("Each file must be 8 MiB or smaller."));
+      if (files.length>128 || files.reduce((sum,file)=>sum+file.size,0)>64*1024*1024)
+        throw Error(t("Select up to 128 files totalling at most 64 MiB."));
+      // Snapshot the entire selection before publishing any individual file.
+      const contents=await Promise.all(files.map(file=>new Promise((resolve,reject)=>{
+        const reader=new FileReader();
+        reader.onload=()=>resolve(reader.result.split(',')[1]);
+        reader.onerror=()=>reject(Error(t("Could not read the file.")));
+        reader.readAsDataURL(file);
+      })));
+      const created=[];
+      try {
+        for (const [index,file] of files.entries()) {
+          const grant=await call('grantUpload',{...target,name:file.name,mimeType:file.type,data:contents[index]});
+          created.push(grant.fileId);
+        }
+      } catch (error) {
+        await Promise.allSettled(created.map(fileId=>call('revokeUpload',{workspaceId:target.workspaceId,fileId})));
+        throw error;
+      }
+      notify(t("Files available for this task on {0}: {1}", target.origin, files.length));
     });
-    await call('grantUpload',{...params,data});
-    notify(t("Granted {0} access to {1} for five minutes.", params.origin, file.name));
-  });
-};
+  };
+}
 el('control').onclick = () => perform(async () => {
   if (!detail?.pages.some(p => p.pageId === selectedTab)) return;
   if (detail.mode === 'human') await call('returnToAgent', { workspaceId: selected, pageId:selectedTab, controlGeneration: detail.controlGeneration });

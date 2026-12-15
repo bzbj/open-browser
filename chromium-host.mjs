@@ -216,7 +216,7 @@ export async function chromiumHost(context) {
       // The toolbar reads the latest state when woken. Bound updates during
       // bursts without deferring handoff, prompts, failures or lifecycle events.
       if (view.mode !== 'agent' || activity.needsCredential || activity.needsHumanVerification ||
-          activity.needsVisualPermission || !['queued','running','completed'].includes(activity.phase)) changed();
+          !['queued','running','completed'].includes(activity.phase)) changed();
       else activityTimer ??= setTimeout(changed, 32);
     },
     async groupTab(page, workspaceId, name, mode, agentName, pageId, controlGeneration, preserveGroup) {

@@ -313,7 +313,7 @@ export class BrowserService {
         }
         if (data.adapter === 'unsupported') {
           data.semanticStatus = 'unsupported';
-          data.fallback = {dom:'observe', ...this.canvasAccess(ws, tab, origin)};
+          data.fallback = {dom:'observe', ...this.canvasAccess(ws, tab)};
         } else {
           data.semanticStatus = 'available';
         }
@@ -323,16 +323,29 @@ export class BrowserService {
       case 'previewFinish': return previewFinish(this, ws, params.keepPageIds);
       case 'reattachPage': {
         this.tab(ws, params.pageId);
-        if (params.waitMs && ws.mode !== 'agent') {
+        const waiting = () => ws.mode !== 'agent' || ws.credentialRequests.has(params.pageId);
+        if (params.waitMs && waiting()) {
           ws.controlWaiters ??= new Set();
           if (ws.controlWaiters.size >= 32) fail('queue_full');
           await new Promise((resolve, reject) => {
-            const resume = () => { clearTimeout(timer); ws.controlWaiters.delete(resume); resolve(); };
-            const timer = setTimeout(() => { ws.controlWaiters.delete(resume); reject(new ServiceError('workspace_under_user_control')); }, params.waitMs);
+            const resume = () => {
+              if (ws.mode !== 'closed' && !ws.finishing && waiting()) return;
+              clearTimeout(timer);
+              ws.controlWaiters.delete(resume);
+              resolve();
+            };
+            const timer = setTimeout(() => {
+              ws.controlWaiters.delete(resume);
+              reject(new ServiceError(ws.mode==='agent' ? 'credential_required' : 'workspace_under_user_control'));
+            }, params.waitMs);
             ws.controlWaiters.add(resume);
           });
         }
         return this.refreshBoundPage(ws, params.pageId);
+      }
+      case 'prepareUpload': {
+        this.requireControl(ws,params.controlGeneration);
+        return ws.uploads.prepare(ws,this.tab(ws,params.pageId),params);
       }
       case 'listUploads': return ws.uploads.list();
       case 'grantUpload': {
@@ -357,27 +370,8 @@ export class BrowserService {
         return ws.downloads.cancel(params.downloadId);
       case 'keepDownload':
         if (this.actors.getStore() !== 'desktop') fail('forbidden');
-        {
-          const result = await ws.downloads.keep(params.downloadId);
-          this.store.remember(ws.owner, ws.id, 'download', params.downloadId);
-          this.store.remember(ws.owner, ws.id, 'output', result.output.id);
-          return result;
-        }
-      case 'visualStatus': {
-        const tab = ws.pages.get(params.pageId);
-        const origin = tab && allowedPageOrigin(ws, tab);
-        return {lastCapture:ws.lastVisualCapture || null, ...(origin && this.visual.enabled && {
-          pagePermission:{origin, allow:this.visual.hasPermission(ws, ws.owner, origin), documentId:tab.documentId}
-        })};
-      }
-      case 'setPagePixelPermission': {
-        if (this.actors.getStore() !== 'desktop') fail('forbidden');
-        const tab = this.tab(ws, params.pageId);
-        if (ws.generation !== params.controlGeneration) fail('stale_control');
-        if (tab.documentId !== params.documentId) fail('stale_document');
-        if (requirePageOrigin(ws, tab) !== params.origin) fail('origin_denied');
-        return this.visual.permission(ws, {principalId:ws.owner, origin:params.origin, allow:params.allow});
-      }
+        return ws.downloads.keep(params.downloadId);
+      case 'visualStatus': return {lastCapture:ws.lastVisualCapture || null};
       case 'grantOrigin': {
         if (ws.singleTab) fail('single_tab_scope');
         if (params.controlGeneration !== ws.generation || !['agent', 'human'].includes(ws.mode)) fail('stale_control');
@@ -467,7 +461,15 @@ export class BrowserService {
         }
         return this.waitReceipt(ws, op, params.waitMs);
       }
-      case 'handOff':
+      case 'handOff': {
+        // Only a verification handoff initiated by the agent can resume itself.
+        const challenge = ws.mode === 'agent' && ws.securityChallenge;
+        const tab = challenge && [...ws.pages.values()].find(t=>t.verification===challenge);
+        const state = await this.handOff(ws,tab?.id,true,params.controlGeneration);
+        if (tab && ws.mode==='human' && tab.verification===challenge && !ws.guardLost)
+          ws.verificationReturn = {tab,provider:challenge.provider,origin:challenge.origin,generation:ws.generation};
+        return state;
+      }
       case 'takeControl': return this.handOff(ws, params.pageId, true, params.controlGeneration);
       case 'returnToAgent': {
         if (params.pageId !== undefined) this.tab(ws, params.pageId);
@@ -513,6 +515,10 @@ export class BrowserService {
         popupTasks: new Set(), jobs: new Set(), recent: null, credentialRequests: new Map() };
       ws.uploads = new UploadGrants();
       ws.downloads = new WorkspaceDownloads(ws, this.outputs, {
+        onKept: (downloadId,outputId) => {
+          this.store.remember(ws.owner, ws.id, 'download', downloadId);
+          this.store.remember(ws.owner, ws.id, 'output', outputId);
+        },
         onRejected: ({ pageId, resourceId, origin, reason }) => {
           const tab = ws.pages.get(pageId);
           recordBlocked(tab?.page, origin, 'download', reason);
@@ -701,10 +707,18 @@ export class BrowserService {
         ws.inputTail = ws.inputTail.then(() => releaseInput(tab));
       void refreshTitle(ws, tab);
     };
-    const loaded = () => { void refreshTitle(ws, tab); };
+    const loaded = () => {
+      void refreshTitle(ws, tab);
+      if (ws.verificationReturn?.tab === tab)
+        void this.resumeVerifiedPage(ws,tab).catch(()=>{}); // Manual return remains available.
+    };
     const response = async response => {
       try {
         if (response.request().resourceType() !== 'document') return;
+        const ticket=ws.verificationReturn;
+        if (ticket?.tab===tab && response.frameId && response.frameId===page.nativePage?.mainFrameId) {
+          ticket.loaderId = response.status()>=200 && response.status()<300 ? response.loaderId : null;
+        }
         const verificationOrigin = googleVerificationOrigin(response.url());
         if (verificationOrigin) {
           pendingVerification = {origin:verificationOrigin, status:response.status()};
@@ -1237,14 +1251,13 @@ export class BrowserService {
     return {truncated:true,nextCursor};
   }
 
-  canvasAccess(ws, tab, origin) {
+  canvasAccess(ws, tab) {
     const actor = this.actors.getStore();
     try {
       this.visual.authority(ws, tab, actor, 'agent');
       return {visualStatus:'available', visual:'captureVisual'};
     } catch ({code}) {
-      return {visualStatus:code, ...(code === 'pixel_permission_required' && {origin,
-        grant:this.sharedContext && ws.owner === actor ? 'extension_pixel_permission' : 'admin.setPixelPermission'})};
+      return {visualStatus:code};
     }
   }
 
@@ -1302,7 +1315,7 @@ export class BrowserService {
       tab.lastObservation = view;
     }
     return {workspaceId:ws.id, pageId:tab.id, ...view,
-      ...(!readOnly && summary.hasCanvas && {canvas:{inspect:'canvasSnapshot', ...this.canvasAccess(ws,tab,requirePageOrigin(ws,tab))}}),
+      ...(!readOnly && summary.hasCanvas && {canvas:{inspect:'canvasSnapshot', ...this.canvasAccess(ws,tab)}}),
       ...(summary.foreground && {foreground:{...summary.foreground,name:redact(ws,summary.foreground.name)}}),
       ...observationMatch(ws,summary.match), ...this.continuation(tab,ws,readOnly,request,summary.next,frameResult?.next),
       ...((frames?.length || (readOnly && frames)) && {frames}),
@@ -1468,6 +1481,38 @@ export class BrowserService {
         fail('navigation_failed');
       }
     });
+  }
+
+  async resumeVerifiedPage(ws,tab) {
+    const ticket=ws.verificationReturn, native=tab.page.nativePage, documentId=tab.documentId;
+    const current=()=> ticket && ws.verificationReturn===ticket && ws.mode==='human' &&
+      ticket.generation===ws.generation && ticket.loaderId && ticket.loaderId===native?.mainLoaderId &&
+      !ws.finishing && !ws.guardLost && !ws.securityChallenge && ws.pages.get(tab.id)===tab &&
+      !tab.page.isClosed() && tab.documentId===documentId && ![...ws.pages.values()].some(t=>t.dialog);
+    if (!current() || ticket.checking) return;
+    const url=URL.parse(tab.page.url());
+    if (!url || !ws.origins.has(url.origin) || url.origin!==ticket.origin ||
+        (ticket.provider==='google' && url.pathname!=='/search')) return;
+    ticket.checking=true;
+    // A successful main-document response must be followed by a quiet page.
+    // Do not touch the verification page or resume over ongoing user input.
+    const {executionContextId}=await native.send('Page.createIsolatedWorld',{
+      frameId:native.mainFrameId,worldName:'open-browser-return'
+    },{timeoutMs:1500});
+    if (!current() || !executionContextId) return;
+    const {result}=await native.send('Runtime.evaluate',{
+      contextId:executionContextId,awaitPromise:true,returnByValue:true,
+      expression:`new Promise(resolve=>{
+        const stop = new AbortController();
+        const done = ok => {stop.abort();resolve(ok)};
+        for (const name of ['pointerdown','keydown','wheel','touchstart','input','scroll'])
+          addEventListener(name,()=>done(false),{capture:true,passive:true,signal:stop.signal});
+        setTimeout(()=>done(!navigator.userActivation.hasBeenActive &&
+          !document.activeElement?.matches('input,textarea,[contenteditable]') &&
+          ${ticket.provider==='google' ? "!!document.querySelector('#search,#rso')" : "true"}),1200);
+      })`
+    },{timeoutMs:4000});
+    if (result?.value===true && current()) await this.returnToAgent(ws,ticket.generation);
   }
 
   handOff(ws, pageId, focus, expectedGeneration) {

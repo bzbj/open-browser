@@ -75,21 +75,32 @@ test('a CLI-created page survives process exit and can be observed by an authori
     const reader=new OpenBrowserClient({tokenPath:readerToken});
     const scope={principalId,workspaceId:handle.workspaceId};
     const origin=new URL(app.studio.demoUrl).origin;
+    const fileArgs={...handle,origin,documentId:snapshot.documentId,controlGeneration:snapshot.controlGeneration,
+      name:'task.txt',data:Buffer.from('Task output').toString('base64')};
+    const prepared=await mcp.callTool({name:'prepareUpload',arguments:fileArgs});
+    assert.ok(!prepared.isError,prepared.content[0].text);
+    const taskFile=JSON.parse(prepared.content[0].text);
+    assert.ok(taskFile.fileId);
+    assert.equal(taskFile.size,11);
+    assert.deepEqual(await cli('listUploads',handle,stateDir),[taskFile]);
+    assert.equal(Object.hasOwn(taskFile,'data'),false);
     const region={x:0,y:0,width:80,height:50};
     const args={...handle,region};
     try {
       await readerMcp.connect(new StdioClientTransport({command:process.execPath,args:[path.join(projectDir,'mcp.mjs')],
         env:{OPEN_BROWSER_STATE_DIR:stateDir,...readerEnv}}));
-      await cli('admin.grant',{...scope,permission:'read'},stateDir);
-      async function denied() {
-        await assert.rejects(reader.captureVisual(handle,{region}),{code:'pixel_permission_required'});
-        assert.equal(await cli('captureVisual',args,stateDir,{env:readerEnv,error:true}),'pixel_permission_required');
+      async function denied(code) {
+        await assert.rejects(reader.captureVisual(handle,{region}),{code});
+        assert.equal(await cli('captureVisual',args,stateDir,{env:readerEnv,error:true}),code);
         const response=await readerMcp.callTool({name:'captureVisual',arguments:args});
         assert.equal(response.isError,true);
-        assert.equal(JSON.parse(response.content[0].text).code,'pixel_permission_required');
+        assert.equal(JSON.parse(response.content[0].text).code,code);
       }
-      await denied();
-      await cli('admin.setPixelPermission',{...scope,origin,allow:true},stateDir);
+      await denied('workspace_not_found');
+      await cli('admin.grant',{...scope,permission:'read'},stateDir);
+      const deniedUpload=await readerMcp.callTool({name:'prepareUpload',arguments:fileArgs});
+      assert.equal(deniedUpload.isError,true);
+      assert.equal(JSON.parse(deniedUpload.content[0].text).code,'forbidden');
       // Pixel equality across transports needs the same active compositor surface.
       // The temporary headless browser can initially display its studio window.
       const browser=app.page.context().browser();
@@ -109,12 +120,16 @@ test('a CLI-created page survives process exit and can be observed by an authori
       assert.equal(response.content[0].data,frame.data);
       assert.deepEqual(JSON.parse(response.content[1].text).clip,region);
       await assert.rejects(reader.act(handle,{operationId:'readonly',actions:[]}),{code:'forbidden'});
+      await cli('admin.setPixelPermission',{...scope,origin,allow:false},stateDir);
+      await denied('visual_disabled');
+      await cli('admin.setPixelPermission',{...scope,origin,allow:true},stateDir);
       await cli('admin.revoke',scope,stateDir);
+      await denied('workspace_not_found');
       await cli('admin.grant',{...scope,permission:'read'},stateDir);
-      await denied();
+      assert.equal((await reader.captureVisual(handle,{region})).mimeType,'image/png');
     } finally { await readerMcp.close(); }
     const quick = await cli('open',{name:'快捷入口授权',url:app.studio.demoUrl},stateDir);
-    await cli('admin.setPixelPermission',{workspaceId:quick.workspaceId,principalId:'local',origin,allow:true},stateDir);
+    assert.equal((await cli('captureVisual',{workspaceId:quick.workspaceId,pageId:quick.pageId,region},stateDir)).mimeType,'image/png');
     await cli('closeWorkspace',{workspaceId:quick.workspaceId},stateDir);
     const listing = await mcp.listTools();
     for (const name of ['takeControl', 'returnToAgent', 'setCredential', 'previewPage', 'showPage']) {

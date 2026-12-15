@@ -30,7 +30,6 @@ const actionStates = {
   verifying: ['✓', '#526675', "Checking result"],
   needs_credential: ['!', '#a72f24', "Waiting for credentials"],
   needs_human_verification: ['!', '#a75d08', "Human verification required"],
-  needs_visual_permission: ['!', '#a75d08', "Screenshot permission required"],
   completed: ['✓', '#526675', "Completed"],
   failed: ['!', '#a72f24', "Action failed"],
   outcome_unknown: ['?', '#a75d08', "Outcome unknown"],
@@ -55,10 +54,10 @@ async function writeAction(tabId, record) {
     return;
   }
   await chrome.storage.session.set({ [key]: record });
-  const phase = record.mode !== 'agent' ? record.mode : record.needsHumanVerification ? 'needs_human_verification' : record.needsVisualPermission ? 'needs_visual_permission' : record.needsCredential ? 'needs_credential' : record.phase;
+  const phase = record.mode !== 'agent' ? record.mode : record.needsHumanVerification ? 'needs_human_verification' : record.needsCredential ? 'needs_credential' : record.phase;
   showRunning(tabId, ['running', 'actionability', 'dispatching', 'waiting', 'verifying'].includes(phase));
   const [text, color, status] = actionStates[phase] || actionStates.idle;
-  const panel = phase === 'needs_credential' || phase === 'needs_human_verification' || phase === 'needs_visual_permission' || phase === 'transferring' || !record.controlGeneration;
+  const panel = phase === 'needs_credential' || phase === 'needs_human_verification' || phase === 'transferring' || !record.controlGeneration;
   const steps = { click: t("Click"), fill: t("Fill"), fillCredential: t("Fill credential") };
   const step = phase === 'running' && record.dispatchState ? (record.dispatchState === 'dispatched' ? t("Dispatched") : t("Waiting for page")) : phase === 'running' ? steps[record.stepKind] : '';
   const hint = record.mode === 'human' ? t("Click to return control to the agent") : panel ? t("Click to open the workspace panel") : t("Click to take over");

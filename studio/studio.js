@@ -14,7 +14,7 @@ const groups = () => [
   { id: 'human', title: t("Take over") }, { id: 'idle', title: t("Idle") },
 ];
 const phases = messageLabels({ idle: "Waiting for instructions", queued: "Queued", running: "Running", needs_credential: "Waiting for credentials",
-  completed: "Completed", failed: "Action failed", needs_visual_permission: "Screenshot permission required", cancelled: "Cancelled", outcome_unknown: "Result needs verification" });
+  completed: "Completed", failed: "Action failed", cancelled: "Cancelled", outcome_unknown: "Result needs verification" });
 const kinds = messageLabels({ openPage: "Open page", observe: "Observe page", act: "Page action" });
 const stepKinds = messageLabels({ click: "Click", fill: "Fill", fillCredential: "Fill credential" });
 const errorText = messageLabels({
@@ -99,7 +99,7 @@ function clearSensitiveInputs() {
 function groupOf(w) {
   if (w.mode === 'human' || w.mode === 'transferring') return 'human';
   const a = w.activity || {};
-  if (a.needsCredential || a.needsVisualPermission || a.phase === 'failed' || a.phase === 'outcome_unknown') return 'attention';
+  if (a.needsCredential || a.phase === 'failed' || a.phase === 'outcome_unknown') return 'attention';
   if (a.current || a.queued || a.phase === 'running' || a.phase === 'queued') return 'running';
   return 'idle';
 }

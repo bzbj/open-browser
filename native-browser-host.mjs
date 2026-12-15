@@ -357,6 +357,7 @@ export class NativeBrowserContext extends EventEmitter {
     if (!this.host._dispatchedEvents?.has(event)) page.nativePage.emit('cdpEvent', event);
     if (method === 'Page.frameNavigated' && !params.frame?.parentId) {
       page.nativePage.mainFrameId = params.frame.id;
+      page.nativePage.mainLoaderId = params.frame.loaderId;
       const frameUrl = params.frame.url;
       const currentUrl = page.nativePage.targetInfo?.url || '';
       // The initial about:blank frame event can arrive after TargetInfo has
@@ -376,6 +377,7 @@ export class NativeBrowserContext extends EventEmitter {
       const headers = Object.fromEntries(Object.entries(response.headers || {})
         .map(([name, value]) => [String(name).toLowerCase(), String(value)]));
       page.emit('response', {
+        frameId:params.frameId, loaderId:params.loaderId,
         url: () => String(response.url || ''),
         status: () => Number(response.status) || 0,
         allHeaders: async () => headers,

@@ -13,12 +13,12 @@ open-browser 是一个本机运行的开源 Agent 浏览器，自带 Chromium。
 ## 用它做什么
 
 - **后台并行处理网页。** 不同工作区可以同时推进，同一页的动作按顺序执行。服务保证同页动作按顺序执行，同时允许不同工作区并发。可运行 `npm run test:unit` 和 `npm run test:contract` 重现本机回归套件。
-- **把打开的标签页交给 Agent。** 让 Agent 创建命名任务，在左侧标签栏右键点击要交接的网页，选「交给 Agent」，选择任务并点「让 Agent 操作此页」。也可以从当前页的扩展图标进入。授权默认跨重启有效。重新打开浏览器时会尝试恢复上次会话，只有能确认身份的原标签页会重新关联到该任务。关闭此页或结束任务会解除关联。结束任务时原标签会保留。
+- **把打开的标签页交给 Agent。** 让 Agent 创建命名任务，在左侧标签栏右键点击要交接的网页，选「交给 Agent」，点选目标任务即可。也可以从当前页的扩展图标进入。授权默认跨重启有效。重新打开浏览器时会尝试恢复上次会话，只有能确认身份的原标签页会重新关联到该任务。关闭此页或结束任务会解除关联。结束任务时原标签会保留。
 - **人和 Agent 接力完成任务。** 登录需要你确认时，接管原标签就能继续操作，保留当前表单和登录态。交回后，Agent 重新观察页面再继续。你也可以预先为指定站点绑定凭据，让常规登录自动完成。[工作区与接管](Docs/控制台分组与接管方案.md)
 - **Agent 操作时锁定页面输入。** Agent 控制工作区时，受管页面会拒绝人工鼠标、触控板和键盘输入，同时显示任务边框和动作光标。每次 Agent 动作结束后立即恢复锁定。点击 **人工接管** 后可以直接编辑原页，完成后点击 **交回 Agent**。
-- **站点安全验证暂停。** 检测到站点返回安全验证挑战时，工作区会停止 Agent 操作并显示“需要人工验证”。用户在可见页面完成站点自己的验证后交回控制权，再重新观察。Google 搜索跳到验证页时，请在原标签完成验证，回到结果页后再交回。普通标签由用户直接操作。遇到异常流量提示时，请参考 [Google 搜索帮助](https://support.google.com/websearch/answer/86640?hl=zh-Hans)。open-browser 不隐藏自动化信号，也不绕过验证。
+- **站点安全验证暂停。** 检测到站点返回安全验证挑战时，工作区会停止 Agent 操作并显示“需要人工验证”。请在原标签完成验证。临时验证交接后，成功返回结果页且用户未继续操作时可自动恢复。主动接管时请自行点击「交回 Agent」。普通标签由用户直接操作。遇到异常流量提示时，请参考 [Google 搜索帮助](https://support.google.com/websearch/answer/86640?hl=zh-Hans)。open-browser 不隐藏自动化信号，也不绕过验证。
 - **新标签页就是任务控制台。** 每个新标签页只显示正在运行的 Agent 和运行历史，包含 Agent 名称、任务状态、最近步骤和时间。页面底部悬浮栏只保留人工接管和一键「结束」，结束时保留现有页面并撤销任务分组，不再弹出交付窗口。
-- **给 Agent 刚好够用的权限。** 给核对结果的助手授予只读权限，给填写表单的助手授予控制权限。受管页面按任务授权访问站点，读取截图还需要单独的像素授权。[接口与权限](Docs/open-browser-api.d.ts)
+- **给 Agent 刚好够用的权限。** 给核对结果的助手授予只读权限，给填写表单的助手授予控制权限。Agent 有任务读取权限后，可直接截取任务已授权站点的受管页面，无需再次确认。[接口与权限](Docs/open-browser-api.d.ts)
 - **断线后查清上一步。** CLI 进程退出后，工作区由本机服务继续管理。连接恢复时，可以凭操作 ID 查询回执。遇到提交结果未知的情况，先核对站点，避免把同一张表单再交一次。[任务评测指南](Docs/open-browser任务评测指南.md)
 - **分块读取交付结果。** 用户保留下载后会生成本地 manifest，Agent 可以用 `readOutput` 按 64 KiB 分块读取。manifest 24 小时后过期，数据保留在本机。
 
@@ -45,7 +45,7 @@ node --test service.integration.test.mjs
 
 默认的 Agent 模式使用原生 CDP 控制 Chromium。它通过 `DevToolsActivePort` 直接连接 Chromium，原生驱动负责语义观察、表单动作、视觉截图与输入、target 恢复和生命周期事件。`native-browser-host.mjs` 直接启动 Chromium 并管理协议会话。
 
-纯 Canvas 页面需要页面提供 `globalThis.__openBrowserCanvasSnapshot` 才能返回节点和消息的结构化语义。没有该桥接时，存在支持标记的页面会返回 DOM 语义，纯 Canvas 页面会明确报告不支持，并可使用获得权限后的截图和视觉输入。
+纯 Canvas 页面需要页面提供 `globalThis.__openBrowserCanvasSnapshot` 才能返回节点和消息的结构化语义。没有该桥接时，存在支持标记的页面会返回 DOM 语义，纯 Canvas 页面会明确报告不支持，并可使用经过遮盖的截图和视觉输入。
 
 本地生成可安装的 macOS 默认包可运行 `npm run package:macos`，它会同时生成 `.app`、ZIP 和带 `Applications` 快捷方式的 DMG。只需要 DMG 时运行 `npm run package:macos:dmg`。Windows、Linux 包分别使用 `npm run package:windows:x64` 和 `npm run package:linux:x64`。
 
@@ -145,7 +145,9 @@ printf '%s\n' '{"principalId":"客户端ID","workspaceId":"工作区ID","permiss
 printf '%s\n' '{"principalId":"客户端ID","workspaceId":"工作区ID"}' | node cli.mjs admin.revoke
 ```
 
-`read` 允许查询及观察，`control` 允许操作。撤回控制委托时，活动任务进入人工接管，原有动作受同一个交接屏障约束。可用 `admin.list` 列举配对项，`admin.revokeClient` 注销整个令牌。项目管理者可对已经结束的工作区调用 `admin.clearHistory`，传入 `workspaceId`，清理回执、事件和历史权限关系。默认保留期为七天；本地诊断可用 `listEvents` 按游标导出，无需把页面正文、凭据或截图写入诊断文件。
+Agent 控制期间从获准站点发起的下载会自动交付给任务，有读取权限的客户端可以读取输出。扩展支持一次选择多个文件或文件夹，供本任务在指定站点复用，随时可在面板撤销。
+
+`read` 允许查询、观察和在 Agent 控制期间截图，`control` 允许操作。撤回控制委托时，活动任务进入人工接管，原有动作受同一个交接屏障约束。可用 `admin.list` 列举配对项，`admin.revokeClient` 注销整个令牌。项目管理者可对已经结束的工作区调用 `admin.clearHistory`，传入 `workspaceId`，清理回执、事件和历史权限关系。默认保留期为七天；本地诊断可用 `listEvents` 按游标导出，无需把页面正文、凭据或截图写入诊断文件。
 
 跨站样式、图片、字体和媒体可通过 `resourceOrigins` 声明。受信面板也可按实际阻断的来源和类型临时放行，仅在该任务有效。第三方导航需要单独授权，首次授权后重新执行对应打开页面/加载操作。更多调用示例见 [Agent 技能](skills/open-browser/SKILL.md) 和 [API 类型](Docs/open-browser-api.d.ts)。
 

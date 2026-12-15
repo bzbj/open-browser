@@ -91,13 +91,11 @@ function workspaceActivity(ws, includeCredentialRequest = false) {
   const request = ws.credentialRequests.values().next().value;
   const recent = operationView(ws.recent);
   let phase = 'idle';
-  const needsVisualPermission = recent?.error === 'pixel_permission_required';
   if (ws.securityChallenge) phase = 'needs_human_verification';
   else if (current) phase = current.state;
-  else if (needsVisualPermission) phase = 'needs_visual_permission';
   else if (request) phase = 'needs_credential';
   else if (recent && recent.error !== 'credential_required') phase = recent.state;
-  return { phase, queued: queued.length, needsCredential: !!request, needsVisualPermission,
+  return { phase, queued: queued.length, needsCredential: !!request,
       needsHumanVerification: !!ws.securityChallenge,
       ...(ws.securityChallenge && { securityChallenge: { ...ws.securityChallenge } }), current, recent,
       running: running.map(job => ({ ...operationView(job), ...(ws.pages.has(job.pageId) && {pageId:job.pageId}) })),
