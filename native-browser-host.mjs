@@ -137,6 +137,7 @@ async function startBrowser({ executablePath, userDataDir, headless = true, args
     };
     return {
       process: child,
+      headless,
       profile,
       portFile,
       connection,

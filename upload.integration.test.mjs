@@ -34,6 +34,9 @@ test('file grants bind exact bytes to their workspace, document and origin', asy
       let gb;
       try {
         await panel.goto('chrome-extension://ehmdmliolflappfnmopemgojhbiilmpl/popup.html');
+        await panel.waitForFunction(ids => ids.every(id =>
+          Array.from(document.querySelector('#workspaces').options).some(option => option.value === id)),
+          [a.page.workspaceId,b.page.workspaceId]);
         await panel.locator('#workspaces').selectOption(b.page.workspaceId);
         await panel.waitForFunction(expected=>document.querySelector('#pages').value===expected,b.page.pageId);
         await panel.locator('#uploads > summary').click();

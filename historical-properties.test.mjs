@@ -35,9 +35,10 @@ test('profile normalization is idempotent and preserves unrelated preferences', 
   await mkdir(path.join(dir,'Default'));
   const file=path.join(dir,'Default','Preferences');
   for (const show_tab_groups of [undefined,false,true]) for (const sentinel of [null,0,'工作区',{x:[1,2]}]) {
-    const marker = {sentinel,bookmark_bar:{show_tab_groups,other:sentinel}};
+    const marker = {sentinel,bookmark_bar:{show_tab_groups,other:sentinel},ack_existing_ntp_extensions:show_tab_groups};
     await writeFile(file,JSON.stringify(marker));
     marker.bookmark_bar.show_tab_groups=false;
+    marker.ack_existing_ntp_extensions ??= true;
     for(let i=0;i<2;i++) {
       await preparePersistentProfile(dir);
       assert.deepEqual(JSON.parse(await readFile(file)),marker);

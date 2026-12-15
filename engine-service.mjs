@@ -591,6 +591,16 @@ export class BrowserService {
         const { browserContextIds } = await protocol.send('Target.getBrowserContexts');
         const added = browserContextIds.filter(id => !before.has(id));
         if (added.length !== 1) fail('workspace_context_ambiguous');
+        // On Linux the first tab in a new window is selected even when
+        // background is requested. A trusted mouse press then activates that
+        // window. Keep a neutral first tab in isolated headed contexts only.
+        // Create it before workspace registration so it is never an agent page.
+        if (process.platform === 'linux' && this.browser.host?.headless === false) {
+          const {targetId} = await protocol.send('Target.createTarget', {
+            url:'about:blank', browserContextId:added[0], background:true, focus:false,
+          });
+          await context.resolveCreatedPage(targetId, 'about:blank');
+        }
         return { context, browserContextId: added[0] };
       } catch (error) {
         await context.close().catch(() => {});

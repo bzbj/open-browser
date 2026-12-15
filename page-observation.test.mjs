@@ -103,6 +103,8 @@ test('workspace observation and scoped network permissions in Chromium', async t
     const other = await call('createWorkspace', { name: '测试任务', allowedOrigins: [root], resourceOrigins: [assets]});
     const seen = requests.length;
     await call('openPage', {workspaceId: other.workspaceId, url: root});
+    // openPage resolves on commit. The parser may not have requested CSS yet.
+    for (let i = 0; i < 100 && !requests.slice(seen).includes('/style.css'); i++) await delay(20);
     assert.ok(requests.slice(seen).includes('/style.css'));
   });
   await t.test('select exposes option choices and returns a fresh full observation', async () => {

@@ -157,12 +157,16 @@ test('two visible background workspaces leave the foreground editor focused', {
     });
     const observation = await observe();
     const ref = role => observation.elements.find(el => el.role === role).ref;
-    await call('act', { ...page, operationId: 'input', documentId: observation.documentId,
+    let receipt = await call('act', { ...page, operationId: 'input', documentId: observation.documentId,
       controlGeneration: observation.controlGeneration, actions: [
         { kind: 'fill', ref: ref('textbox'), value: 'work-' + marker },
         { kind: 'click', ref: ref('button') },
       ] });
-    // A read in the same workspace is ordered after its preceding input.
+    if (['queued', 'running'].includes(receipt.state)) {
+      receipt = await call('getOperation', { workspaceId, operationId: 'input', waitMs: 10000 });
+    }
+    assert.equal(receipt.state, 'completed', receipt.error);
+    assert.equal(service.workspaces.get(workspaceId).pages.size, 1);
     assert.match((await observe()).text, new RegExp(marker + ':work-' + marker));
   }));
   assert.deepEqual(await state(), initial);
