@@ -132,6 +132,9 @@ async function startBrowser({ executablePath, userDataDir, headless = true, args
       if (closed) return;
       closed = true;
       await connection.send('Browser.close').catch(() => {});
+      // The protocol reply precedes profile and NetLog flushes. Give our own
+      // process time to exit before cleanup escalates to a termination signal.
+      if (childClosed) await Promise.race([childClosed, delay(3000, undefined, {ref:false})]);
       await cleanup();
       if (!ownedProfile) await rm(portFile, {force:true}).catch(() => {});
     };

@@ -16,8 +16,14 @@ test('only translated Intel launches get the cold-start allowance and explicit b
   }
 });
 
-test('native browser host starts Chromium and owns target lifecycle through CDP', async () => {
-  const host = await launchNativeBrowser({headless:true});
+test('native browser host starts Chromium, owns targets and flushes NetLog on close', async t => {
+  const {mkdtemp, readFile, rm} = await import('node:fs/promises');
+  const {tmpdir} = await import('node:os');
+  const {join} = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'ob-flush-'));
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  const log = join(dir, 'netlog.json');
+  const host = await launchNativeBrowser({headless:true, args:['--log-net-log=' + log]});
   try {
     if (process.platform === 'darwin') {
       const command = execFileSync('ps', ['-p', String(host.process.pid), '-o', 'command='], {encoding:'utf8'});
@@ -35,6 +41,7 @@ test('native browser host starts Chromium and owns target lifecycle through CDP'
     await host.close();
   }
   assert.equal(host.closed, true);
+  assert.ok(JSON.parse(await readFile(log, 'utf8')).events.length > 0);
 });
 
 test('newPage waits for the first navigation listeners even when the target was indexed early', async () => {
