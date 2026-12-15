@@ -282,7 +282,29 @@ export class NativePopupBridge {
       const binding=${JSON.stringify(this.binding)}, nativeOpen=window.open, nativeTimeout=window.setTimeout;
       let armed, current, released = false;
       const request=(...args)=>globalThis[binding]?.(JSON.stringify(args));
-      const onClick=event=>{if(!event.isTrusted||!armed)return;const token=armed;armed=undefined;current=token;request(token,'');nativeTimeout.call(window,()=>{if(current===token)current=undefined},0)};
+      const onClick = event => {
+        if (!event.isTrusted || !armed) return;
+        const token = armed;
+        armed = undefined;
+        current = token;
+        request(token,'');
+        const path = event.composedPath();
+        const link = path.find(node => node instanceof HTMLAnchorElement);
+        // Run after the site's handlers, including delegated click handlers.
+        // stopPropagation still allows listeners on the current node.
+        const finish = e => {
+          if (e !== event || (e.currentTarget !== window && !e.cancelBubble)) return;
+          if (released || e.defaultPrevented || link.target.toLowerCase() !== '_blank' ||
+              !link.hasAttribute('href') || link.hasAttribute('download')) return;
+          e.preventDefault();
+          if (link.isConnected) request(token, link.href);
+        };
+        if (link) for (const node of path) node.addEventListener('click', finish);
+        nativeTimeout.call(window, () => {
+          if (link) for (const node of path) node.removeEventListener('click', finish);
+          if (current === token) current = undefined;
+        }, 0);
+      };
       window.addEventListener('click',onClick,true);
       const managedOpen=(url,target='_blank')=>{if(released||!current||!url||['_self','_top','_parent'].includes(String(target).toLowerCase()))return null;try{request(current,new URL(String(url),document.baseURI).href)}catch{}return null};
       const managedTimeout = (callback, ms, ...args) => {

@@ -315,3 +315,17 @@ test('a tab losing focus during key preparation falls back before dispatch', asy
   target.finish = async () => false;
   await assert.rejects(page.press(7, 'Enter', target), {code:'target_not_actionable'});
 });
+
+test('a cancelled drag releases the button and stops sending moves', async () => {
+  const transport = new FakeTransport();
+  const page = await createNativeTargetManager(transport).attach('page-1');
+  const controller = new AbortController();
+  const send = transport.send.bind(transport);
+  transport.send = async (method, params, session) => {
+    if (method === 'Input.dispatchMouseEvent' && params.buttons === 1) controller.abort();
+    return send(method, params, session);
+  };
+  await assert.rejects(page.drag(7, 8, {signal:controller.signal}), {name:'AbortError'});
+  assert.deepEqual(transport.calls.filter(c=>c.method.startsWith('Emulation.') || c.method.startsWith('Input.'))
+    .map(c=>c.params.type ?? c.params.enabled), [true,'mouseMoved','mousePressed','mouseMoved','mouseReleased',false]);
+});

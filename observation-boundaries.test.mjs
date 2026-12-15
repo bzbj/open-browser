@@ -27,7 +27,7 @@ async function setup(t,origin,allowedOrigins=[origin]) {
     const params={...handle,controlGeneration:view.controlGeneration,documentId:view.documentId,operationId,actions:[action]};
     await call('act',params,actor);await ws.tail;return call('getOperation',params,actor);
   };
-  return {workspaceId,call,ws,handle,page,act,observe};
+  return {workspaceId,call,ws,handle,page,act,observe,store:engine.store};
 }
 
 test('canvas revisions track actual content when a site omits or reuses its version', async t => {
@@ -216,4 +216,112 @@ test('observeAndAct compares the requested cursor page even when a second observ
   assert.deepEqual(result.observation.elements.map(item => item.name), ['Beta']);
   assert.equal(result.receipt.state, 'completed');
   assert.deepEqual(result.receipt.delta, {textChanged:false, added:[], removed:[]});
+});
+
+test('setChecked activates once per change and never reports a cancelled click as success', async t => {
+  const origin = await site(t, () => `<label><input type="checkbox">Notify</label>
+    <button role="switch" aria-checked="false" onclick="this.setAttribute('aria-checked','true')">Switch</button>
+    <input type="radio" aria-label="Choice">
+    <input type="checkbox" aria-label="Mixed" id="mixed">
+    <input type="checkbox" aria-label="Disabled" id="disabled">
+    <input type="checkbox" aria-label="Veto" onclick="event.preventDefault()">
+    <script>
+      document.querySelector('#mixed').indeterminate = true;
+      window.events = [];
+      for (const type of ['click','input','change'])
+        document.querySelector('input').addEventListener(type, e => events.push([type, e.isTrusted]));
+    </script>`);
+  const {page, observe, act} = await setup(t, origin);
+  const set = async (name, checked) => {
+    const view = await observe();
+    const ref = view.elements.find(el => el.name === name).ref;
+    return act(view, {kind:'setChecked', ref, checked});
+  };
+  for (const checked of [true, true, false, false]) {
+    assert.equal((await set('Notify', checked)).state, 'completed');
+    assert.equal(await page.evaluate(() => document.querySelector('input').checked), checked);
+  }
+  const cycle = [['click',true], ['input',true], ['change',true]];
+  assert.deepEqual(await page.evaluate(() => window.events), [...cycle, ...cycle]);
+  assert.equal((await set('Switch', true)).state, 'completed');
+  assert.equal(await page.evaluate(() => document.querySelector('button').getAttribute('aria-checked')), 'true');
+  for (const checked of [true, false]) {
+    assert.equal((await set('Choice', checked)).state, 'completed');
+    assert.equal(await page.evaluate(() => document.querySelector('input[type=radio]').checked), checked);
+  }
+  assert.equal((await set('Mixed', false)).state, 'completed');
+  assert.equal((await observe()).elements.find(el => el.name === 'Mixed').checked, false);
+  const beforeDisable = await observe();
+  const ref = beforeDisable.elements.find(el => el.name === 'Disabled').ref;
+  await page.evaluate(() => { document.querySelector('#disabled').disabled = true; });
+  assert.equal((await act(beforeDisable, {kind:'setChecked', ref, checked:true})).error, 'target_not_actionable');
+  assert.equal(await page.evaluate(() => document.querySelector(':disabled').checked), false);
+  assert.equal((await set('Veto', true)).state, 'outcome_unknown');
+});
+
+test('navigation waits persist the commit type and cannot reuse a previous commit', async t => {
+  const origin = await site(t, () => `<button onclick="history.pushState({},'', '/spa')">Route</button>
+    <button onclick="location.assign('/next')">Navigate</button>`);
+  const {call, ws, handle, observe, store} = await setup(t, origin);
+  const wait = {kind:'wait', navigation:'commit', timeoutMs:1500};
+  for (const [name, expected] of [['Route','same_document'], ['Route','not_committed'], ['Navigate','document_committed']]) {
+    const view = await observe();
+    const actions = [{kind:'click', ref:view.elements.find(el => el.name === name).ref}, wait];
+    if (expected === 'not_committed') actions.push({...wait, timeoutMs:150});
+    const params = {...handle, documentId:view.documentId, controlGeneration:view.controlGeneration, operationId:randomUUID()};
+    await call('act', {...params, actions});
+    await ws.tail;
+    const receipt = await call('getOperation', params);
+    assert.equal(receipt.navigation, expected);
+    assert.equal(receipt.completedSteps, 2);
+    assert.equal(receipt.error, expected === 'not_committed' ? 'wait_timeout' : undefined);
+    assert.equal(store.get(ws.owner, ws.id, params.operationId).receipt.navigation, expected);
+  }
+});
+
+test('managed new tabs respect click cancellation, changed URLs and hidden links', async t => {
+  const requests = [];
+  const origin = await site(t, url => {
+    if (url.startsWith('/child')) requests.push(url);
+    return `<a href="/child-wrong" target="_blank" onclick="event.preventDefault();this.textContent='Stopped'">Cancel</a>
+      <a href="/child-before" target="_blank" onclick="this.href='/child-after'"><span>Change</span></a>
+      <a href="/child-hidden" target="_blank">Hidden</a>`;
+  });
+  const {act, page, observe, ws} = await setup(t, origin);
+  const view = await observe();
+  const click = name => act(view, {kind:'click', ref:view.elements.find(e => e.name === name).ref});
+  assert.equal((await click('Cancel')).state, 'completed');
+  assert.equal(await page.evaluate(() => document.querySelector('a').textContent), 'Stopped');
+  assert.equal(ws.pages.size, 1);
+  ws.singleTab = true;
+  assert.equal((await click('Change')).error, 'single_tab_scope');
+  ws.singleTab = false;
+  await page.evaluate(() => { document.querySelector('a:last-of-type').hidden = true; });
+  assert.equal((await click('Hidden')).error, 'target_not_actionable');
+  const changed = await click('Change');
+  assert.equal(changed.openedPageIds?.length, 1);
+  assert.equal(ws.pages.size, 2);
+  assert.deepEqual(requests, ['/child-after']);
+});
+
+test('actions wait for a busy form and semantic drag crosses intermediate controls', async t => {
+  const origin = await site(t, () => `<form onsubmit="return false">
+    <button type="button" onclick="this.form.ariaBusy='true';setTimeout(()=>this.form.ariaBusy='false',350)">Prepare</button>
+    <button type="button" onclick="this.textContent=this.form.ariaBusy==='false'?'Saved':'Early'">Save</button></form>
+    <button style="position:absolute;top:120px;left:20px">Start</button>
+    <button style="position:absolute;top:120px;left:340px">Finish</button>
+    <script>window.passed=false;window.up=false;
+      document.onpointermove=e=>{if(e.buttons===1 && e.clientX>140 && e.clientX<240) window.passed=true};
+      document.onpointerup=e=>{if(e.target.textContent==='Finish') window.up=true};
+    </script>`);
+  const {call, ws, handle, observe, page, act} = await setup(t, origin);
+  const view = await observe();
+  const ref = name => view.elements.find(el => el.name === name).ref;
+  const params = {...handle, documentId:view.documentId, controlGeneration:view.controlGeneration, operationId:randomUUID()};
+  await call('act', {...params, actions:['Prepare','Save'].map(name=>({kind:'click',ref:ref(name)}))});
+  await ws.tail;
+  assert.equal((await call('getOperation', params)).state, 'completed');
+  assert.equal(await page.evaluate(()=>document.querySelectorAll('button')[1].textContent), 'Saved');
+  assert.equal((await act(view, {kind:'drag',ref:ref('Start'),toRef:ref('Finish')})).state, 'completed');
+  assert.deepEqual(await page.evaluate(()=>[window.passed,window.up]), [true,true]);
 });

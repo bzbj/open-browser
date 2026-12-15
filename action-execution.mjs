@@ -4,13 +4,21 @@ import { observationDelta } from './page-observation.mjs';
 import { rememberBlock } from './network-policy.mjs';
 import { fail, requirePageOrigin, webOrigin } from './workspace-state.mjs';
 
-async function trackNavigation(tab) {
+async function trackNavigation(tab, receipt) {
   const page = tab.nativePage || tab.page?.nativePage;
   if (!page) fail('native_cdp_required');
   await page.enablePageEvents();
   if (!page.mainFrameId) await page.frameTree();
-  const {documents, routes} = page.navigation;
-  return () => page.navigation.documents > documents || page.navigation.routes > routes;
+  let {documents, routes} = page.navigation;
+  return () => {
+    const current = page.navigation;
+    receipt.navigation = current.documents > documents ? 'document_committed'
+      : current.routes > routes ? 'same_document' : 'not_committed';
+    // A second wait in this batch needs a new commit.
+    documents = current.documents;
+    routes = current.routes;
+    return receipt.navigation !== 'not_committed';
+  };
 }
 
 async function agentDispatch(service, tab, work) {
@@ -73,16 +81,10 @@ async function performNativeBasicAction(service, ws, tab, action, op, documentId
         rememberBlock(ws, targetOrigin, 'navigation', 'document', 'origin_denied');
         fail('origin_denied');
       }
-      const lease = {token: randomUUID(), op, generation: controlGeneration, origin,
-        documentId, armDeadline: Date.now() + 7500};
-      beforeDispatch(service, ws, tab, op, documentId, controlGeneration);
-      await service.openPopup(ws, tab, lease, target);
-      op.dispatched = false;
-      op.receipt.completedSteps++;
-      op.receipt.phase = 'verifying';
-      service.store.save(ws.owner, ws.id, op.digest, op.receipt);
-      service.notify(ws);
-      return true;
+      // A user-adopted tab has no managed popup bridge.
+      if (ws.singleTab) fail('single_tab_scope');
+      // Let the page cancel the click or change the destination. The popup
+      // bridge rechecks the resulting URL before opening the managed tab.
     }
   }
   // A native target can be visible while temporarily disabled, for example
@@ -131,7 +133,8 @@ async function performNativeBasicAction(service, ws, tab, action, op, documentId
   }
   beforeDispatch(service, ws, tab, op, documentId, controlGeneration);
   try {
-    await agentDispatch(service, tab, () => adapter.nativeAction(tab, nativeRef, action, {focused:state?.focused}));
+    await agentDispatch(service, tab, () => adapter.nativeAction(tab, nativeRef, action,
+      {focused:state?.focused, signal:op.controller?.signal}));
     if (lease?.opening) await lease.opening;
   } catch (error) {
     if (error?.code === 'target_obscured' && error.obstruction) {
@@ -234,7 +237,7 @@ export async function perform(service, ws, tab, { documentId, controlGeneration,
   if (op.cancel) { receipt.state = 'cancelled'; receipt.phase = 'cancelled'; return; }
   receipt.state = 'running';
   const hasNavigated = actions.some(a=>a.kind==='wait' && a.navigation)
-    ? await trackNavigation(tab) : null;
+    ? await trackNavigation(tab, receipt) : null;
   ws.credentialRequests.delete(tab.id);
   for (const action of actions) {
     ensureBudget(op);

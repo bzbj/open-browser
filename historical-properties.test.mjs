@@ -363,3 +363,26 @@ test('strict documents preserve site CSP and body while downloads and redirects 
     }
   } finally { await release(); }
 });
+
+test('strict Fetch policies release on page close, early close and failed setup', async () => {
+  const connection = new EventEmitter();
+  for (const reason of ['close', 'early', 'failure', 'keep']) {
+    const recordPage = new EventEmitter();
+    const page = {sessionId:reason, async send(method) {
+      if (method !== 'Fetch.enable') return;
+      if (reason === 'early') recordPage.emit('close');
+      if (reason === 'failure') throw new Error('enable failed');
+    }};
+    const install = async () => installNativeNetworkPolicy(connection, page, {recordPage});
+    if (reason === 'failure') await assert.rejects(install(), /enable failed/);
+    else {
+      const release = await install();
+      if (reason === 'close') recordPage.emit('close');
+      if (reason === 'keep') await release();
+      assert.equal(connection.listenerCount('Fetch.requestPaused'), 0, reason);
+      await release();
+    }
+    assert.equal(recordPage.listenerCount('close'), 0, reason);
+    assert.equal(connection.listenerCount('Fetch.requestPaused'), 0, reason);
+  }
+});

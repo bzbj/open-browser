@@ -219,12 +219,16 @@ export function inspectDocument(options = {}) {
       continue;
     }
     const type = el.type || '';
-    let role = el.getAttribute('role') || 'textbox';
-    if (el.matches('a,[role="link"]')) role = 'link';
+    const explicitRole = el.getAttribute('role');
+    let role;
+    // Match Chromium's accessibility role for checkable buttons and inputs.
+    if (['switch','checkbox','radio'].includes(explicitRole)) role = explicitRole;
+    else if (el.matches('a,[role="link"]')) role = 'link';
     else if (el.matches('button,[role="button"],input[type="submit"],input[type="button"]')) role = 'button';
     else if (el.matches('select')) role = 'combobox';
     else if (el.matches('h1,h2,h3,h4,h5,h6,[role="heading"]')) role = 'heading';
     else if (['checkbox', 'radio'].includes(type)) role = type;
+    else role = explicitRole || 'textbox';
     if (locator && role !== locator.role) continue;
     let referenced = '';
     for (const id of (el.getAttribute('aria-labelledby') || '').match(/\S+/g) || []) {

@@ -199,6 +199,9 @@ export interface WorkflowRequest {
 
 export interface OperationReceipt {
   pageId?:string;
+  /** Live verification on this page. The original submission outcome still applies. */
+  needsHumanVerification?:true;
+  nextAction?:'handOff'|'wait_for_agent_control';
   operationId: string;
   state: 'queued' | 'running' | 'completed' | 'cancelled' | 'failed' | 'outcome_unknown';
   /** Durable execution phase for recovery and progress display. */

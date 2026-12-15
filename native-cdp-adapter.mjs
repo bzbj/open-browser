@@ -114,6 +114,8 @@ function nativeTargetState(kind) {
       return false;
     };
     if (!node.isConnected || composedExcluded('[aria-hidden="true" i],[inert],[data-open-browser-private]')) return {code:'stale_ref'};
+    if (!['hover','scroll'].includes(actionKind) && composedExcluded('[aria-busy="true" i]'))
+      return {code:'target_not_actionable'};
     const rect = node.getBoundingClientRect();
     const style = getComputedStyle(node);
     if (!rect.width || !rect.height || style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0)
@@ -150,7 +152,7 @@ function nativeTargetState(kind) {
 
 const passiveResourceTypes = new Set(['Stylesheet', 'Image', 'Font', 'Media', 'stylesheet', 'image', 'font', 'media']);
 
-function nativeNetworkPolicy(connection, page, {origins = new Set(), resourceOrigins = new Set(), recordPage, onBlocked, browserContextId} = {}) {
+async function nativeNetworkPolicy(connection, page, {origins = new Set(), resourceOrigins = new Set(), recordPage, onBlocked, browserContextId} = {}) {
   let released = false;
   const passiveCookieBaselines = new Map();
   const sandbox = "sandbox allow-same-origin allow-scripts allow-forms allow-downloads allow-modals allow-pointer-lock " +
@@ -317,18 +319,30 @@ function nativeNetworkPolicy(connection, page, {origins = new Set(), resourceOri
         return failRequest(params).catch(() => {});
       });
   };
-  connection.on('Fetch.requestPaused', handler);
-  return page.send('Fetch.enable', {patterns: [
-    {urlPattern: '*', requestStage: 'Request'},
-    {urlPattern: '*', requestStage: 'Response'},
-  ]}).then(async () => {
-    await capturePassiveCookies();
-    return async () => {
+  // Closing a target bypasses the explicit release used for a kept tab.
+  // Unsubscribe synchronously, even when the CDP session has already gone.
+  const detach = () => {
     released = true;
     connection.off('Fetch.requestPaused', handler);
+    recordPage?.off?.('close', detach);
+  };
+  connection.on('Fetch.requestPaused', handler);
+  recordPage?.once?.('close', detach);
+  try {
+    await page.send('Fetch.enable', {patterns: [
+      {urlPattern: '*', requestStage: 'Request'},
+      {urlPattern: '*', requestStage: 'Response'},
+    ]});
+    await capturePassiveCookies();
+  } catch (error) {
+    detach();
+    throw error;
+  }
+  return async () => {
+    if (released) return;
+    detach();
     await page.send('Fetch.disable').catch(() => {});
-    };
-  });
+  };
 }
 
 export function installNativeNetworkPolicy(connection, page, options) {
@@ -827,11 +841,11 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
           case 'hover': result = await page.hover(ref); break;
           case 'press': result = await page.press(ref, action.key, keyboardTarget(tab, page, ref), options); break;
           case 'scroll': result = await page.scroll(ref, action.deltaX ?? 0, action.deltaY ?? 0); break;
-          case 'drag': result = await page.drag(ref, action.toRef); break;
+          case 'drag': result = await page.drag(ref, action.toRef, options); break;
           case 'fill':
           case 'fillCredential': result = await page.fill(ref, action.value); break;
           case 'select': result = await page.selectOption(ref, action.value); break;
-          case 'setChecked': result = await page.setChecked(ref, action.checked); break;
+          case 'setChecked': result = await page.setChecked(ref, action.checked, {eventPage}); break;
           default: throw Object.assign(new Error('Unsupported native action'), {code:'invalid_actions'});
         }
         if (navigatePromise && !navigated && !result?.dialog) {

@@ -22,6 +22,8 @@ Use this skill’s `scripts/open-browser` on macOS and Linux, or `scripts/open-b
 
 Pass control refs from the latest observation to `observeAndAct` with a unique `operationId`, the `actions`, `observeAfter:"delta"` and `waitMs:3000`. Read the completed receipt's `outcome.after` first because it is the stable post-action result. Use the legacy `delta` only for compatibility. If it is still queued or running, use the same ID with `getOperation` and a bounded `waitMs` of up to 10000. For `outcome_unknown`, verify the result on the site before retrying. Use a workspace-bound `credentialRef` for passwords. Before reporting completion, call `finishWorkspace` and select the result pages in `keepPageIds`.
 
+Use the visible link's `click` action for page navigation so site handlers can cancel or redirect it. For dependent actions, insert a `wait` for the page's actual readiness signal, such as `{"kind":"wait","text":"Ready"}`, before submitting. Verify the resulting confirmation or saved value. A completed action alone does not prove the site saved a change. If verification appears, pause and hand the page to the user without retrying.
+
 For repeated key presses, use `observeAfter:"full"` with `observeAndAct`. Check the completed receipt’s `observation` for the expected effect and use its refs for the next key. If the observation is missing or its scope changed, observe again before continuing. To replace a regular text field in one step, use `fill` when individual key events are unnecessary.
 
 For a known sequence, use `runWorkflow` with a `press` step followed by an `expect` step for each required page result. A key receipt alone cannot confirm the business outcome.

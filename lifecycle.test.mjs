@@ -88,16 +88,22 @@ test('Google Search verification pauses only managed work and survives unrelated
   assert.deepEqual((await recovery()).map(p=>[p.next,p.nextAction]),[['handOff','handOff']]);
   assert.equal(blocked.pages[0].readyForAgent,false);
   assert.doesNotMatch(JSON.stringify(blocked),/private-search|private-token/);
+  const receipt = {operationId:'submit', state:'outcome_unknown', error:'inspect_before_retry'};
+  ws.operations.set(receipt.operationId, {pageId:tab.id, receipt});
+  const read = () => service.call('getOperation', {...handle,operationId:receipt.operationId}, 'owner');
+  assert.deepEqual(await read(), {...receipt, needsHumanVerification:true, nextAction:'handOff'});
   const other=add(ws,search);
   other.page.commit('https://www.google.com/search?q=another');
   assert.throws(()=>service.requireControl(ws,ws.generation),{code:'human_verification_required'});
   assert.equal((await service.handOff(ws,tab.id,false)).mode,'human');
+  assert.equal((await read()).nextAction, 'wait_for_agent_control');
   assert.equal((await state()).nextAction,'wait_for_agent_control');
   assert.ok((await recovery()).every(p=>p.next==='wait_for_agent_control' && p.nextAction===p.next));
   await assert.rejects(service.returnToAgent(ws),{code:'human_verification_required'});
   assert.equal(ws.mode,'human');
   tab.page.commit(search);
   assert.equal((await service.returnToAgent(ws)).mode,'agent');
+  assert.deepEqual(await read(), receipt);
   assert.equal((await state()).nextAction,'reattachPage');
   assert.ok((await recovery()).every(p=>p.next==='observe' && p.nextAction==='reattachPage'));
   for (const url of ['https://www.google.com.example.test/sorry/index', 'https://example.test/sorry/index',

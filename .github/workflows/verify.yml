@@ -39,6 +39,7 @@ jobs:
         run: |
           xvfb-run -a env OPEN_BROWSER_HEADED_TESTS=1 npm test
           node benchmarks/network-compat.mjs 1
+          node benchmarks/semantic-controls.mjs 1
       - if: runner.os != 'Linux'
         run: node --test --test-concurrency=1 clients.test.mjs control.test.mjs engine-service.test.mjs
       - if: runner.os == 'macOS'

@@ -1035,7 +1035,7 @@ export class BrowserService {
           : await installNativeNetworkPolicy({
             on: (event, handler) => session.on(event, handler), off: (event, handler) => session.off(event, handler),
             send: (method, params) => session.send(method, params),
-          }, session, {origins:ws.origins, resourceOrigins:ws.resourceOrigins, browserContextId: ws.browserContextId});
+          }, session, {recordPage:page, origins:ws.origins, resourceOrigins:ws.resourceOrigins, browserContextId: ws.browserContextId});
       } else if (this.nativeAdapter && page.nativePage) {
         networkRelease = ws.networkMode === 'browser' ? async () => {} : await this.nativeAdapter.installNetworkPolicy({targetId, page}, {origins:ws.origins, resourceOrigins:ws.resourceOrigins, browserContextId: ws.browserContextId,
           onBlocked:(origin, scope, resourceType, reason) => { rememberBlock(ws, origin, scope, resourceType, reason); this.notify(ws); }});
@@ -1430,6 +1430,13 @@ export class BrowserService {
   receiptView(ws, op) {
     const result = { ...op.receipt };
     const tab = ws.pages.get(op.pageId);
+    // A verification redirect may arrive after dispatch or even after the
+    // operation settled. Keep live recovery advice separate from its outcome.
+    if (tab?.verification) {
+      result.needsHumanVerification = true;
+      result.nextAction = managedPageNextAction(ws);
+      return result;
+    }
     const detail = tab?.actionObstruction;
     if (result.error === 'target_obscured' && detail?.operationId === result.operationId && ws.mode === 'agent' &&
         detail.controlGeneration === ws.generation && detail.documentId === tab.documentId &&

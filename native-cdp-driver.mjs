@@ -525,19 +525,40 @@ export class NativeCdpPage extends EventEmitter {
     }`, value);
   }
 
-  async setChecked(backendNodeId, checked) {
+  async setChecked(backendNodeId, checked, options) {
     if (typeof checked !== 'boolean') throw new TypeError('checked must be boolean');
-    return this.#callNode(backendNodeId, `function(nextChecked) {
+    const checkState = desired => this.#callNode(backendNodeId, `function(desired) {
       const node = this.control ?? this;
-      if (!(node instanceof HTMLInputElement) || !['checkbox','radio'].includes(node.type)) throw new Error('Target is not checkable');
-      if (node.checked !== nextChecked) {
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked')?.set;
-        setter?.call(node, nextChecked);
+      if (!node.isConnected || (desired !== undefined && node.matches(':disabled,[aria-disabled="true"]'))) return null;
+      if (node.matches('input[type=checkbox],input[type=radio]')) {
+        // A click would invert an already correct value under the mixed indicator.
+        if (node.indeterminate && node.checked === desired) node.indeterminate = false;
+        return {checked:node.indeterminate ? 'mixed' : node.checked, radio:node.type === 'radio'};
+      }
+      if (!node.matches('[role=checkbox],[role=switch],[role=radio]')) return null;
+      const value = node.getAttribute('aria-checked');
+      return {checked:value === 'mixed' ? 'mixed' : value === 'true'};
+    }`, desired, {userGesture:false});
+    const initial = await checkState(checked);
+    if (!initial) throw Object.assign(new Error('Target is not checkable'), {code:'target_not_actionable'});
+    if (initial.checked === checked) return checked;
+    if (initial.radio && !checked) {
+      // Native radio activation cannot clear a selected radio. Preserve the
+      // explicit clear operation without activating another member of its group.
+      await this.#callNode(backendNodeId, `function() {
+        const node = this.control ?? this;
+        if (!node.checked) return;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked').set.call(node, false);
         node.dispatchEvent(new Event('input', {bubbles:true}));
         node.dispatchEvent(new Event('change', {bubbles:true}));
-      }
-      return node.checked;
-    }`, checked);
+      }`);
+    } else {
+      const result = await this.click(backendNodeId, options);
+      if (result.dialog) throw new Error('Check interrupted by dialog');
+    }
+    // A click handler may veto or roll back the change. Never replay it.
+    if ((await checkState())?.checked !== checked) throw new Error('Checked state was not confirmed');
+    return checked;
   }
 
   async #callNode(backendNodeId, functionDeclaration, value, options = {}) {
@@ -573,15 +594,37 @@ export class NativeCdpPage extends EventEmitter {
     return this.#callNode(backendNodeId, functionDeclaration, undefined, {userGesture: false});
   }
 
-  async drag(sourceNodeId, destinationNodeId) {
+  async drag(sourceNodeId, destinationNodeId, {signal} = {}) {
     await this.send('DOM.scrollIntoViewIfNeeded', {backendNodeId: Number(sourceNodeId)}).catch(() => {});
     await this.send('DOM.scrollIntoViewIfNeeded', {backendNodeId: Number(destinationNodeId)}).catch(() => {});
     const source = await this.#boxFor(sourceNodeId);
     const destination = await this.#boxFor(destinationNodeId);
-    await this.send('Input.dispatchMouseEvent', {type:'mouseMoved', ...source});
-    await this.send('Input.dispatchMouseEvent', {type:'mousePressed', ...source, button:'left', clickCount:1});
-    await this.send('Input.dispatchMouseEvent', {type:'mouseMoved', ...destination, button:'left', buttons:1});
-    await this.send('Input.dispatchMouseEvent', {type:'mouseReleased', ...destination, button:'left', clickCount:1});
+    signal?.throwIfAborted();
+    // Background tabs can buffer each move for seconds. Keep the renderer
+    // responsive for the gesture without activating the window or tab.
+    await this.send('Emulation.setFocusEmulationEnabled', {enabled:true});
+    let point;
+    try {
+      signal?.throwIfAborted();
+      await this.send('Input.dispatchMouseEvent', {type:'mouseMoved', ...source});
+      signal?.throwIfAborted();
+      await this.send('Input.dispatchMouseEvent', {type:'mousePressed', ...source, button:'left', clickCount:1});
+      point = source;
+      // Deliver intermediate pointer events to drop zones along the path.
+      for (let i = 1; i <= 12; i++) {
+        signal?.throwIfAborted();
+        const next = {x:source.x + (destination.x - source.x) * i / 12,
+          y:source.y + (destination.y - source.y) * i / 12};
+        await this.send('Input.dispatchMouseEvent', {type:'mouseMoved', ...next, button:'left', buttons:1});
+        point = next;
+      }
+    } finally {
+      try {
+        if (point) await this.send('Input.dispatchMouseEvent', {type:'mouseReleased', ...point, button:'left', clickCount:1});
+      } finally {
+        await this.send('Emulation.setFocusEmulationEnabled', {enabled:false}).catch(() => {});
+      }
+    }
     return {source, destination, sourceNodeId:Number(sourceNodeId), destinationNodeId:Number(destinationNodeId)};
   }
 

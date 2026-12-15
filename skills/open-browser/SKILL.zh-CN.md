@@ -22,10 +22,12 @@ macOS 和 Linux 使用本 Skill 的 `scripts/open-browser`，Windows 使用 `scr
 
 用最新观察的控件 ref 调用 `observeAndAct`，传唯一 `operationId`、`actions`、`observeAfter:"delta"` 和 `waitMs:3000`。完成时先读取回执的 `outcome.after`，它是稳定的操作后结果。旧版 `delta` 仅用于兼容。回执仍为 queued 或 running 时，用同一个操作号调用 `getOperation` 并传 `waitMs`（最多 10000 毫秒）。`outcome_unknown` 先核对站点结果。密码使用工作区绑定的 `credentialRef`。任务完成前调用 `finishWorkspace`，通过 `keepPageIds` 指定交付页面。
 
+在网页中导航时点击可见链接，让网站处理取消或跳转。若提交依赖前一步的结果，先用 `wait` 等待页面实际出现的就绪提示，例如 `{"kind":"wait","text":"准备就绪"}`。提交后核对成功提示或保存的值。动作完成不代表网站已保存。遇到身份验证时暂停并交给用户，避免重试。
+
 连续按键时，给 `observeAndAct` 传入 `observeAfter:"full"`。从完成回执的 `observation` 核对页面效果，再用其中的 ref 发送下一键。若缺少观察结果或观察范围变化，先重新观察。仅需替换普通文本框内容且无需逐键触发事件时，用一次 `fill` 完成。
 
 已知操作顺序时，可以用 `runWorkflow` 串联 `press` 和 `expect`，逐步检查预期的页面变化。按键回执本身无法确认业务结果。
 
 找不到工作区、授权失效或需要封装 CLI 时，参阅[页面恢复与错误处理](references/recovery.md)。画布、跨框架、上传下载及多账号操作见[操作与授权](references/operations.md)。用 `--schema` 查看本机版本支持的参数。
 
-<!-- source-sha256: de56aa5c423b6561e55d2430a6d23cfaf715f461c9075e32b5ba4e17e0bcf20c -->
+<!-- source-sha256: 4faf9a0984300a85aa1d068b6d05e2c0e0e24fec308e24966cd88a3d9d884825 -->
