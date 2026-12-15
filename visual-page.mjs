@@ -112,7 +112,12 @@ async function capturePixels(session,clip,v) {
   const widthAllowance = Math.max(Math.ceil(ratio), 32 * Math.ceil(ratio));
   if(Math.abs(source.width-width)>widthAllowance || Math.abs(source.height-height)>Math.ceil(ratio))
     fail('visual_geometry_changed');
+  // At native scale the crop is a row copy. Still re-encode the masked pixels below.
   const image=new PNG({width:clip.width,height:clip.height});
+  if (ratio === 1 && clip.x + clip.width <= source.width && clip.y + clip.height <= source.height) {
+    PNG.bitblt(source, image, clip.x, clip.y, clip.width, clip.height, 0, 0);
+    return image;
+  }
   const input=new Uint32Array(source.data.buffer,source.data.byteOffset,source.data.length/4);
   const output=new Uint32Array(image.data.buffer,image.data.byteOffset,image.data.length/4);
   for(let y=0;y<image.height;y++) {
@@ -125,11 +130,14 @@ async function capturePixels(session,clip,v) {
   return image;
 }
 
+const opaqueBlack = Buffer.from([0, 0, 0, 255]);
 function redactImage(png,clip,masks) {
   for(const m of masks) {
     const left=Math.max(0,Math.floor(m.x-clip.x)), right=Math.min(png.width,Math.ceil(m.x+m.width-clip.x));
     const top=Math.max(0,Math.floor(m.y-clip.y)), bottom=Math.min(png.height,Math.ceil(m.y+m.height-clip.y));
-    for(let y=top;y<bottom;y++) for(let x=left;x<right;x++) png.data.writeUInt32BE(0x000000ff,(y*png.width+x)*4);
+    if (left >= right) continue;
+    for (let y=top; y<bottom; y++)
+      png.data.fill(opaqueBlack, (y*png.width+left)*4, (y*png.width+right)*4);
   }
   const clean = PNG.sync.write(png);
   if(clean.length>3*1024*1024) fail('visual_frame_too_large');

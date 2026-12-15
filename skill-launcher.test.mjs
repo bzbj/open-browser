@@ -76,6 +76,14 @@ test('Skill retries an undelivered request once and exposes lost replies after s
     assert.equal(starts, 1);
   }
 
+  for (const method of ['captureVisual','prepareUpload','act','finishWorkspace']) {
+    behavior = 'disconnect';
+    calls.length = 0;
+    const reply = await call([method], {workspaceId:'w',pageId:'p'});
+    assert.equal(JSON.parse(reply.stderr).error.code, 'RESPONSE_LOST');
+    assert.deepEqual(calls, [method]);
+  }
+
   behavior = 'disconnect';
   calls.length = 0;
   assert.equal((await call(['--json', 'listWorkspaces'], {})).code, 0);

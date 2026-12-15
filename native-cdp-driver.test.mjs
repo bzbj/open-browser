@@ -329,3 +329,26 @@ test('a cancelled drag releases the button and stops sending moves', async () =>
   assert.deepEqual(transport.calls.filter(c=>c.method.startsWith('Emulation.') || c.method.startsWith('Input.'))
     .map(c=>c.params.type ?? c.params.enabled), [true,'mouseMoved','mousePressed','mouseMoved','mouseReleased',false]);
 });
+
+test('only a missing isolated context can retry, once, with the original frame and options', async () => {
+  const page = await createNativeTargetManager(new FakeTransport()).attach('page-1');
+  const calls = [];
+  let worlds = 0;
+  page.send = async (method, params) => {
+    if (method === 'Page.createIsolatedWorld') {
+      assert.equal(params.frameId, 'child');
+      return {executionContextId: ++worlds};
+    }
+    assert.equal(method, 'Runtime.evaluate');
+    calls.push(params);
+    if (calls.length === 2) return {result:{value:42}};
+    if (calls.length === 3) return {exceptionDetails:{text:'Cannot find context in user script'}};
+    throw new Error('Execution context was destroyed');
+  };
+  const options = {userGesture:true, awaitPromise:true, returnByValue:false};
+  const evaluate = () => page.evaluateIsolatedInFrame('child', 'run()', options);
+  assert.equal(await evaluate(), 42);
+  await assert.rejects(evaluate(), {code:'evaluation_failed'});
+  await assert.rejects(evaluate(), /Execution context was destroyed/);
+  assert.deepEqual(calls, [1,2,2,3,4].map(contextId => ({expression:'run()', contextId, ...options})));
+});

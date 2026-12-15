@@ -1,23 +1,13 @@
 #!/usr/bin/env node
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const defaultWaitMs = 10_000;
-const retryDelayMs = 150;
-
-function parseErrorCode(stderr) {
-  try {
-    const response = JSON.parse(stderr.trim());
-    return response?.error?.code;
-  } catch {
-    return undefined;
-  }
-}
+const load = (root, file) => import(pathToFileURL(path.join(root, file)).href);
 
 async function isFile(file) {
   return stat(file).then(entry => entry.isFile(), () => false);
@@ -29,26 +19,9 @@ async function detached(command, args, options = {}) {
   child.unref();
 }
 
-async function wakeExisting(root) {
-  try {
-    const { pidPath, socketPath } = await import(pathToFileURL(path.join(root, 'paths.mjs')).href);
-    const pid = Number((await readFile(pidPath, 'utf8')).trim());
-    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-    process.kill(pid, 0);
-    const active = await new Promise(resolve => {
-      const probe = net.connect(socketPath);
-      probe.setTimeout(1000, () => { probe.destroy(); resolve(false); });
-      probe.once('connect', () => { probe.destroy(); resolve(true); });
-      probe.once('error', () => resolve(false));
-    });
-    if (!active) return false;
-    process.kill(pid, 'SIGUSR2');
-    return true;
-  } catch { return false; }
-}
-
 async function startLocalBrowser(root) {
-  if (await wakeExisting(root)) return;
+  const {wakeExisting} = await load(root, 'paths.mjs');
+  if (await wakeExisting()) return;
   // Production Skill launches always use the direct CDP lifecycle.
   const browserEnv = {
     ...process.env,
@@ -65,9 +38,7 @@ async function startLocalBrowser(root) {
   }
 
   const portableRoot = path.resolve(root, '..');
-  const portableLauncher = process.platform === 'win32'
-    ? path.join(portableRoot, 'open-browser.cmd')
-    : path.join(portableRoot, 'open-browser');
+  const portableLauncher = path.join(portableRoot, process.platform === 'win32' ? 'open-browser.cmd' : 'open-browser');
   if (await isFile(portableLauncher)) {
     if (process.platform === 'win32') {
       return detached(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${portableLauncher}"`], { cwd: portableRoot, env: browserEnv });
@@ -94,29 +65,29 @@ function waitLimit() {
 
 // Only readiness is polled. One SDK client and one deadline cover every probe.
 async function ensureService(root, start = startLocalBrowser, initialError) {
-  const { OpenBrowserClient, OpenBrowserError } = await import(pathToFileURL(path.join(root, 'sdk.mjs')).href);
+  const { OpenBrowserClient, OpenBrowserError } = await load(root, 'sdk.mjs');
   const api = new OpenBrowserClient();
   const signal = AbortSignal.timeout(waitLimit());
-  let error = initialError;
-  let launched = false;
+  // A lost read can recover immediately. Back off only if the readiness probe itself fails.
+  let launched = initialError?.code === 'SERVICE_UNAVAILABLE';
+  let pause = 20;
   try {
+    if (launched) await start(root);
     for (;;) {
-      if (error) {
+      try {
+        await api.capabilities({ signal });
+        return;
+      } catch (error) {
+        signal.throwIfAborted();
         if (process.env.OPEN_BROWSER_AUTOSTART === '0' ||
             !['SERVICE_UNAVAILABLE', 'not_ready', 'RESPONSE_LOST'].includes(error.code)) throw error;
         if (error.code === 'SERVICE_UNAVAILABLE' && !launched) {
           await start(root);
           launched = true;
         } else {
-          await delay(retryDelayMs, undefined, { signal });
+          await delay(pause, undefined, {signal});
+          pause = Math.min(150, pause * 2);
         }
-      }
-      try {
-        await api.capabilities({ signal });
-        return;
-      } catch (cause) {
-        signal.throwIfAborted();
-        error = cause;
       }
     }
   } catch (cause) {
@@ -131,17 +102,18 @@ async function ensureService(root, start = startLocalBrowser, initialError) {
 }
 
 export async function invoke({ root, args, input = process.stdin, start = startLocalBrowser }) {
-  const { runCli, readParams } = await import(pathToFileURL(path.join(root, 'cli.mjs')).href);
+  const { runCli, readParams } = await load(root, 'cli.mjs');
   let params;
   // Parse stdin once. A permitted retry receives the original parameters.
   const run = () => runCli(args, () => params ??= readParams(input));
   const first = await run();
-  if (first.code === 0) return first;
-  const errorCode = parseErrorCode(args[0] === '--json' ? first.stdout : first.stderr);
-  if (process.env.OPEN_BROWSER_AUTOSTART === '0') return first;
+  if (!first.code || process.env.OPEN_BROWSER_AUTOSTART === '0') return first;
+  let errorCode;
+  try { errorCode = JSON.parse(args[0] === '--json' ? first.stdout : first.stderr)?.error?.code; }
+  catch { return first; }
   if (errorCode === 'RESPONSE_LOST') {
     const method = args[0] === '--json' ? args[1] : args[0];
-    const { readCapabilities } = await import(pathToFileURL(path.join(root, 'capability-matrix.mjs')).href);
+    const { readCapabilities } = await load(root, 'capability-matrix.mjs');
     // Capturing a frame issues a new one-time ticket. Retry only repeatable reads.
     if (method === 'captureVisual' || !(readCapabilities.includes(method) ||
         ['capabilities', 'listWorkspaces', 'listUploads', 'canvasSnapshot', 'admin.list', 'admin.scheduler'].includes(method))) return first;

@@ -28,6 +28,14 @@ function cdpError(method, error) {
   });
 }
 
+function evaluationValue(result) {
+  if (result.exceptionDetails) {
+    const description = result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Evaluation failed';
+    throw Object.assign(new Error(description), {code: 'evaluation_failed', details: result.exceptionDetails});
+  }
+  return result.result?.value;
+}
+
 function valueOfAxField(field) {
   if (field && typeof field === 'object' && 'value' in field) return field.value;
   return field;
@@ -178,11 +186,7 @@ export class NativeCdpPage extends EventEmitter {
     const result = await this.send('Runtime.evaluate', {
       expression, awaitPromise, returnByValue, userGesture, ...(uniqueContextId && {uniqueContextId}),
     }, timeoutMs === undefined ? undefined : {timeoutMs});
-    if (result.exceptionDetails) {
-      const description = result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Evaluation failed';
-      throw Object.assign(new Error(description), {code: 'evaluation_failed', details: result.exceptionDetails});
-    }
-    return result.result?.value;
+    return evaluationValue(result);
   }
 
   async evaluateIsolated(expression, options = {}) {
@@ -202,59 +206,34 @@ export class NativeCdpPage extends EventEmitter {
       frameId = (await this.frameTree())?.frame?.id;
     }
     if (!frameId) throw Object.assign(new Error('Frame is unavailable'), {code: 'target_unavailable'});
-    const contextKey = frameId;
-    const context = this.frameContexts.get(contextKey) || await this.send('Page.createIsolatedWorld', {
-      frameId, worldName: 'open-browser-native-driver-' + frameId, grantUniveralAccess: false,
-    }).then(world => world.executionContextId);
-    this.frameContexts.set(contextKey, context);
-    let result;
-    try {
-      result = await this.send('Runtime.evaluate', {
-        expression, contextId: context,
-        awaitPromise: options.awaitPromise ?? false,
-        returnByValue: options.returnByValue ?? true,
-        userGesture: options.userGesture ?? false,
-      });
-    } catch (error) {
-      // Renderer replacement invalidates executionContextId without always
-      // emitting a frame event before the next command. Recreate it once on
-      // the next call so recovery does not depend on a stale frame object.
-      if (/context with specified id|execution context was destroyed|cannot find context/i.test(String(error?.message))) {
-        this.frameContexts.delete(contextKey);
-        const retry = await this.#evaluateIsolatedFresh(expression, options, frameId);
-        return retry;
+    // A renderer swap may invalidate the isolated context before its frame event.
+    // Only retry a missing context, never an exception raised by the expression.
+    let contextId = this.frameContexts.get(frameId);
+    for (let attempt = 0; ; attempt++) {
+      if (!contextId) {
+        const world = await this.send('Page.createIsolatedWorld', {
+          frameId, worldName: 'open-browser-native-driver-' + (attempt ? Date.now() : frameId),
+          grantUniveralAccess: false,
+        });
+        contextId = world.executionContextId;
+        this.frameContexts.set(frameId, contextId);
       }
-      throw error;
+      let result;
+      try {
+        result = await this.send('Runtime.evaluate', {
+          expression, contextId, awaitPromise: options.awaitPromise ?? false,
+          returnByValue: options.returnByValue ?? true, userGesture: options.userGesture ?? false,
+        });
+      } catch (error) {
+        if (attempt || !/context with specified id|execution context was destroyed|cannot find context/i.test(String(error?.message)))
+          throw error;
+        this.frameContexts.delete(frameId);
+        contextId = undefined;
+        continue;
+      }
+      if (result.exceptionDetails) this.frameContexts.delete(frameId);
+      return evaluationValue(result);
     }
-    if (result.exceptionDetails) {
-      this.frameContexts.delete(contextKey);
-      const description = result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Evaluation failed';
-      throw Object.assign(new Error(description), {code: 'evaluation_failed', details: result.exceptionDetails});
-    }
-    return result.result?.value;
-  }
-
-  async #evaluateIsolatedFresh(expression, options = {}, frameId = undefined) {
-    if (!frameId) {
-      frameId = (await this.frameTree())?.frame?.id;
-    }
-    if (!frameId) throw Object.assign(new Error('Frame is unavailable'), {code:'target_unavailable'});
-    const world = await this.send('Page.createIsolatedWorld', {
-      frameId, worldName: 'open-browser-native-driver-' + Date.now(), grantUniveralAccess: false,
-    });
-    this.frameContexts.set(frameId, world.executionContextId);
-    const result = await this.send('Runtime.evaluate', {
-      expression, contextId: world.executionContextId,
-      awaitPromise: options.awaitPromise ?? false,
-      returnByValue: options.returnByValue ?? true,
-      userGesture: options.userGesture ?? false,
-    });
-    if (result.exceptionDetails) {
-      this.frameContexts.delete(frameId);
-      const description = result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Evaluation failed';
-      throw Object.assign(new Error(description), {code:'evaluation_failed', details:result.exceptionDetails});
-    }
-    return result.result?.value;
   }
 
   invalidateExecutionContext() {

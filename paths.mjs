@@ -17,3 +17,22 @@ export function pathsForProfile(id) {
 export { buildProfile };
 export const {stateDir, socketPath, tokenPath, pidPath} = pathsForProfile(profileId);
 export const adminTokenPath = path.join(stateDir, 'open-browser-admin.token');
+
+export async function wakeExisting(timeoutMs = 1000) {
+  try {
+    const {readFile} = await import('node:fs/promises');
+    const {connect} = await import('node:net');
+    const pid = Number((await readFile(pidPath, 'utf8')).trim());
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+    process.kill(pid, 0);
+    const active = await new Promise(resolve => {
+      const probe = connect(socketPath);
+      probe.setTimeout(timeoutMs, () => { probe.destroy(); resolve(false); });
+      probe.once('connect', () => { probe.destroy(); resolve(true); });
+      probe.once('error', () => resolve(false));
+    });
+    if (!active) return false;
+    process.kill(pid, 'SIGUSR2');
+    return true;
+  } catch { return false; }
+}

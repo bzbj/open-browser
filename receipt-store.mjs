@@ -1,5 +1,6 @@
 // The service owns its local socket exclusively before opening this journal.
 import {EventEmitter} from 'node:events';
+import { observationStateKeys } from './page-observation.mjs';
 import { operationDiagnostic } from './diagnostics.mjs';
 import { chmodSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -8,8 +9,6 @@ const retentionMs = 7 * 24 * 3600_000;
 const navigationStates = new Set(['not_committed', 'document_committed', 'same_document']);
 const fillOutcomes = new Set(['exact', 'equivalent', 'transformed', 'appended', 'unchanged']);
 
-const outcomeStateKeys = ['checked', 'pressed', 'expanded', 'selected', 'valueNow', 'valueMin', 'valueMax',
-  'level', 'positionInSet', 'setSize', 'orientation'];
 const boundedText = value => typeof value === 'string' ? value.slice(0, 512) : undefined;
 function outcomeElement(value) {
   if (!value || typeof value !== 'object') return null;
@@ -18,7 +17,7 @@ function outcomeElement(value) {
     const text = boundedText(value[key]);
     if (text !== undefined) result[key] = text;
   }
-  for (const key of outcomeStateKeys) if (value[key] !== undefined &&
+  for (const key of observationStateKeys) if (value[key] !== undefined &&
       (typeof value[key] === 'boolean' || value[key] === 'string' || Number.isFinite(value[key]))) result[key] = value[key];
   return Object.keys(result).length ? result : null;
 }
@@ -64,6 +63,62 @@ export function durableReceipt(receipt) {
     ...(keptPageIds && {keptPageIds: [...keptPageIds]}), ...(closedPageIds && {closedPageIds: [...closedPageIds]}) };
 }
 
+function invalidPage() {
+  throw Object.assign(new Error('invalid_params'), {code:'invalid_params'});
+}
+
+function validatePage(workspace, after, limit) {
+  if (typeof workspace !== 'string' || !Number.isSafeInteger(after) || after < 0 ||
+      !Number.isInteger(limit) || limit < 1 || limit > 100) invalidPage();
+}
+
+function readPage(statement, key, owner, workspace, after, limit) {
+  const rows = statement.all(owner, workspace, after, Date.now(), limit + 1);
+  if (rows.length <= limit) return {rows, nextCursor:null};
+  rows.pop();
+  return {rows, nextCursor:rows.at(-1)[key]};
+}
+
+function collect(statement, key, owner, workspace, after, limit, maxItems, project) {
+  const items = [];
+  let nextCursor = after;
+  while (nextCursor !== null && items.length < maxItems) {
+    const page = readPage(statement, key, owner, workspace, nextCursor, Math.min(limit, maxItems - items.length));
+    for (const row of page.rows) items.push(project(row));
+    nextCursor = page.nextCursor;
+  }
+  return {items, nextCursor};
+}
+
+function eventView(row) {
+  return Object.fromEntries(Object.entries(row).filter(([,value]) => value !== null));
+}
+
+function exportOperation(row) {
+  const receipt = JSON.parse(row.data);
+  const {operationId, pageId, state, phase, totalSteps, stepKind,
+    completedSteps, error, fillOutcome, navigation, keptPageIds,
+    closedPageIds, outcome} = receipt;
+  const safeError = typeof error === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(error) ? error : undefined;
+  const after = outcome?.after;
+  const outcomeSummary = after && typeof after === 'object' ? {
+    ...(typeof after.documentId === 'string' && {documentId: after.documentId.slice(0, 180)}),
+    ...(typeof after.verifiedAt === 'string' && {verifiedAt: after.verifiedAt.slice(0, 64)}),
+    ...(typeof after.textChanged === 'boolean' && {textChanged: after.textChanged}),
+    ...(Array.isArray(after.changed) && {changed: after.changed.slice(0, 64)}),
+    ...(Array.isArray(after.added) && {added: after.added.slice(0, 64)}),
+    ...(Array.isArray(after.removed) && {removed: after.removed.slice(0, 64)}),
+  } : undefined;
+  return {operationId, ...(pageId && {pageId}), state,
+    ...(phase && {phase}), ...(totalSteps !== undefined && {totalSteps}),
+    ...(stepKind && {stepKind}), completedSteps, ...(safeError && {error: safeError}),
+    ...(fillOutcomes.has(fillOutcome) && {fillOutcome}),
+    ...(navigationStates.has(navigation) && {navigation}),
+    ...(outcomeSummary && {outcome: {after: outcomeSummary}}),
+    ...(keptPageIds && {keptPageIds: [...keptPageIds]}),
+    ...(closedPageIds && {closedPageIds: [...closedPageIds]})};
+}
+
 export class ReceiptStore {
   constructor(path = ':memory:', actor = () => undefined) {
     this.actor = actor;
@@ -89,19 +144,24 @@ export class ReceiptStore {
         operationId TEXT, completedSteps INTEGER, expires INTEGER, actorId TEXT, pixelWidth INTEGER, pixelHeight INTEGER);
       CREATE INDEX IF NOT EXISTS event_feed ON events(owner,workspace,sequence);
       CREATE INDEX IF NOT EXISTS event_expiry ON events(expires);`);
-    if (!this.db.prepare('PRAGMA table_info(recovery_objects)').all().some(field => field.name === 'disposition'))
-      this.db.exec('ALTER TABLE recovery_objects ADD COLUMN disposition TEXT');
-    if (!this.db.prepare('PRAGMA table_info(recovery_objects)').all().some(field => field.name === 'origin'))
-      this.db.exec('ALTER TABLE recovery_objects ADD COLUMN origin TEXT');
+    const migrate = (table, fields) => {
+      const existing = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name));
+      for (const [name,type] of Object.entries(fields))
+        if (!existing.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+    };
+    migrate('recovery_objects', {disposition:'TEXT', origin:'TEXT'});
+    migrate('events', {actorId:'TEXT', pixelWidth:'INTEGER', pixelHeight:'INTEGER', pageId:'TEXT', resourceId:'TEXT'});
     this.sweep = this.db.prepare('DELETE FROM receipts WHERE expires <= ?');
     this.sweepRecovery = this.db.prepare('DELETE FROM recovery_objects WHERE expires<=?');
     this.sweepRecovery.run(Date.now());
     this.sweep.run(Date.now());
     this.sweepEvents = this.db.prepare('DELETE FROM events WHERE expires<=?');
     this.sweepEvents.run(Date.now());
-    const columns = new Set(this.db.prepare('PRAGMA table_info(events)').all().map(field=>field.name));
-    for(const [name,type] of [['actorId','TEXT'],['pixelWidth','INTEGER'],['pixelHeight','INTEGER'],['pageId','TEXT'],['resourceId','TEXT']])
-      if(!columns.has(name)) this.db.exec(`ALTER TABLE events ADD COLUMN ${name} ${type}`);
+    // A dispatch is a small subset of the feed. Diagnose by operation, without scanning unrelated events.
+    this.db.exec("CREATE INDEX IF NOT EXISTS event_dispatch ON events(owner,workspace,operationId,expires) WHERE kind='dispatch'");
+    this.dispatched = this.db.prepare("SELECT 1 FROM events WHERE owner=? AND workspace=? AND operationId=? AND kind='dispatch' AND expires>? LIMIT 1");
+    this.operations = this.db.prepare('SELECT rowid,data FROM receipts WHERE owner=? AND workspace=? AND rowid>? AND expires>? ORDER BY rowid LIMIT ?');
+    this.feed = this.db.prepare('SELECT sequence,kind,state,operationId,completedSteps,actorId,pixelWidth,pixelHeight,pageId,resourceId FROM events WHERE owner=? AND workspace=? AND sequence>? AND expires>? ORDER BY sequence LIMIT ?');
     this.appendEvent = this.db.prepare('INSERT INTO events(owner,workspace,kind,state,operationId,completedSteps,expires,actorId,pixelWidth,pixelHeight,pageId,resourceId) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)');
     this.nextSweep = Date.now() + 60_000;
     this.read = this.db.prepare('SELECT digest,data FROM receipts WHERE owner=? AND workspace=? AND operation=? AND expires>?');
@@ -157,13 +217,9 @@ export class ReceiptStore {
   }
 
   list(owner, workspace, after = 0, limit = 50) {
-    if (typeof workspace !== 'string' || !Number.isSafeInteger(after) || after < 0 ||
-        !Number.isInteger(limit) || limit < 1 || limit > 100)
-      throw Object.assign(new Error('invalid_params'), {code:'invalid_params'});
-    const rows = this.db.prepare('SELECT rowid,data FROM receipts WHERE owner=? AND workspace=? AND rowid>? AND expires>? ORDER BY rowid LIMIT ?')
-      .all(owner, workspace, after, Date.now(), limit + 1);
-    return { operations: rows.slice(0, limit).map(row => JSON.parse(row.data)),
-      nextCursor: rows.length > limit ? rows[limit - 1].rowid : null };
+    validatePage(workspace, after, limit);
+    const {rows, nextCursor} = readPage(this.operations, 'rowid', owner, workspace, after, limit);
+    return {operations:rows.map(row => JSON.parse(row.data)), nextCursor};
   }
 
   // Export only the durable, already-redacted operation fields. The journal
@@ -172,62 +228,13 @@ export class ReceiptStore {
   exportHistory(owner, workspace, {
     operationsAfter = 0, eventsAfter = 0, limit = 100, maxItems = 1000,
   } = {}) {
-    if (typeof workspace !== 'string' ||
-        !Number.isSafeInteger(operationsAfter) || operationsAfter < 0 ||
-        !Number.isSafeInteger(eventsAfter) || eventsAfter < 0 ||
-        !Number.isInteger(limit) || limit < 1 || limit > 100 ||
-        !Number.isInteger(maxItems) || maxItems < 1 || maxItems > 1000)
-      throw Object.assign(new Error('invalid_params'), {code:'invalid_params'});
-
-    const operations = [];
-    let operationCursor = operationsAfter;
-    let operationsDone = false;
-    while (!operationsDone && operations.length < maxItems) {
-      const page = this.list(owner, workspace, operationCursor,
-        Math.min(limit, maxItems - operations.length));
-      for (const receipt of page.operations) {
-        const {operationId, pageId, state, phase, totalSteps, stepKind,
-          completedSteps, error, fillOutcome, navigation, keptPageIds,
-          closedPageIds, outcome} = receipt;
-        const safeError = typeof error === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(error) ? error : undefined;
-        const after = outcome?.after;
-        const outcomeSummary = after && typeof after === 'object' ? {
-          ...(typeof after.documentId === 'string' && {documentId: after.documentId.slice(0, 180)}),
-          ...(typeof after.verifiedAt === 'string' && {verifiedAt: after.verifiedAt.slice(0, 64)}),
-          ...(typeof after.textChanged === 'boolean' && {textChanged: after.textChanged}),
-          ...(Array.isArray(after.changed) && {changed: after.changed.slice(0, 64)}),
-          ...(Array.isArray(after.added) && {added: after.added.slice(0, 64)}),
-          ...(Array.isArray(after.removed) && {removed: after.removed.slice(0, 64)}),
-        } : undefined;
-        operations.push({operationId, ...(pageId && {pageId}), state,
-          ...(phase && {phase}), ...(totalSteps !== undefined && {totalSteps}),
-          ...(stepKind && {stepKind}), completedSteps, ...(safeError && {error: safeError}),
-          ...(fillOutcomes.has(fillOutcome) && {fillOutcome}),
-          ...(navigationStates.has(navigation) && {navigation}),
-          ...(outcomeSummary && {outcome: {after: outcomeSummary}}),
-          ...(keptPageIds && {keptPageIds: [...keptPageIds]}),
-          ...(closedPageIds && {closedPageIds: [...closedPageIds]})});
-      }
-      if (page.nextCursor === null || page.operations.length === 0) operationsDone = true;
-      else operationCursor = page.nextCursor;
-    }
-
-    const events = [];
-    let eventCursor = eventsAfter;
-    let eventsDone = false;
-    while (!eventsDone && events.length < maxItems) {
-      const take = Math.min(limit, maxItems - events.length);
-      const rows = this.db.prepare('SELECT sequence,kind,state,operationId,completedSteps,actorId,pixelWidth,pixelHeight,pageId,resourceId FROM events WHERE owner=? AND workspace=? AND sequence>? AND expires>? ORDER BY sequence LIMIT ?')
-        .all(owner, workspace, eventCursor, Date.now(), take + 1);
-      const page = rows.slice(0, take);
-      events.push(...page.map(row => Object.fromEntries(
-        Object.entries(row).filter(([,value]) => value !== null))));
-      const hasMore = rows.length > take;
-      if (!hasMore || page.length === 0) eventsDone = true;
-      else eventCursor = page.at(-1).sequence;
-    }
-    const nextOperationsCursor = operationsDone ? null : operationCursor;
-    const nextEventsCursor = eventsDone ? null : eventCursor;
+    validatePage(workspace, operationsAfter, limit);
+    validatePage(workspace, eventsAfter, limit);
+    if (!Number.isInteger(maxItems) || maxItems < 1 || maxItems > 1000) invalidPage();
+    const {items:operations, nextCursor:nextOperationsCursor} =
+      collect(this.operations, 'rowid', owner, workspace, operationsAfter, limit, maxItems, exportOperation);
+    const {items:events, nextCursor:nextEventsCursor} =
+      collect(this.feed, 'sequence', owner, workspace, eventsAfter, limit, maxItems, eventView);
     return {operations, events, nextOperationsCursor, nextEventsCursor,
       truncated: nextOperationsCursor !== null || nextEventsCursor !== null};
   }
@@ -273,13 +280,9 @@ export class ReceiptStore {
   }
 
   events(owner, workspace, after = 0, limit = 50) {
-    if (typeof workspace !== 'string' || !Number.isSafeInteger(after) || after < 0 ||
-        !Number.isInteger(limit) || limit < 1 || limit > 100)
-      throw Object.assign(new Error('invalid_params'), {code:'invalid_params'});
-    const rows = this.db.prepare('SELECT sequence,kind,state,operationId,completedSteps,actorId,pixelWidth,pixelHeight,pageId,resourceId FROM events WHERE owner=? AND workspace=? AND sequence>? AND expires>? ORDER BY sequence LIMIT ?')
-      .all(owner, workspace, after, Date.now(), limit);
-    return { events: rows.map(row => Object.fromEntries(Object.entries(row).filter(([,value]) => value !== null))),
-      nextCursor: rows.at(-1)?.sequence ?? after };
+    validatePage(workspace, after, limit);
+    const rows = this.feed.all(owner, workspace, after, Date.now(), limit);
+    return {events:rows.map(eventView), nextCursor:rows.at(-1)?.sequence ?? after};
   }
 
   cursor(owner,workspace) {
@@ -327,8 +330,7 @@ export class ReceiptStore {
   diagnose(owner, workspace, operationId) {
     const record = this.get(owner, workspace, operationId);
     if (!record) throw Object.assign(new Error('operation_not_found'), {code:'operation_not_found'});
-    const dispatched = this.db.prepare("SELECT 1 FROM events WHERE owner=? AND workspace=? AND operationId=? AND kind='dispatch' AND expires>? LIMIT 1")
-      .get(owner, workspace, operationId, Date.now());
+    const dispatched = this.dispatched.get(owner, workspace, operationId, Date.now());
     return operationDiagnostic(record.receipt, Boolean(dispatched));
   }
 

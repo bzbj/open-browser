@@ -3,7 +3,7 @@ import { tools } from './api-contract.mjs';
 import { schemaErrorDetails } from './error-envelope.mjs';
 
 const validators = new Map();
-const validator = new AjvJsonSchemaValidator();
+export const validator = new AjvJsonSchemaValidator();
 const schemas = new Map(tools.map(tool => [tool.name,tool.inputSchema]));
 // Older callers spread a returned page or workspace handle into a subsequent request.
 // Strip only the known read-only handle fields before checking that request.

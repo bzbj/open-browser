@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { observationDelta } from './page-observation.mjs';
+import { observationDelta, observationStateKeys } from './page-observation.mjs';
 import { rememberBlock } from './network-policy.mjs';
 import { fail, requirePageOrigin, webOrigin } from './workspace-state.mjs';
 
@@ -223,8 +223,7 @@ function outcomeAfter(before, after, computed) {
   const trim = value => value && {
     ...(value.ref && {ref:value.ref}), ...(value.role && {role:value.role.slice(0,80)}),
     ...(value.name && {name:value.name.slice(0,160)}),
-    ...Object.fromEntries(['checked','pressed','expanded','selected','valueNow','valueMin','valueMax',
-      'level','positionInSet','setSize','orientation'].filter(key => value[key] !== undefined).map(key => [key,value[key]])),
+    ...Object.fromEntries(observationStateKeys.filter(key => value[key] !== undefined).map(key => [key,value[key]])),
   };
   return { documentId: after.documentId, verifiedAt: new Date().toISOString(),
     textChanged: delta.textChanged, ...(delta.text && {text:delta.text.slice(0,512)}),

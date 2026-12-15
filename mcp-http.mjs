@@ -20,43 +20,35 @@ async function readToken() {
   try { return (await readFile(tokenPath, 'utf8')).trim(); } catch { return ''; }
 }
 
+function reject(res, status, error) {
+  res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ error }));
+}
+
 const sessions = new Map();
 const server = createServer(async (req, res) => {
-  if (req.url !== '/mcp') { res.writeHead(404).end(); return; }
+  if (req.url !== '/mcp') return res.writeHead(404).end();
   const token = await readToken();
-  const authorization = req.headers.authorization || '';
-  if (!token || authorization !== `Bearer ${token}`) {
-    res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'unauthorized' }));
-    return;
-  }
+  if (!token || req.headers.authorization !== `Bearer ${token}`) return reject(res, 401, 'unauthorized');
   const sessionId = req.headers['mcp-session-id'];
   let session = sessions.get(sessionId);
-  if ((sessionId !== undefined || req.method === 'DELETE') && !session) {
-    res.writeHead(404).end();
-    return;
-  }
+  if (!session && (sessionId !== undefined || req.method === 'DELETE')) return res.writeHead(404).end();
   if (req.method === 'DELETE') {
     sessions.delete(sessionId);
     await session.mcp.close().catch(() => {});
     res.writeHead(204).end();
     return;
   }
-  if (!['POST', 'GET'].includes(req.method)) { res.writeHead(405, { allow: 'GET, POST, DELETE' }).end(); return; }
+  if (req.method !== 'POST' && req.method !== 'GET')
+    return res.writeHead(405, { allow: 'GET, POST, DELETE' }).end();
   let body;
-  try {
-    if (req.method === 'POST') {
+  if (req.method === 'POST') {
+    try {
       const text = await readBodyText(req, 1024 * 1024);
       if (text) body = JSON.parse(text);
-    }
-  } catch {
-    res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'invalid_json' }));
-    return;
+    } catch { return reject(res, 400, 'invalid_json'); }
   }
   if (!session) {
-    if (req.method !== 'POST' || !isInitializeRequest(body)) {
-      res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'initialize_required' }));
-      return;
-    }
+    if (req.method !== 'POST' || !isInitializeRequest(body)) return reject(res, 400, 'initialize_required');
     const mcp = createMcpServer();
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
@@ -69,7 +61,7 @@ const server = createServer(async (req, res) => {
   try {
     await session.transport.handleRequest(req, res, body);
   } catch (error) {
-    if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'mcp_server_error' }));
+    if (!res.headersSent) reject(res, 500, 'mcp_server_error');
   }
 });
 

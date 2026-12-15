@@ -7,7 +7,7 @@ import { keyTarget, keyTargetSlot } from './native-key-target.mjs';
 import { NativeDialogController, NativeDownloadTracker, NativeFileChooser, NativePopupBridge } from './native-browser-features.mjs';
 import { inspectDocument } from './page-observation.mjs';
 import { randomUUID } from 'node:crypto';
-import { createNativePageFacade } from './native-page-facade.mjs';
+import { consoleEntry, createNativePageFacade } from './native-page-facade.mjs';
 import { recordBlocked } from './network-policy.mjs';
 
 function commandLineDirectory(argumentsList) {
@@ -15,11 +15,10 @@ function commandLineDirectory(argumentsList) {
   return value?.slice('--user-data-dir='.length);
 }
 
-function summaryExpression(origins, options) {
-  const allowed = JSON.stringify(origins);
-  const settings = JSON.stringify({...options, origins});
-  return `(${allowed}.includes(self.origin) && ${allowed}.includes(location.origin)) ? (${inspectDocument.toString()})(${settings}).summary : null`;
-}
+// Snapshot order determines which duplicate receives each ref. Reverse once
+// so all consumers can pop the first remaining match in constant time.
+const controlKey = item => `${item.role}\u0000${item.name}`;
+const controls = nodes => nodes.filter(node => node.backendDOMNodeId && node.role).reverse();
 
 // Runs only in the driver's isolated world. Re-read the page on every call.
 // Weak references let detached elements be collected between observations.
@@ -77,27 +76,10 @@ function canvasBridgeExpression(origins) {
   })() : null`;
 }
 
-function formatConsoleArg(arg = {}) {
-  if ('value' in arg) {
-    if (typeof arg.value === 'string') return arg.value.slice(0, 2048);
-    if (arg.value === null || typeof arg.value !== 'object') return String(arg.value);
-    try { return JSON.stringify(arg.value).slice(0, 2048); } catch { return '[object]'; }
-  }
-  if (typeof arg.unserializableValue === 'string') return arg.unserializableValue.slice(0, 256);
-  if (typeof arg.description === 'string') return arg.description.slice(0, 2048);
-  return String(arg.type || 'undefined');
-}
-
-function textExpression(origins, options) {
+function documentExpression(origins, options, summary = false) {
   const allowed = JSON.stringify(origins);
-  const settings = JSON.stringify({...options, origins, textOnly:true});
-  return `(${allowed}.includes(self.origin) && ${allowed}.includes(location.origin)) ? (${inspectDocument.toString()})(${settings}) : null`;
-}
-
-function domCanvasExpression(origins) {
-  const allowed = JSON.stringify(origins);
-  const settings = JSON.stringify({canvas:true, origins});
-  return `(${allowed}.includes(self.origin) && ${allowed}.includes(location.origin)) ? (${inspectDocument.toString()})(${settings}) : null`;
+  const settings = JSON.stringify({...options, origins});
+  return `(${allowed}.includes(self.origin) && ${allowed}.includes(location.origin)) ? (${inspectDocument.toString()})(${settings})${summary ? ".summary" : ""} : null`;
 }
 
 function keyboardTarget(tab, page, ref) {
@@ -485,23 +467,10 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       };
       const listener = (params = {}, event = {}) => {
         if (event.sessionId !== page.sessionId) return;
-        const args = Array.isArray(params.args) ? params.args.slice(0, 32).map(formatConsoleArg) : [];
-        const source = sourceFor(params);
-        onConsole({
-          type: String(params.type || 'log'),
-          text: args.join(' ').slice(0, 4096),
-          args,
-          origin: source.origin,
-          frameId: source.frameId,
-          location: {
-            url: source.url,
-            lineNumber: Number.isInteger(params.stackTrace?.callFrames?.[0]?.lineNumber)
-              ? params.stackTrace.callFrames[0].lineNumber : 0,
-            columnNumber: Number.isInteger(params.stackTrace?.callFrames?.[0]?.columnNumber)
-              ? params.stackTrace.callFrames[0].columnNumber : 0,
-          },
-          timestamp: Number.isFinite(params.timestamp) ? params.timestamp : Date.now(),
-        });
+        const entry = consoleEntry(params);
+        const {url, origin, frameId} = sourceFor(params);
+        entry.location.url = url;
+        onConsole({...entry, origin, frameId});
       };
       const exceptionListener = (params = {}, event = {}) => {
         if (event.sessionId !== page.sessionId) return;
@@ -617,7 +586,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       const page = await targets.attach(tab.targetId);
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const result = await page.evaluateIsolated(summaryExpression(origins, options));
+          const result = await page.evaluateIsolated(documentExpression(origins, options, true));
           if (!result) throw Object.assign(new Error('Origin is not allowed'), {code: 'origin_denied'});
           return result;
         } catch (error) {
@@ -701,7 +670,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
         for (const child of node.childFrames || []) await visit(child,frame.id);
         if (!parentId || frames.length >= 16) return;
         const framePage = page.manager.pageForFrame?.(frame.id) || page;
-        const result = await framePage.evaluateIsolatedInFrame(frame.id, summaryExpression(origins, options), {awaitPromise:true});
+        const result = await framePage.evaluateIsolatedInFrame(frame.id, documentExpression(origins, options, true), {awaitPromise:true});
         await collect(framePage, frame.id, frameOrigin, result);
       };
       await visit(tree);
@@ -722,7 +691,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
         const childFacade = createNativePageFacade(childPage);
         childFacade.parentFrame = () => tab.page.mainFrame();
         frameFacades.push(childFacade);
-        const result = await childPage.evaluateIsolated(summaryExpression(origins, options), {awaitPromise:true}).catch(() => null);
+        const result = await childPage.evaluateIsolated(documentExpression(origins, options, true), {awaitPromise:true}).catch(() => null);
         await collect(childPage, target.targetId, frameOrigin, result);
       }
       tab.nativeFrameRefs = nativeRefs;
@@ -743,13 +712,13 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       // continue to use the isolated world.
       const snapshot = await page.evaluate(canvasBridgeExpression(origins), {awaitPromise:true});
       if (snapshot) return snapshot;
-      const domSnapshot = await page.evaluateIsolated(domCanvasExpression(origins), {awaitPromise:true});
+      const domSnapshot = await page.evaluateIsolated(documentExpression(origins, {canvas:true}), {awaitPromise:true});
       return domSnapshot || {adapter:'unsupported', reason:'canvas_without_semantic_adapter', nodes:[], edges:[], messages:[], attachments:[]};
     },
     async readText(tab, origins, options = {}) {
       if (!tab?.targetId) throw Object.assign(new Error('Page target is unavailable'), {code: 'native_target_unavailable'});
       const page = await targets.attach(tab.targetId);
-      return page.evaluateIsolated(textExpression(origins, options), {awaitPromise: false});
+      return page.evaluateIsolated(documentExpression(origins, {...options, textOnly:true}), {awaitPromise: false});
     },
     async targetState(tab, ref, kind, probe) {
       if (!tab?.targetId || !Number.isInteger(Number(ref))) throw Object.assign(new Error('Native target is unavailable'), {code:'stale_ref'});
@@ -957,7 +926,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       if (condition.text) {
         do {
           if (signal?.aborted) return false;
-          const text = await page.evaluateIsolated(textExpression(origins, {textLimit: Math.min(condition.textLimit || 8000, 8000)}), {awaitPromise:false});
+          const text = await page.evaluateIsolated(documentExpression(origins, {textOnly:true, textLimit: Math.min(condition.textLimit || 8000, 8000)}), {awaitPromise:false});
           const content = typeof text === 'string' ? text : text?.text;
           if (typeof content === 'string' && content.includes(condition.text)) return true;
           await pause();
@@ -1046,35 +1015,22 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       const snapshot = await page.snapshot({interestingOnly: true});
       const previousNativeRefs = tab.nativeRefs || new Map();
       const previousByBackend = new Map();
-      const previousByKey = new Map();
+      const previousByKey = Map.groupBy(previousElements || [], controlKey);
       for (const element of previousElements || []) {
-        const native = tab.nativeRefs?.get(element.ref);
+        const native = previousNativeRefs.get(element.ref);
         if (native !== undefined) previousByBackend.set(Number(native), element.ref);
-        const key = `${element.role}\u0000${element.name}`;
-        const refs = previousByKey.get(key) || [];
-        refs.push(element.ref);
-        previousByKey.set(key, refs);
       }
-      const candidates = new Map();
-      const candidatesByRole = new Map();
-      for (const node of snapshot.nodes) {
-        if (!node.backendDOMNodeId || !node.role) continue;
-        const key = `${node.role}\u0000${node.name}`;
-        const list = candidates.get(key) || [];
-        list.push(node.backendDOMNodeId);
-        candidates.set(key, list);
-        const roleList = candidatesByRole.get(node.role) || [];
-        roleList.push(node.backendDOMNodeId);
-        candidatesByRole.set(node.role, roleList);
-      }
+      const nodes = controls(snapshot.nodes);
+      const candidates = Map.groupBy(nodes, controlKey);
+      const candidatesByRole = Map.groupBy(nodes, node => node.role);
       const usedRefs = new Set();
       const nativeRefs = new Map();
       let exactMatches = true;
       const elements = await Promise.all((summary.details || []).map(async detail => {
-        const key = `${detail.role}\u0000${detail.name}`;
-        const list = candidates.get(key) || [];
-        if (!list.length || detail.role === 'label') exactMatches = false;
-        let backendDOMNodeId = list.shift() ?? candidatesByRole.get(detail.role)?.shift();
+        const key = controlKey(detail);
+        const match = candidates.get(key)?.pop();
+        if (!match || detail.role === 'label') exactMatches = false;
+        let backendDOMNodeId = (match ?? candidatesByRole.get(detail.role)?.pop())?.backendDOMNodeId;
         // A label for a hidden checkbox/radio is intentionally represented as
         // an actionable label in the isolated semantic summary. Chromium's
         // interesting AX tree may omit that label node, so resolve the exact
@@ -1103,7 +1059,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
         let ref = previousByBackend.get(Number(backendDOMNodeId));
         if (!ref || usedRefs.has(ref)) {
           const priorCandidates = previousByKey.get(key) || [];
-          if (priorCandidates.length === 1 && !usedRefs.has(priorCandidates[0])) ref = priorCandidates[0];
+          if (priorCandidates.length === 1 && !usedRefs.has(priorCandidates[0].ref)) ref = priorCandidates[0].ref;
         }
         ref ||= randomUUID();
         usedRefs.add(ref);
@@ -1126,19 +1082,11 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       if (!tab?.targetId) throw Object.assign(new Error('Page target is unavailable'), {code: 'native_target_unavailable'});
       const page = await targets.attach(tab.targetId);
       const snapshot = await page.snapshot({interestingOnly: true});
-      const candidates = new Map();
-      for (const node of snapshot.nodes) {
-        if (!node.backendDOMNodeId || !node.role) continue;
-        const key = `${node.role}\u0000${node.name}`;
-        const list = candidates.get(key) || [];
-        list.push(node.backendDOMNodeId);
-        candidates.set(key, list);
-      }
+      const candidates = Map.groupBy(controls(snapshot.nodes), controlKey);
       const refs = new Map();
       for (const element of elements || []) {
-        const key = `${element.role}\u0000${element.name}`;
-        const list = candidates.get(key);
-        if (list?.length) refs.set(element.ref, list.shift());
+        const match = candidates.get(controlKey(element))?.pop();
+        if (match) refs.set(element.ref, match.backendDOMNodeId);
       }
       tab.nativeRefs = refs;
       tab.nativePage = page;

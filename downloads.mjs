@@ -86,6 +86,14 @@ export class WorkspaceDownloads {
     return downloadId;
   }
 
+  #rejectNativeFile(file) {
+    if (!file) return;
+    const rejected = this.rejectedNativeFiles;
+    if (rejected.size >= 128) rejected.delete(rejected.values().next().value);
+    rejected.add(file);
+    void removeNativeFile(file);
+  }
+
   receiveNative(pageId, item) {
     if (!item) return;
     const nativeId = String(item.id || item.guid || '');
@@ -97,11 +105,7 @@ export class WorkspaceDownloads {
       // Cancel and remove rejected native downloads immediately so disallowed
       // attachments cannot remain staged in the workspace download directory.
       void Promise.resolve(item?.cancel?.()).catch(() => {});
-      if (item?.filePath) {
-        if (this.rejectedNativeFiles.size >= 128) this.rejectedNativeFiles.delete(this.rejectedNativeFiles.values().next().value);
-        this.rejectedNativeFiles.add(item.filePath);
-        void removeNativeFile(item.filePath);
-      }
+      this.#rejectNativeFile(item?.filePath);
     });
     if (!info) return;
     const {downloadId} = info;
@@ -117,11 +121,7 @@ export class WorkspaceDownloads {
   updateNative(nativeId, item = {}) {
     const id = String(nativeId);
     if (this.rejectedNativeIds.has(id)) {
-      if (item?.filePath) {
-        if (this.rejectedNativeFiles.size >= 128) this.rejectedNativeFiles.delete(this.rejectedNativeFiles.values().next().value);
-        this.rejectedNativeFiles.add(item.filePath);
-        void removeNativeFile(item.filePath);
-      }
+      this.#rejectNativeFile(item?.filePath);
       const state = String(item?.state || '');
       if (['completed', 'canceled', 'cancelled', 'interrupted'].includes(state))
         this.rejectedNativeIds.delete(id);

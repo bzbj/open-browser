@@ -58,6 +58,16 @@ export class OpenBrowserError extends Error {
 const unavailable = () => new OpenBrowserError('SERVICE_UNAVAILABLE', t("Start the local Open Browser service."));
 const responseLost = () => new OpenBrowserError('RESPONSE_LOST', t("The connection closed before a response arrived. Check the request outcome."));
 
+// Check this before the general MCP schema so both clients report TASK_NAME_REQUIRED.
+export function validateTaskName(method, params) {
+  if (method !== 'createWorkspace' && method !== 'open') return false;
+  if (typeof params.name === 'string' && params.name.trim()) return true;
+  throw new OpenBrowserError('TASK_NAME_REQUIRED', t("Supply a non-empty task name when creating an agent workspace."),
+    parameterDetails('$.name', 'must be a non-empty string', {
+      type: 'object', required: ['name'], properties: { name: { type: 'string' } },
+    }));
+}
+
 export class OpenBrowserClient {
   #waitAgent;
   #lifetime = new AbortController();
@@ -79,13 +89,7 @@ export class OpenBrowserClient {
     if (!params || typeof params !== 'object' || Array.isArray(params))
       throw new OpenBrowserError('INVALID_PARAMS', t("Parameters must be a JSON object."),
         parameterDetails('$', 'must be a JSON object'));
-    if (['createWorkspace', 'open'].includes(method) &&
-        (typeof params.name !== 'string' || !params.name.trim()))
-      throw new OpenBrowserError('TASK_NAME_REQUIRED', t("Supply a non-empty task name when creating an agent workspace."),
-        parameterDetails('$.name', 'must be a non-empty string', {
-          type: 'object', required: ['name'], properties: { name: { type: 'string' } },
-        }));
-    if (['createWorkspace','open'].includes(method) && params.agentName === undefined)
+    if (validateTaskName(method, params) && params.agentName === undefined)
       params = { ...params, agentName: this.agentName };
     // A pending receipt, event or handoff can require another client call to finish.
     const pool = method === 'waitForEvent' || params.waitMs > 0 ? this.#waitAgent : this.agent;

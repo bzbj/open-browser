@@ -711,3 +711,28 @@ test('only a temporary verification handoff resumes on a successful, idle result
   }
   tab.unregister();
 });
+
+test('diagnosis and paged exports preserve owner, workspace, expiry and independent cursors', t => {
+  const store = new ReceiptStore();
+  t.after(() => store.close());
+  for (const [owner, workspace] of [['a','one'], ['b','one'], ['a','two']]) {
+    for (let i = 0; i < 13; i++) {
+      const operationId = 'op-' + i;
+      store.save(owner, workspace, operationId, {operationId, state:'completed',completedSteps:1});
+      if (owner !== 'a' || workspace !== 'one' || i % 2)
+        store.event(owner, workspace, 'dispatch', 'running', operationId);
+    }
+  }
+  store.db.exec("UPDATE events SET expires=0 WHERE operationId='op-3' AND kind='dispatch'");
+  for (let i = 0; i < 13; i++)
+    assert.equal(store.diagnose('a','one','op-' + i).dispatchRecorded, i % 2 === 1 && i !== 3);
+  const all = store.exportHistory('a','one');
+  assert.equal(all.operations.length, 13);
+  assert.equal(all.events.length, 18);
+  for (const limit of [1,2,4,10,100]) {
+    const first = store.exportHistory('a','one',{limit,maxItems:7});
+    const rest = store.exportHistory('a','one',{limit,operationsAfter:first.nextOperationsCursor,eventsAfter:first.nextEventsCursor});
+    for (const key of ['operations','events']) assert.deepEqual([...first[key],...rest[key]],all[key]);
+    assert.equal(rest.truncated,false);
+  }
+});

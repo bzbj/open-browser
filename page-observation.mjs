@@ -134,6 +134,7 @@ export function inspectDocument(options = {}) {
   const nodes=[],details=[];
   function stateOf(el) {
     const state = {};
+    if (!el.hasAttributes()) return state;
     for (const key of ['checked', 'pressed', 'expanded', 'selected']) {
       const raw = el.getAttribute('aria-' + key);
       if (raw === 'true' || raw === 'false') state[key] = raw === 'true';
@@ -162,6 +163,13 @@ export function inspectDocument(options = {}) {
   let seen=0,moreControls=false,hasCanvas=false;
   const candidates=[];
   let matchCount=0;
+  // Chromium can traverse the tree to resolve labels for each control.
+  // Check once per observation in light DOM. Shadow roots use native association.
+  let documentHasLabels;
+  function labelName(el) {
+    if (el.getRootNode() === document && !(documentHasLabels ??= !!document.querySelector('label'))) return '';
+    return Array.from(el.labels || []).filter(visible).map(label => visibleText(label, 160)).join(' ');
+  }
   function semanticScope(el, wanted) {
     for(let parent=el.parentElement || el.getRootNode().host; parent;
         parent=parent.assignedSlot || parent.parentElement || parent.getRootNode().host) {
@@ -239,7 +247,7 @@ export function inspectDocument(options = {}) {
       if (referenced.length >= 160) break;
     }
     const name = referenced || el.getAttribute('aria-label') ||
-      Array.from(el.labels || []).filter(visible).map(label => visibleText(label, 160)).join(' ') ||
+      labelName(el) ||
       (el.firstChild?.nodeType===Node.TEXT_NODE && !el.firstChild.nextSibling && !el.shadowRoot
         ? (!composedMatch(el,protectedText) && el.firstChild.data.trim().slice(0,160))
         : visibleText(el,160)) || (el.matches('input[type="submit"],input[type="button"]') && el.value) ||
@@ -310,8 +318,8 @@ export async function readDocumentSummary(tab, origins, options = {}) {
   }
 }
 
-const observationStateKeys = ['checked', 'pressed', 'expanded', 'selected', 'valueNow', 'valueMin', 'valueMax',
-  'level', 'positionInSet', 'setSize', 'orientation'];
+export const observationStateKeys = Object.freeze(['checked', 'pressed', 'expanded', 'selected', 'valueNow', 'valueMin', 'valueMax',
+  'level', 'positionInSet', 'setSize', 'orientation']);
 
 export function observationDelta(before, after) {
   // Match duplicate role/name pairs with a multiset. The previous splice plus

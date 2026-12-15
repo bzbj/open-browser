@@ -37,7 +37,7 @@ function formatConsoleArg(arg = {}) {
   return String(arg.type || 'undefined');
 }
 
-function formatConsoleMessage(params = {}) {
+export function consoleEntry(params = {}) {
   const type = String(params.type || 'log');
   const args = Array.isArray(params.args) ? params.args.slice(0, 32).map(formatConsoleArg) : [];
   const text = args.join(' ').slice(0, 4096);
@@ -48,6 +48,11 @@ function formatConsoleMessage(params = {}) {
     columnNumber: Number.isInteger(frame.columnNumber) ? frame.columnNumber : 0,
   } : {url: '', lineNumber: 0, columnNumber: 0};
   const timestamp = Number.isFinite(params.timestamp) ? params.timestamp : Date.now();
+  return {type, text, args, location, timestamp};
+}
+
+function formatConsoleMessage(params) {
+  const {type, text, args, location, timestamp} = consoleEntry(params);
   return {
     type: () => type,
     text: () => text,

@@ -3,39 +3,30 @@ import { Agent } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
-import { checkAgentRequest } from './contract-validation.mjs';
-import { OpenBrowserClient, OpenBrowserError } from './sdk.mjs';
+import { checkAgentRequest, validator } from './contract-validation.mjs';
+import { OpenBrowserClient, OpenBrowserError, validateTaskName } from './sdk.mjs';
 import { tools } from './api-contract.mjs';
-import { errorEnvelope, parameterDetails } from './error-envelope.mjs';
+import { errorEnvelope } from './error-envelope.mjs';
 
 const {version} = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
+const text = value => ({ type:'text', text:JSON.stringify(value) });
+
 export function createMcpServer() {
   const server = new Server({ name: 'open-browser', version }, {
-    capabilities: { tools: {} },
+    capabilities: { tools: {} }, jsonSchemaValidator: validator,
     instructions: t("Open Browser controls its own Chromium through a local native CDP service. Use listWorkspaces to resume a task, open for a specific URL, or createWorkspace for a user-approved tab. Use only the returned page handles. Verify uncertain actions before retrying."),
   });
   let api;
-  server.onclose = () => {
-    api?.close();
-    api = undefined;
-  };
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+  server.onclose = () => { api?.close(); api = undefined; };
+  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
   server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }) => {
     let args;
     try {
-      const arguments_ = params.arguments ?? {};
-      if (['createWorkspace', 'open'].includes(params.name) &&
-          (typeof arguments_.name !== 'string' || !arguments_.name.trim()))
-        throw new McpError(ErrorCode.InvalidParams, t("Supply a non-empty task name when creating an agent workspace."), {
-          code: 'TASK_NAME_REQUIRED',
-          details: parameterDetails('$.name', 'must be a non-empty string', {
-            type: 'object', required: ['name'], properties: { name: { type: 'string' } },
-          }),
-        });
-      args = checkAgentRequest(params.name, arguments_);
+      const input = params.arguments ?? {};
+      validateTaskName(params.name, input);
+      args = checkAgentRequest(params.name, input);
     } catch (error) {
-      if (error instanceof McpError) throw error;
       const detail = errorEnvelope(error, 'invalid_params');
       throw new McpError(ErrorCode.InvalidParams, detail.message, {
         code: detail.code, ...(detail.details && { details: detail.details }),
@@ -56,14 +47,14 @@ export function createMcpServer() {
         ? await api.capabilities({probeBrowser:args.probeBrowser, signal}) : await api.call(params.name, args, {signal});
       if (params.name === 'captureVisual') {
         const { data, mimeType, ...geometry } = result;
-        return { content: [{ type: 'image', mimeType, data }, { type: 'text', text: JSON.stringify(geometry) }] };
+        return { content: [{ type: 'image', mimeType, data }, text(geometry)] };
       }
-      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+      return { content: [text(result)] };
     } catch (error) {
       const detail = error instanceof OpenBrowserError
         ? errorEnvelope(error)
         : { code: 'CLIENT_ERROR', message: t("The local service call failed.") };
-      return { isError: true, content: [{ type: 'text', text: JSON.stringify(detail) }] };
+      return { isError: true, content: [text(detail)] };
     }
   });
   return server;

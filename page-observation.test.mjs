@@ -501,3 +501,21 @@ test('keyboard workflows check the page after each action and stop on an unmet c
   assert.deepEqual(observe.mock.calls.slice(0,3).map(call => call.arguments[3]), [false,true,false]);
   assert.deepEqual((await call('observe',page)).elements.map(e=>e.name),['One done','Two done','Three']);
 });
+
+test('label discovery is scoped to the current observation and tree', async t => {
+  const browser = await launchBrowser({headless:true});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent('<input id="a" placeholder="Fallback"><div id="host"></div>');
+  await page.evaluate(() => {
+    document.querySelector('#host').attachShadow({mode:'open'}).innerHTML =
+      '<label for="b">Shadow</label><input id="b">';
+  });
+  const {inspectDocument} = await import('./page-observation.mjs');
+  const names = async () => (await page.evaluate(inspectDocument, {summaryOnly:true})).details.map(el => el.name);
+  assert.deepEqual(await names(), ['Fallback','Shadow']);
+  await page.evaluate(() => document.body.insertAdjacentHTML('afterbegin','<label for="a">New</label>'));
+  assert.deepEqual(await names(), ['New','Shadow']);
+  await page.evaluate(() => { document.querySelector('label').hidden = true; });
+  assert.deepEqual(await names(), ['Fallback','Shadow']);
+});
