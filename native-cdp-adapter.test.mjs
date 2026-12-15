@@ -1,3 +1,4 @@
+import { allowFixtureLoopback } from './benchmarks/loopback-fixture.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
@@ -268,6 +269,7 @@ test('native CDP passive resources omit profile credentials and referrers', asyn
   try {
     browser = await launchBrowser({headless:true});
     context = await browser.newContext();
+    await allowFixtureLoopback(context, pageOrigin);
     const page = await context.newPage();
     session = await context.newCDPSession(page);
     const {targetInfo} = await session.send('Target.getTargetInfo');

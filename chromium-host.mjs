@@ -42,12 +42,14 @@ async function evaluateWorker(host, pageFunction, arg) {
 // No page bindings, shared secret or loopback listener. Only our packaged
 // extension's service worker can submit desktop control requests.
 export async function chromiumHost(context) {
+  // A translated Intel renderer can take longer to register its first worker.
+  const workerTimeout = process.platform === 'darwin' && process.arch === 'x64' ? 60_000 : 10_000;
   const findWorker = () => context.serviceWorkers().find(isHost);
   const worker = async () => {
     const current = findWorker();
     if (current) return current;
     try {
-      return await context.waitForEvent('serviceworker', { predicate: isHost, timeout: 10000 });
+      return await context.waitForEvent('serviceworker', { predicate: isHost, timeout: workerTimeout });
     } catch (cause) {
       throw extensionError('extension_unavailable', t("The workspace extension is offline. Restart Open Browser or reload the extension."), cause);
     }
@@ -61,7 +63,7 @@ export async function chromiumHost(context) {
   });
   if (await currentVersion(initial) !== 17) {
     // A persistent Chromium profile can start the previous cached MV3 worker.
-    const replacement = context.waitForEvent('serviceworker', { predicate: isHost, timeout: 10000 });
+    const replacement = context.waitForEvent('serviceworker', { predicate: isHost, timeout: workerTimeout });
     try {
     [initial] = await Promise.all([replacement, evaluateWorker(initial, () => {
         setTimeout(() => chrome.runtime.reload(), 0);

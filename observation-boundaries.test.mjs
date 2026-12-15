@@ -1,3 +1,4 @@
+import { allowFixtureLoopback } from './benchmarks/loopback-fixture.mjs';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
@@ -17,6 +18,7 @@ async function setup(t,origin,allowedOrigins=[origin]) {
   t.after(async()=>{await engine.shutdown();await browser.close();});
   const call=(method,params,actor='owner')=>engine.call(method,params,'owner',actor);
   const {workspaceId}=await call('createWorkspace',{name:'测试任务',allowedOrigins});
+  if (allowedOrigins.length > 1) await allowFixtureLoopback(engine.workspaces.get(workspaceId).context,origin);
   const handle=await call('openPage',{workspaceId,url:origin});
   const ws=engine.workspaces.get(workspaceId),page=ws.pages.get(handle.pageId).page;
   const observe=(options={},actor='owner',readOnly=false)=>call(readOnly?'observeReadOnly':'observe',{...handle,...options},actor);

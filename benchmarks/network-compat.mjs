@@ -1,3 +1,4 @@
+import { allowFixtureLoopback } from './loopback-fixture.mjs';
 // Run against source, or --bundle for the previously built macOS baseline.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -63,9 +64,7 @@ upgrade(site,'approved');
 site.listen(0,'127.0.0.1'); await once(site,'listening');
 try {
   await runTestHarness({networkCompatibility: async ({open, service}) => {
-    // Chromium requires an independent site permission for a native loopback socket.
-    // Only the disposable benchmark profile and the positive fixture receive it.
-    await service.sharedContext.grantPermissions(['local-network-access'], {origin:'http://127.0.0.1:'+site.address().port});
+    await allowFixtureLoopback(service.sharedContext, 'http://127.0.0.1:' + site.address().port);
     const pages=await Promise.all(Array.from({length:4},()=>open('http://127.0.0.1:'+site.address().port)));
     const reports=await Promise.all(pages.map(async page=>{
       for(let i=0;i<30;i++) {

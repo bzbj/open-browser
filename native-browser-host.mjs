@@ -120,13 +120,13 @@ async function startBrowser({ executablePath, userDataDir, headless = true, args
       report('port');
       connection = new DirectCdpConnection({ endpoint: await devtoolsEndpoint({portFile, browser:true}), timeoutMs: commandTimeout });
       connection.on('error', () => {});
-      await connection.connect({timeoutMs:Math.min(commandTimeout,remaining())});
+      await connection.connect({timeoutMs:remaining()});
       report('handshake');
     }
     const targets = new NativeTargetManager({send: (method, params, sessionId, options) => connection.send(method, params, {...options, sessionId})});
     const dispatchedEvents = new WeakSet();
     connection.on('event', event => { if (targets.handleEvent(event) === true) dispatchedEvents.add(event); });
-    await connection.send('Target.setDiscoverTargets', {discover:true}, {timeoutMs:Math.min(commandTimeout,remaining())});
+    await connection.send('Target.setDiscoverTargets', {discover:true}, {timeoutMs:remaining()});
     report('targets');
     const close = async () => {
       if (closed) return;
@@ -138,6 +138,7 @@ async function startBrowser({ executablePath, userDataDir, headless = true, args
     return {
       process: child,
       headless,
+      startupTimeout: nativeStartupTimeout(timeoutMs),
       profile,
       portFile,
       connection,
@@ -544,7 +545,8 @@ export class NativeBrowserSurface extends EventEmitter {
 
   newBrowserCDPSession() {
     return Promise.resolve({
-      send: (method, params = {}) => this.host.connection.send(method, params),
+      send: (method, params = {}) => this.host.connection.send(method, params,
+        method === 'Target.createTarget' ? {timeoutMs: this.host.startupTimeout} : undefined),
       detach: async () => {},
     });
   }

@@ -233,6 +233,18 @@ function nativeNetworkPolicy(connection, page, {origins = new Set(), resourceOri
       return !now || now.value !== cookie.value;
     }).map(([, cookie]) => storageSend('Storage.setCookies', {cookies: [cookieParams(cookie)]}).catch(() => {})));
   };
+  // Chromium can reuse the network stack's parsed CSP when only headers
+  // change. Rebuild active document responses so the renderer enforces the
+  // additional policy. Keep binary downloads and passive resources streaming.
+  const deliverDocument = async (params, headers) => {
+    const {requestId, responseStatusCode: responseCode} = params;
+    const session = {sessionId: page.sessionId};
+    const result = await connection.send('Fetch.getResponseBody', {requestId}, session);
+    const body = result.base64Encoded ? result.body : Buffer.from(result.body).toString('base64');
+    const responseHeaders = headers.filter(({name}) =>
+      !/^(content-length|transfer-encoding|content-encoding)$/i.test(name));
+    return connection.send('Fetch.fulfillRequest', {requestId, responseCode, responseHeaders, body}, session);
+  };
   const handler = (params = {}, event = {}) => {
     if (event.sessionId !== page.sessionId) return;
     if (released) {
@@ -276,11 +288,24 @@ function nativeNetworkPolicy(connection, page, {origins = new Set(), resourceOri
       changed.push(item);
     }
     const document = String(params.resourceType || '').toLowerCase() === 'document';
-    if (!passive && document && params.responseStatusCode >= 200 && params.responseStatusCode < 300)
-      changed.push({name:'Content-Security-Policy', value:sandbox});
+    const mime = header(changed, 'content-type')?.split(';')[0].trim().toLowerCase();
+    const activeDocument = document && !passive && request.method !== 'HEAD' &&
+      ![204, 205, 304].includes(params.responseStatusCode) &&
+      !(location && [301, 302, 303, 307, 308].includes(params.responseStatusCode)) &&
+      !/^attachment/i.test(header(changed, 'content-disposition') || '') &&
+      (!mime || /^(text\/html|application\/xhtml\+xml|image\/svg\+xml|(?:text|application)\/xml)$/.test(mime));
+    if (activeDocument) {
+      // Chromium does not pause WebSocket handshakes in Fetch. Restrict sockets
+      // at document creation. HTTP requests still pass through the live policy.
+      const sockets = Array.from(origins, origin => new URL(origin))
+        .filter(url => url.protocol === 'http:' || url.protocol === 'https:')
+        .map(url => url.origin.replace(/^http/, 'ws'));
+      const connect = ['http:', 'https:', 'data:', 'blob:', ...sockets].join(' ');
+      changed.push({name:'Content-Security-Policy', value:sandbox + '; connect-src ' + connect});
+    }
     const responseChanged = changed.length !== (params.responseHeaders || []).length ||
       changed.some((item, index) => item !== params.responseHeaders?.[index]);
-    void (responseChanged
+    void (activeDocument ? deliverDocument(params, changed) : responseChanged
       ? connection.send('Fetch.continueResponse', {
         requestId: params.requestId,
         responseCode: params.responseStatusCode,

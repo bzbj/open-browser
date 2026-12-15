@@ -323,3 +323,43 @@ test('dialog acceptance, payload type and delivery stay bound to the live sessio
       assert.equal(events.listenerCount('Page.javascriptDialogOpening'),0);
     }
 });
+
+test('strict documents preserve site CSP and body while downloads and redirects stream', async () => {
+  const conn = new EventEmitter(), calls = [];
+  const body = Buffer.from('<b>示例</b>').toString('base64');
+  conn.send = async (method, params) => {
+    calls.push({method, params});
+    return {body, base64Encoded:true, cookies:[]};
+  };
+  const page = {sessionId:'active', async send() {}};
+  const release = await installNativeNetworkPolicy(conn, page, {origins:new Set([origin]), resourceOrigins:new Set([asset])});
+  try {
+    for (const [status, type, disposition, active] of [
+      [200, 'text/html; charset=utf-8', 'inline', true], [403, 'text/html', '', true],
+      [200, 'text/html', 'attachment', false], [200, 'application/pdf', '', false],
+      [302, 'text/html', '', false], [204, '', '', false],
+    ]) {
+      calls.length = 0;
+      const policy = {name:'Content-Security-Policy', value:"script-src 'self'"};
+      conn.emit('Fetch.requestPaused', {requestId:'id', resourceType:'Document', request:{url:origin, method:'GET'},
+        responseStatusCode:status, responseHeaders:[policy, {name:'Content-Type', value:type},
+          {name:'Content-Disposition', value:disposition}, {name:'Content-Encoding', value:'gzip'},
+          {name:'Content-Length', value:'42'}, ...(status === 302 ? [{name:'Location', value:'/next'}] : [])]}, page);
+      await new Promise(resolve => setImmediate(resolve));
+      if (!active) {
+        assert.deepEqual(calls.map(c => c.method), ['Fetch.continueResponse']);
+        continue;
+      }
+      assert.deepEqual(calls.map(c => c.method), ['Fetch.getResponseBody', 'Fetch.fulfillRequest']);
+      const {responseHeaders, responseCode, body:delivered} = calls[1].params;
+      assert.equal(delivered, body);
+      assert.equal(responseCode, status);
+      assert.deepEqual(responseHeaders[0], policy);
+      assert.ok(!responseHeaders.some(h => /Content-(Encoding|Length)/i.test(h.name)));
+      const extra = responseHeaders.at(-1).value;
+      assert.match(extra, /worker-src 'none'/);
+      assert.ok(extra.includes(origin.replace(/^http/, 'ws')));
+      assert.ok(!extra.includes(asset.replace(/^http/, 'ws')));
+    }
+  } finally { await release(); }
+});

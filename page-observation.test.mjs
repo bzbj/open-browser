@@ -1,3 +1,4 @@
+import { allowFixtureLoopback } from './benchmarks/loopback-fixture.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -47,6 +48,7 @@ test('workspace observation and scoped network permissions in Chromium', async t
   });
   const call = (method, params) => service.call(method, params, 'fixture');
   const ws = await call('createWorkspace', { name: '测试任务', allowedOrigins: [root, frame] });
+  await allowFixtureLoopback(service.workspaces.get(ws.workspaceId).context, root);
   const handle = await call('openPage', { workspaceId: ws.workspaceId, url: root });
   const snapshot = (includeFrames = false) => call('observe', { ...handle, includeFrames });
   const workspace = () => call('getWorkspace', {workspaceId: ws.workspaceId});
@@ -101,6 +103,7 @@ test('workspace observation and scoped network permissions in Chromium', async t
   });
   await t.test('a declared passive origin works from the first page load', async () => {
     const other = await call('createWorkspace', { name: '测试任务', allowedOrigins: [root], resourceOrigins: [assets]});
+    await allowFixtureLoopback(service.workspaces.get(other.workspaceId).context, root);
     const seen = requests.length;
     await call('openPage', {workspaceId: other.workspaceId, url: root});
     // openPage resolves on commit. The parser may not have requested CSS yet.
