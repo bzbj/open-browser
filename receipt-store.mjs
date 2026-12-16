@@ -27,6 +27,8 @@ export function durableOutcome(outcome) {
   if (!after || typeof after !== 'object') return undefined;
   const result = {
     after: {
+      ...(['dialog','page'].includes(after.layer) && {layer:after.layer}),
+      ...(Array.isArray(after.alerts) && {alerts:after.alerts.slice(0,3).map(boundedText)}),
       ...(boundedText(after.documentId) && {documentId: boundedText(after.documentId)}),
       ...(boundedText(after.verifiedAt) && {verifiedAt: boundedText(after.verifiedAt)}),
       ...(typeof after.textChanged === 'boolean' && {textChanged: after.textChanged}),
@@ -55,6 +57,8 @@ export function durableReceipt(receipt) {
   const outcome = durableOutcome(receipt.outcome);
   return { operationId, ...(pageId && {pageId}), state, ...(phase && {phase}), ...(totalSteps !== undefined && {totalSteps}),
     ...(stepKind && {stepKind}), completedSteps, ...(error && {error}),
+    ...(receipt.download?.state==='kept' && {download:{state:'kept',
+      downloadId:boundedText(receipt.download.downloadId),outputId:boundedText(receipt.download.outputId)}}),
     ...(fillOutcome && {fillOutcome}),
     ...(scopeStatus === 'scope_changed' && {scopeStatus, scopeChanged: true}),
     ...(!scopeStatus && scopeChanged === true && {scopeStatus: 'scope_changed', scopeChanged: true}),

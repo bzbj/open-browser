@@ -170,6 +170,23 @@ async function performNativeBasicAction(service, ws, tab, action, op, documentId
   return true;
 }
 
+// Only newly started downloads observed on this page during this operation
+// can satisfy a wait. A pre-existing file or a click receipt is not proof.
+function keptDownload(ws,op,expected) {
+  const matches=[];
+  for(const id of op.pendingDownloads) {
+    const {info}=ws.downloads.get(id);
+    if(info.pageId===op.pageId && (!expected.filename || expected.filename===info.filename)) matches.push(info);
+  }
+  if(matches.length>1) fail('ambiguous_download');
+  const item=matches[0];
+  if(!item) return false;
+  if(item.error || ['failed','cancelled'].includes(item.state)) fail('download_failed');
+  if(item.state!=='kept' || !item.outputId) return false;
+  op.receipt.download={downloadId:item.downloadId,outputId:item.outputId,state:'kept'};
+  return true;
+}
+
 async function performNativeWait(service, ws, tab, action, op, documentId, controlGeneration, hasNavigated, allowDocumentChange = false) {
   const adapter = service.nativeAdapter;
   if (!adapter?.waitForCondition) return false;
@@ -181,7 +198,7 @@ async function performNativeWait(service, ws, tab, action, op, documentId, contr
     requirePageOrigin(ws, tab);
     if (!allowDocumentChange && tab.documentId !== documentId) fail('stale_document');
     const stepTimeoutMs = Math.max(1, Math.min(deadline - Date.now(), op.deadline === undefined ? Infinity : op.deadline - Date.now()));
-    const matched = action.navigation
+    const matched = action.download ? keptDownload(ws,op,action.download) : action.navigation
       ? hasNavigated()
       : await adapter.waitForCondition(tab, [...ws.origins], action, {timeoutMs: stepTimeoutMs, signal: op.controller.signal});
     if (op.cancel) fail('operation_cancelled');
@@ -190,7 +207,7 @@ async function performNativeWait(service, ws, tab, action, op, documentId, contr
     if (Date.now() >= deadline) fail('wait_timeout');
     const remaining = Math.min(deadline - Date.now(), op.deadline === undefined ? Infinity : op.deadline - Date.now());
     if (remaining <= 0) fail('run_timeout');
-    await delay(Math.min(100, remaining), undefined, {signal:op.controller.signal}).catch(() => {});
+    await delay(Math.min(action.download ? 20 : 100, remaining), undefined, {signal:op.controller.signal}).catch(() => {});
   }
 }
 
@@ -227,6 +244,7 @@ function outcomeAfter(before, after, computed) {
   };
   return { documentId: after.documentId, verifiedAt: new Date().toISOString(),
     textChanged: delta.textChanged, ...(delta.text && {text:delta.text.slice(0,512)}),
+    ...(delta.alerts && {alerts:delta.alerts}), ...(delta.layer && {layer:delta.layer}),
     ...(delta.changed && {changed:delta.changed.slice(0,64).map(trim)}),
     added:delta.added.slice(0,64).map(trim),
     removed:delta.removed.slice(0,64).map(trim) };
@@ -235,6 +253,9 @@ function outcomeAfter(before, after, computed) {
 export async function perform(service, ws, tab, { documentId, controlGeneration, actions, observeAfter, observationOptions }, op, { finalize = true, before = tab.lastObservation, probe } = {}) {
   const receipt = op.receipt;
   if (op.cancel) { receipt.state = 'cancelled'; receipt.phase = 'cancelled'; return; }
+  if(actions.at(-1)?.download) op.pendingDownloads=new Set();
+  if(observeAfter==='delta' && !observationOptions && tab.deltaScope && tab.deltaScope.view===before &&
+      tab.deltaScope.actor===service.actors.getStore()) observationOptions=tab.deltaScope.params;
   receipt.state = 'running';
   const hasNavigated = actions.some(a=>a.kind==='wait' && a.navigation)
     ? await trackNavigation(tab, receipt) : null;

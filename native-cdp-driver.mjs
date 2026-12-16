@@ -286,10 +286,10 @@ export class NativeCdpPage extends EventEmitter {
   // node id.  This is used for controls represented by native HTML semantics
   // that Chromium's accessibility tree exposes without an actionable node,
   // such as a visible label associated with a hidden checkbox.
-  async backendNodeForExpression(expression) {
-    await this.send('DOM.enable').catch(() => {});
+  async backendNodeForExpression(expression, contextId) {
+    if (!contextId) await this.send('DOM.enable').catch(() => {});
     const evaluated = await this.send('Runtime.evaluate', {
-      expression,
+      expression, ...(contextId && {contextId}),
       returnByValue: false,
       awaitPromise: false,
     });
@@ -319,40 +319,59 @@ export class NativeCdpPage extends EventEmitter {
     return center;
   }
 
-  async click(backendNodeId, {button = 'left', clickCount = 1, eventPage = this} = {}) {
+  async click(backendNodeId, {button = 'left', clickCount = 1, eventPage = this, resized = false} = {}) {
     await this.send('DOM.scrollIntoViewIfNeeded', {backendNodeId: Number(backendNodeId)}).catch(error => {
       if (!/method not found|unknown command|unexpected method/i.test(String(error?.message))) throw error;
     });
     const point = await this.#boxFor(backendNodeId);
     const resolved = await this.send('DOM.resolveNode', {backendNodeId: Number(backendNodeId)}).catch(() => null);
-    if (resolved?.object?.objectId) {
-      try {
-        const hit = await this.send('Runtime.callFunctionOn', {
-          objectId: resolved.object.objectId,
-          functionDeclaration: `function(point) {
-            const hit = document.elementFromPoint(point.x, point.y);
-            if (!hit || hit === this || this.contains(hit)) return null;
-            const bounds = hit.getBoundingClientRect();
-            const dialog = hit.closest?.('dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"]');
-            const targetBounds = this.getBoundingClientRect();
-            return {element: hit.localName || 'other', inDialog: !!dialog,
-              targetBounds: {x: targetBounds.x, y: targetBounds.y, width: targetBounds.width, height: targetBounds.height},
-              cause: dialog ? 'foreground_dialog' : 'element_intercepts_pointer',
-              nextAction: dialog ? 'inspect_dialog' : 'observe_target',
-              obstructionBounds: {x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height},
-              ...(dialog && (() => { const dialogBounds = dialog.getBoundingClientRect(); return {
-                dialogBounds: {x: dialogBounds.x, y: dialogBounds.y, width: dialogBounds.width, height: dialogBounds.height},
-              }; })())};
-          }`,
-          arguments: [{value: point}], returnByValue: true,
-        });
-        if (hit.result?.value && typeof hit.result.value === 'object') throw Object.assign(new Error('Target is obscured'), {
-          code: 'target_obscured',
-          obstruction: hit.result.value,
-        });
-      } finally {
-        await this.send('Runtime.releaseObject', {objectId: resolved.object.objectId}).catch(() => {});
+    if (!resolved?.object?.objectId) throw Object.assign(new Error('Target detached'),{code:'stale_ref'});
+    try {
+      const hit = await this.send('Runtime.callFunctionOn', {
+        objectId: resolved.object.objectId,
+        functionDeclaration: `function(point) {
+          const root=this.getRootNode();
+          const rect=this.getBoundingClientRect();
+          const hit=root.elementFromPoint(point.x,point.y);
+          if (hit === this || this.contains(hit)) return null;
+          if (!hit) {
+            const dialog=this.closest('dialog:modal,[role="dialog"],[role="alertdialog"]');
+            if (dialog && self===top && (rect.bottom>innerHeight || rect.right>innerWidth)) {
+              return {resize:{width:Math.ceil(Math.max(innerWidth,rect.right+20)),
+                height:Math.ceil(Math.max(innerHeight,rect.bottom+20))}};
+            }
+            return {miss:true};
+          }
+          const bounds = hit.getBoundingClientRect();
+          const dialog = hit.closest?.('dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"]');
+          const targetBounds = this.getBoundingClientRect();
+          return {element: hit.localName || 'other', inDialog: !!dialog,
+            targetBounds: {x: targetBounds.x, y: targetBounds.y, width: targetBounds.width, height: targetBounds.height},
+            cause: dialog ? 'foreground_dialog' : 'element_intercepts_pointer',
+            nextAction: dialog ? 'inspect_dialog' : 'observe_target',
+            obstructionBounds: {x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height},
+            ...(dialog && (() => { const dialogBounds = dialog.getBoundingClientRect(); return {
+              dialogBounds: {x: dialogBounds.x, y: dialogBounds.y, width: dialogBounds.width, height: dialogBounds.height},
+            }; })())};
+        }`,
+        arguments: [{value: point}], returnByValue: true,
+      });
+      const {resize,miss} = hit.result?.value ?? {};
+      if (resize && !resized && resize.width<=4096 && resize.height<=4096 && resize.width*resize.height<=8_000_000) {
+        // Only change this target's layout. Re-resolve and hit-test the same
+        // node before dispatch. Never retry an already dispatched click.
+        await this.send('Emulation.setDeviceMetricsOverride',{...resize,deviceScaleFactor:0,mobile:false});
+        try { return await this.click(backendNodeId,{button,clickCount,eventPage,resized:true}); }
+        finally { await this.send('Emulation.clearDeviceMetricsOverride').catch(()=>{}); }
       }
+      if (resize || miss || hit.exceptionDetails)
+        throw Object.assign(new Error('Target outside visible area'),{code:'target_not_actionable'});
+      if (hit.result?.value && typeof hit.result.value === 'object') throw Object.assign(new Error('Target is obscured'), {
+        code: 'target_obscured',
+        obstruction: hit.result.value,
+      });
+    } finally {
+      await this.send('Runtime.releaseObject', {objectId: resolved.object.objectId}).catch(() => {});
     }
     // Emulate renderer focus without activating the tab or taking OS focus.
     const emulatedFocus = await this.send('Emulation.setFocusEmulationEnabled', {enabled: true})
@@ -663,8 +682,23 @@ export class NativeTargetManager {
     if (!page || page.closed) return;
     if (method === 'Runtime.executionContextCreated' && params.context?.auxData?.isDefault && params.context.uniqueId)
       page.documentContexts.set(params.context.id, params.context.uniqueId);
-    if (method === 'Runtime.executionContextDestroyed') page.documentContexts.delete(params.executionContextId);
-    if (method === 'Runtime.executionContextsCleared') page.documentContexts.clear();
+    // A child can commit between a main-page observation and DOM.resolveNode.
+    // Retire only the affected isolated world, never an unrelated frame's.
+    if (method === 'Runtime.executionContextDestroyed') {
+      page.documentContexts.delete(params.executionContextId);
+      for (const [frameId,id] of page.frameContexts) {
+        if (id !== params.executionContextId) continue;
+        if (frameId === page.mainFrameId) page.invalidateExecutionContext();
+        else page.frameContexts.delete(frameId);
+        break;
+      }
+    }
+    if (method === 'Runtime.executionContextsCleared') {
+      page.documentContexts.clear();
+      page.invalidateExecutionContext();
+    }
+    if (method === 'Page.frameNavigated' && params.frame?.parentId) page.frameContexts.delete(params.frame.id);
+    if (method === 'Page.frameDetached') page.frameContexts.delete(params.frameId);
     if (method === 'Page.frameNavigated' && params.frame && !params.frame.parentId) {
       page.mainFrameId = params.frame.id;
       page.navigation.documents++;

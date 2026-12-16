@@ -45,6 +45,10 @@ export function createMcpServer() {
       }
       const result = params.name === 'capabilities'
         ? await api.capabilities({probeBrowser:args.probeBrowser, signal}) : await api.call(params.name, args, {signal});
+      if (params.name === 'observe' && result?.screenshot) {
+        const {data,mimeType,...frame}=result.screenshot;
+        return {content:[text({...result,screenshot:frame}),{type:'image',mimeType,data}]};
+      }
       if (params.name === 'captureVisual') {
         const { data, mimeType, ...geometry } = result;
         return { content: [{ type: 'image', mimeType, data }, text(geometry)] };

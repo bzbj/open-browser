@@ -26,6 +26,10 @@ function createControlReader(inspect, slot) {
   let previous = [];
   let revision;
   return (options, expected, next, keyId) => {
+    // A numeric lookup reuses the exact node selected in this isolated world.
+    // Never look up a filtered result again by its (possibly duplicate) label.
+    if (Number.isInteger(options))
+      return revision===expected ? previous[options]?.deref() ?? null : null;
     const result = inspect(options);
     if (!result) return null;
     const {nodes, summary} = result;
@@ -360,10 +364,6 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
     send: (method, params, sessionId, options) => connection.send(method, params, {...options,sessionId}),
   });
   connection.on('event', event => targets.handleEvent(event));
-  connection.on('event', ({method, sessionId, params}) => {
-    if (method === 'Runtime.executionContextDestroyed' || (method === 'Page.frameNavigated' && params.frame?.parentId))
-      targets.sessions.get(sessionId)?.invalidateExecutionContext();
-  });
   connection.on('close', () => targets.reset());
   await connection.connect();
   // Keep the target cache synchronized with renderer lifecycle events. This
@@ -1012,59 +1012,30 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
         const elements = summary.details.map((detail, index) => ({...detail, ref:previous.ids[index]}));
         return {...summary, elements};
       }
-      const snapshot = await page.snapshot({interestingOnly: true});
       const previousNativeRefs = tab.nativeRefs || new Map();
       const previousByBackend = new Map();
-      const previousByKey = Map.groupBy(previousElements || [], controlKey);
-      for (const element of previousElements || []) {
-        const native = previousNativeRefs.get(element.ref);
-        if (native !== undefined) previousByBackend.set(Number(native), element.ref);
+      for (const element of previousElements) {
+        const backend = previousNativeRefs.get(element.ref);
+        if (backend != null) previousByBackend.set(Number(backend),element.ref);
       }
-      const nodes = controls(snapshot.nodes);
-      const candidates = Map.groupBy(nodes, controlKey);
-      const candidatesByRole = Map.groupBy(nodes, node => node.role);
-      const usedRefs = new Set();
+      // Full unambiguous reads can still use one batched AX snapshot. A
+      // dialog, filtered read or duplicate needs the actual renderer object.
+      const scoped = summary.foreground || options.area || options.name || options.locator || options.region ||
+        options.elementOffset || (options.brief && summary.details.length<=24);
+      const candidates = scoped ? null : Map.groupBy(controls((await page.snapshot({interestingOnly:true})).nodes),controlKey);
       const nativeRefs = new Map();
-      let exactMatches = true;
-      const elements = await Promise.all((summary.details || []).map(async detail => {
-        const key = controlKey(detail);
-        const match = candidates.get(key)?.pop();
-        if (!match || detail.role === 'label') exactMatches = false;
-        let backendDOMNodeId = (match ?? candidatesByRole.get(detail.role)?.pop())?.backendDOMNodeId;
-        // A label for a hidden checkbox/radio is intentionally represented as
-        // an actionable label in the isolated semantic summary. Chromium's
-        // interesting AX tree may omit that label node, so resolve the exact
-        // visible label in the main world and retain its backend id.
-        if (detail.role === 'label') {
-          const wanted = JSON.stringify(detail.name);
-          backendDOMNodeId = await page.backendNodeForExpression(`(() => {
-            const wanted = ${wanted};
-            const visible = node => node.checkVisibility?.({visibilityProperty:true,opacityProperty:true}) && node.getClientRects().length;
-            const labelText = node => { const copy = node.cloneNode(true); copy.querySelectorAll('[aria-hidden="true" i],[data-open-browser-private]').forEach(child => child.remove()); return (copy.innerText || copy.textContent || '').trim().replace(/\\s+/g, ' '); };
-            return [...document.querySelectorAll('label')].find(label => visible(label) &&
-              labelText(label) === wanted);
-          })()`);
+      const contextId = page.frameContexts.get(page.mainFrameId);
+      const elements = await Promise.all(summary.details.map(async (detail,index) => {
+        const matches = candidates?.get(controlKey(detail));
+        let backend = matches?.length===1 && detail.role!=='label' ? matches[0].backendDOMNodeId : undefined;
+        if (!backend && contextId) {
+          backend = await page.backendNodeForExpression(
+            `globalThis[${readerKey}]?.(${index},${JSON.stringify(revision)})`,contextId);
         }
-        if (!backendDOMNodeId && detail.role !== 'label') {
-          const role = JSON.stringify(detail.role);
-          const name = JSON.stringify(detail.name);
-          backendDOMNodeId = await page.backendNodeForExpression(`(() => {
-            const role = ${role}, wanted = ${name};
-            const visible = node => node.checkVisibility?.({visibilityProperty:true,opacityProperty:true}) && node.getClientRects().length;
-            return [...document.querySelectorAll('[role]')].find(node => visible(node) && node.getAttribute('role') === role &&
-              ((node.getAttribute('aria-label') || node.innerText || node.textContent || '').trim().replace(/\\s+/g, ' ') === wanted));
-          })()`);
-        }
-        if (!backendDOMNodeId) return {...detail, ref: randomUUID()};
-        let ref = previousByBackend.get(Number(backendDOMNodeId));
-        if (!ref || usedRefs.has(ref)) {
-          const priorCandidates = previousByKey.get(key) || [];
-          if (priorCandidates.length === 1 && !usedRefs.has(priorCandidates[0].ref)) ref = priorCandidates[0].ref;
-        }
-        ref ||= randomUUID();
-        usedRefs.add(ref);
-        nativeRefs.set(ref, backendDOMNodeId);
-        return {...detail, ref};
+        if (!backend) throw Object.assign(new Error('Observation changed'),{code:'stale_observation'});
+        const ref = previousByBackend.get(Number(backend)) || randomUUID();
+        nativeRefs.set(ref,backend);
+        return {...detail,ref};
       }));
       // Keep retired backend ids addressable until the next document
       // generation. This lets action dispatch report stale_ref for an old
@@ -1073,7 +1044,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
         if (!nativeRefs.has(ref)) nativeRefs.set(ref, backend);
       }
       tab.nativeRefs = nativeRefs;
-      tab.nativeControlBinding = exactMatches ? {revision, refs:nativeRefs, ids:elements.map(element => element.ref)} : undefined;
+      tab.nativeControlBinding = {revision, refs:nativeRefs, ids:elements.map(element => element.ref)};
       tab.nativePage = page;
       tab.nativeDocumentGeneration = page.documentGeneration;
       return {...summary, elements};

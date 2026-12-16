@@ -57,6 +57,8 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
       }
       return;
     }
+    if (call.method==='observe' && call.params.expand?.includes('screenshot'))
+      return res.end(JSON.stringify({result:{text:'Report',screenshot:{frameId:'mock',data:'YWJj',mimeType:'image/png'}}}));
     const reply = call.method === 'getOperation'
       ? { error: { code: 'NOT_FOUND', message: '找不到此操作。', details: { path: '$.operationId', reason: 'must identify an existing operation', example: { operationId: 'example' } } } }
       : { result: { echo: call } };
@@ -97,10 +99,19 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
     await assert.rejects(mcp.callTool({ name: 'observe', arguments: { workspaceId: 'missingPage' } }));
     assert.equal(calls.length, 3, 'forbidden clients and invalid tools must not reach the local API');
 
+    const expanded = await mcp.callTool({name:'observe',arguments:{...handle,brief:true,expand:['geometry','screenshot']}});
+    assert.deepEqual(JSON.parse(expanded.content[0].text),{text:'Report',screenshot:{frameId:'mock'}});
+    assert.deepEqual(expanded.content[1],{type:'image',mimeType:'image/png',data:'YWJj'});
     const filtered = {...handle, name:'Export', limit:20, frameControls:true,
       region:{x:0,y:0,width:400,height:300}};
     for (const [method, args] of [
       ['capabilities', {probeBrowser:true}],
+      ['listOrdinaryTabs', {}],
+      ['moveTabToWorkspace', {workspaceId:handle.workspaceId, tabId:'ordinary'}],
+      ['observe', {...handle,brief:true,expand:['geometry','background']}],
+      ['observe', {...handle,brief:true,area:'Billing'}],
+      ['observeAndAct', {...handle,brief:true,area:'Billing',operationId:'export-1',observeAfter:'delta',
+        actions:[{kind:'click',ref:'export'},{kind:'wait',download:{state:'kept',filename:'report.csv'}}]}],
       ['observe', filtered], ['observe', {...handle, cursor:'next'}],
       ['listDownloads', {workspaceId:handle.workspaceId}],
       ['cancelDownload', {workspaceId:handle.workspaceId, downloadId:'file'}],

@@ -2,7 +2,7 @@
 
 ## Agent 控制时的输入保护
 
-工作区进入 `agent` 状态后，受管页面会拦截人工鼠标、触控板和键盘输入。服务在派发 Agent 动作时短暂放行，完成后重新锁定。地址栏、标签栏和工作区控制条仍可使用。用户可通过工具栏接管，macOS 也可点击页面底部的 **人工接管**。点击 **交回 Agent** 后，用 `reattachPage` 获取新观察再继续。
+标签页进入 `agent` 状态后，该页会拦截人工鼠标、触控板和键盘输入。服务在派发 Agent 动作时短暂放行，完成后重新锁定。地址栏、标签栏和工作区控制条仍可使用。用户可通过工具栏接管，macOS 也可点击页面底部的 **人工接管**。手动接管只影响当前页。通过 `getWorkspace` 查看各页的 `mode`，其他由 Agent 控制的标签页可以继续操作。点击 **交回 Agent** 后，用 `reattachPage` 获取新观察再继续。
 
 桌面版默认用 `fallback` 在受管页捕获输入。`getWorkspace` 返回的 `security.inputGuard` 表示输入保护方式。`native` 需要带输入保护补丁的 Chromium。两种模式都使用自研原生 CDP 驱动。
 
@@ -43,8 +43,11 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 
 ### 长页面、弹窗和下载
 
+- 已知目标直接按名称或精确定位条件查找。探索时用 `brief:true`，在前 512 个控件中优先展示有区分度的操作和命名区域，默认返回 12 个控件和 480 字符。查看 `overview.alerts`、`dialogOverflow`、`hasFrames` 及 `areas`（最多 8 组）。数量仅统计扫描范围，`partial:true` 提示扫描或分组达到上限。可翻页，或用 `{"area":"账单","brief":true}` 展开区域。大量不同控件缺少明确分组时，可重新观察并提高 `limit`（最多 180），减少逐页读取。同名区域合并，操作前核实目标唯一。
+- 用相同筛选条件调用 `observeAndAct` 加 `observeAfter:"delta"`，检查提示、前景层及控件变化。导出时可在动作末尾追加 `{"kind":"wait","download":{"state":"kept","filename":"report.csv"},"timeoutMs":5000}`。不知道文件名可省略 filename。用 `receipt.download.outputId` 读取并核对内容，超时先检查下载记录再考虑重试。
+- 按需组合 `overview.expand` 中的选项。例如 `{"name":"导出","expand":["geometry","background"]}` 返回前景匹配控件的位置、中心点命中情况、是否在视口内、是否有可滚动容器，以及最多 1200 字符的只读背景摘要，不含背景操作引用。精简模式下可用 `"options"` 展开下拉框选项。数组中加入 `"screenshot"` 可同时取脱敏截图，MCP 单独返回图片块。遇到 `screenshotError` 可继续使用文字和控件。
 - `observe` 返回 `truncated:true` 和 `nextCursor` 时，把页面句柄与 `cursor:nextCursor` 一起传给下一次 `observe`。知道目标名称时可直接传 `name` 做子串匹配。也可以传 `region:{x,y,width,height}` 按页面视口 CSS 像素选区。每批控件数量可用 `limit` 指定，取值 1 到 180。收到 `stale_cursor` 时重新观察。
-- 点击持续被遮罩挡住会以 `target_obscured` 结束。读取最新页面、等待遮罩消失后，用新的操作号点击。收到 `inspect_before_retry` 时，先查站点提交结果再决定下一步。
+- 收到 `target_obscured` 时先核对遮挡物是否就是目标弹窗。遇到同名按钮时，把定位范围限定到前景弹窗，展开 `geometry` 核对位置。必要时用 `spatial` 在弹窗内滚动并重新截图，画面不再变化就停止滚动。只点击清楚可见且已确认的目标。导出后核对下载事件或 `listDownloads`，单次点击完成不能证明导出成功。收到 `inspect_before_retry` 时先查站点结果。
 - 登录流程从一次受管点击打开获准的 HTTP(S) 地址后，读操作回执的 `openedPageIds`。延迟开窗时也可通过 `getWorkspace` 找到发起这次操作的子页，以其句柄继续登录。
 - Agent 控制期间的下载自动交付。用 `listDownloads` 按 `downloadId` 查询，等到 `state:"kept"` 并获得 `outputId` 后再结束任务。如有错误先处理。人工控制期间下载的文件仍由用户选择是否保留。
 - `listOutputs` 返回本地清单。`readOutput` 按 `offset` 和 `limit`（最多 64 KiB）读取 base64 分块，使用 `nextOffset` 续读。输出接口默认保留 24 小时，本地交付副本单独保留。
@@ -74,4 +77,4 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 
 当 `observe` 返回 `blockedRequests` 或 `getWorkspace` 返回 `blockedOrigins` 时，先核对来源和资源类型。用户或 Agent 取得当前工作区控制权后，可用 `grantOrigin` 传入最新 `controlGeneration`、完整 `origin` 和 `scope`。`resource` 只放行图片、字体、样式和媒体，`navigation` 才允许文档和脚本等完整站点能力。授权后重新 `observe` 或重新执行原操作。
 
-<!-- source-sha256: 25732d6ffafd5cdc8796fe52215acf00a090cab5bdbe70fa906f1c5ce4fbd7cb -->
+<!-- source-sha256: 6a94082de64d8661307d580ad7bba77aeafb593693b2297c3f280462f193e8e9 -->

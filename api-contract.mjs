@@ -28,6 +28,8 @@ const action = {
     object({ kind: { const: 'wait' }, text: id, timeoutMs:{type:'integer',minimum:1,maximum:10000} }, ['kind','text']),
     object({kind:{const:'wait'},url:{type:'string',format:'uri'},timeoutMs:{type:'integer',minimum:1,maximum:10000}},['kind','url']),
     object({kind:{const:'wait'},absent:object({role:id,name:id}),timeoutMs:{type:'integer',minimum:1,maximum:10000}},['kind','absent']),
+    object({kind:{const:'wait'},download:object({state:{const:'kept'},filename:{type:'string',minLength:1,maxLength:256}},['state']),
+      timeoutMs:{type:'integer',minimum:1,maximum:10000}},['kind','download']),
     object({kind:{const:'wait'},navigation:{const:'commit'},timeoutMs:{type:'integer',minimum:1,maximum:10000}},['kind','navigation']),
     object({kind:{const:'wait'},element:object({role:id,name:id,checked:{enum:[true,false,'mixed']},pressed:{enum:[true,false,'mixed']},expanded:{type:'boolean'},selected:{type:'boolean'}},['role','name']),timeoutMs:{type:'integer',minimum:1,maximum:10000}},['kind','element']),
     object({kind:{const:'setChecked'},ref:id,checked:{type:'boolean'}}),
@@ -48,7 +50,7 @@ const exportHistory = {...workspace,
   limit:{type:'integer',minimum:1,maximum:100}, maxItems:{type:'integer',minimum:1,maximum:1000}};
 const semanticTarget=object({role:id,name:id,within:object({role:id,name:id})},['role','name']);
 const observationFields = {
-  ...page, includeFrames:{type:'boolean'}, frameControls:{type:'boolean'}, locator:semanticTarget,
+  ...page, brief:{type:'boolean'}, area:{type:'string',minLength:1,maxLength:100}, includeFrames:{type:'boolean'}, frameControls:{type:'boolean'}, locator:semanticTarget,
   cursor:id, limit:{type:'integer',minimum:1,maximum:180}, name:id, region,
 };
 const expectedState=object({checked:{enum:[true,false,'mixed']},pressed:{enum:[true,false,'mixed']},
@@ -98,8 +100,11 @@ const definitions = {
   previewFinish: ['Preview which pages will stay open and which will close. Pass previewId to finishWorkspace to require this plan.',{...workspace,keepPageIds:{type:'array',uniqueItems:true,items:id}}],
   getWorkspace: ['Read workspace control, page availability and extension synchronization. Supply profileId to verify the expected profile.', {...workspace,profileId:id},['workspaceId']],
   openPage: ['Open a page in the workspace.', { ...workspace, url: { type: 'string', format: 'uri' } }],
-  observe: ['Read visible controls. Continue a truncated observation with nextCursor or filter by name or viewport region. After stale_ref, stale_document or user handoff, observe again before acting.', observationFields, Object.keys(page)],
-  observeAndAct: ['Observe the current page and submit an ordered action batch through one service request. The service binds the actions to the returned document and control generation before queueing them. Read receipt.outcome.after as the stable post-action result.', {
+  observe: ['For a known target use locator or name directly. Otherwise use brief for ranked controls, areas and alerts. Pass area to inspect a named group, expand for geometry, options, background or a masked screenshot, or cursor to continue.', {
+    ...observationFields,
+    expand:{type:'array',uniqueItems:true,maxItems:4,items:{type:'string',enum:['geometry','background','screenshot','options']}}
+  }, Object.keys(page)],
+  observeAndAct: ['Reuse the same observation scope and fresh refs. Use observeAfter delta to read changed controls, alerts and layer. To verify a new file, end the batch with a wait for download state kept and check receipt.download.', {
     ...observationFields,
     operationId:id, waitMs:{type:'integer',minimum:1,maximum:10000}, timeoutMs:{type:'integer',minimum:1,maximum:60000},
     observeAfter:{enum:['full','delta']},

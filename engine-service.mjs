@@ -108,7 +108,7 @@ const statusQueries = new Set(['getWorkspace', 'visualStatus', 'listDownloads', 
   'listUploads', 'getOperation', 'diagnoseOperation', 'listOperations', 'listEvents', 'eventCursor',
   'waitForEvent', 'getRecoverySummary', 'exportWorkspaceHistory']);
 
-const observationScopeKeys = Object.freeze(['name', 'region', 'locator', 'limit', 'frameControls', 'includeFrames', 'cursor']);
+const observationScopeKeys = Object.freeze(['brief', 'area', 'name', 'region', 'locator', 'limit', 'frameControls', 'includeFrames', 'cursor']);
 
 function observationScope(params = {}) {
   const scope = {};
@@ -417,7 +417,8 @@ export class BrowserService {
         return { workspaceId: ws.id, pageId: tab.id, closed: true };
       }
       case 'previewPage': return this.previewPage(ws, this.tab(ws, params.pageId));
-      case 'observeReadOnly': return this.enqueue(ws, () => this.observe(ws, this.tab(ws, params.pageId), params, true),
+      case 'observeReadOnly':
+      case 'observe': return this.enqueue(ws, () => this.inspectPage(ws, this.tab(ws, params.pageId), params, method==='observeReadOnly'),
         { kind:'observe', pageId:params.pageId });
       case 'showPage':
         if (pageControl(ws, this.tab(ws, params.pageId)).mode !== 'human') fail('not_in_human_control');
@@ -427,8 +428,6 @@ export class BrowserService {
         this.checkSearchRetry(clientId, params.url);
         return this.open(ws, params.url, job);
       }, { kind: 'openPage' });
-      case 'observe': return this.enqueue(ws, () => this.observe(ws, this.tab(ws, params.pageId), params),
-        { kind: 'observe', pageId: params.pageId });
       case 'observeAndAct': return this.observeAndAct(ws, params);
       case 'act': return this.act(ws, params);
       case 'setCredential': return this.setCredential(ws, params);
@@ -792,6 +791,7 @@ export class BrowserService {
       const resourceId=ws.downloads.receive(tab.id,artifact);
       if (!resourceId) return;
       const op=[...ws.jobs].find(job=>job.pageId===tab.id && job.dispatched);
+      op?.pendingDownloads?.add(resourceId);
       this.store.event(ws.owner,ws.id,'download','receiving',op?.receipt.operationId,null,{pageId:tab.id,resourceId});
     };
     if (!page.nativePage) page.on('download', downloaded);
@@ -1182,6 +1182,7 @@ export class BrowserService {
       const resourceId = ws.downloads.receiveNative(tab.id, item);
       if (!resourceId) return;
       const op = [...ws.jobs].find(job => job.pageId === tab.id && job.dispatched);
+      op?.pendingDownloads?.add(resourceId);
       this.store.event(ws.owner, ws.id, 'download', 'receiving', op?.receipt.operationId, null, {pageId:tab.id, resourceId});
       const readCurrent = () => {
         const tracker = tab.nativeDownloadTracker;
@@ -1251,6 +1252,25 @@ export class BrowserService {
       text: observationText(ws, result.text, result.textWindowInfo) };
   }
 
+  async inspectPage(ws,tab,params,readOnly) {
+    const view=await this.observe(ws,tab,params,readOnly);
+    if (!params.expand?.includes('screenshot')) return view;
+    // Capture on the same page lane. Never cache pixels on tab.lastObservation,
+    // an operation receipt or a continuation cursor.
+    let frame;
+    try { frame=await this.visual.capture(ws,tab,this.actors.getStore(),{},'agent'); }
+    catch (error) {
+      if (!['frame_busy','visual_disabled','visual_redaction_unavailable','invalid_visual_region'].includes(error.code)) throw error;
+      this.requireControl(ws,view.controlGeneration,tab);
+      if (tab.documentId!==view.documentId) fail('stale_observation');
+      return {...view,screenshotError:error.code};
+    }
+    if (view.documentId!==frame.documentId || view.controlGeneration!==frame.controlGeneration ||
+        ws.pages.get(tab.id)!==tab) fail('stale_observation');
+    this.store.event(ws.owner,ws.id,'visual_capture','completed',null,null,frame);
+    return {...view,screenshot:frame};
+  }
+
   observationRequest(tab,ws,params,readOnly) {
     const actor=this.actors.getStore();
     if(params.cursor!==undefined) {
@@ -1261,7 +1281,11 @@ export class BrowserService {
           (entry.request.frameControls && entry.frameRevision!==tab.frameRevision)) fail('stale_cursor');
       return entry.request;
     }
-    const {name,region,locator,limit=180,frameControls=false,includeFrames=false}=params;
+    const {name,area,region,locator,brief=false,expand=[],limit=brief?12:180,frameControls=false,includeFrames=false}=params;
+    if(area!==undefined && (typeof area!=='string' || !area.trim() || area.length>100 ||
+        includeFrames || frameControls || locator)) fail('invalid_params');
+    if (typeof brief!=='boolean' || !Array.isArray(expand) || expand.length>4 || new Set(expand).size!==expand.length ||
+        expand.some(key=>!['geometry','background','screenshot','options'].includes(key))) fail('invalid_params');
     if(locator !== undefined) {
       const valid = obj => obj && typeof obj.role==='string' && obj.role.trim() && obj.role.length<=80 &&
         typeof obj.name==='string' && obj.name.trim() && obj.name.length<=160;
@@ -1272,7 +1296,8 @@ export class BrowserService {
        (name!==undefined && (typeof name!=='string' || !name.trim() || name.length>160)) ||
        (region!==undefined && (!region || !['x','y','width','height'].every(k=>Number.isSafeInteger(region[k])) ||
           region.x<0 || region.y<0 || region.width<=0 || region.height<=0))) fail('invalid_params');
-    return {name,region,locator,limit,frameControls,includeFrames};
+    return {name,area,region,locator,limit,frameControls,includeFrames,
+      ...(brief && {brief,textLimit:480}),expand:expand.filter(key=>key!=='screenshot')};
   }
 
   continuation(tab,ws,readOnly,request,mainNext,frameNext) {
@@ -1321,7 +1346,8 @@ export class BrowserService {
       : await this.nativeAdapter.observeControls(tab, origins, options, previous, probe);
     check();
 
-    const clean = ({ref, name, options:choices, ...state}) => ({
+    const clean = ({ref, name, area, options:choices, ...state}) => ({
+      ...(area && {area:redact(ws,area)}),
       ...(!readOnly && ref && {ref}), ...state, name:redact(ws,name),
       ...(!readOnly && choices && {options:choices.map(option=>({
         value:redact(ws,option.value), label:redact(ws,option.label)
@@ -1332,6 +1358,11 @@ export class BrowserService {
       ...frame, ...(frameControls && {frameId,documentId,elements:(elements || []).map(clean)})
     }));
     const view = {observationId:randomUUID(), documentId, controlGeneration,
+      ...(summary.overview && {overview:{...summary.overview,title:redact(ws,summary.overview.title).slice(0,160),
+        ...(summary.overview.alerts && {alerts:summary.overview.alerts.map(s=>redact(ws,s).slice(0,160))}),
+        ...(summary.overview.areas && {areas:summary.overview.areas.map(a=>({...a,name:redact(ws,a.name)}))}),
+        ...(summary.overview.headings && {headings:summary.overview.headings.map(h=>redact(ws,h).slice(0,100))}),
+        expand:[...summary.overview.expand.filter(key=>!readOnly || key!=='options'),...(this.canvasAccess(ws,tab).visual?['screenshot']:[])]}}),
       text:observationText(ws,summary.text,summary.textWindowInfo), elements};
     if (!readOnly) {
       tab.nativeElements = new Map(elements.map(element=>[element.ref,element]));
@@ -1347,9 +1378,12 @@ export class BrowserService {
       }
       tab.strictLocator = options.locator;
       tab.lastObservation = view;
+      tab.deltaScope = request.brief || request.area ? {actor,view,params:observationScope(params)} : undefined;
     }
     return {workspaceId:ws.id, pageId:tab.id, ...view,
       ...(!readOnly && summary.hasCanvas && {canvas:{inspect:'canvasSnapshot', ...this.canvasAccess(ws,tab)}}),
+      ...(summary.background && {background:{text:redact(ws,summary.background.text).slice(0,1200),
+        truncated:summary.background.more}}),
       ...(summary.foreground && {foreground:{...summary.foreground,name:redact(ws,summary.foreground.name)}}),
       ...observationMatch(ws,summary.match), ...this.continuation(tab,ws,readOnly,request,summary.next,frameResult?.next),
       ...((frames?.length || (readOnly && frames)) && {frames}),
@@ -1399,7 +1433,12 @@ export class BrowserService {
         continue;
       }
       if (action?.kind === 'wait') {
-        if ([action.text, action.url, action.element, action.absent, action.navigation].filter(value => value !== undefined).length !== 1) fail('invalid_actions');
+        if ([action.text, action.url, action.element, action.absent, action.navigation, action.download].filter(value => value !== undefined).length !== 1) fail('invalid_actions');
+        if (action.download !== undefined) {
+          if (action.download?.state!=='kept' || action!==actions.at(-1) ||
+              !actions.slice(0,-1).some(step=>step.kind!=='wait')) fail('invalid_actions');
+          if (action.download.filename!==undefined) stringParam(action.download.filename,256);
+        }
         if (action.text !== undefined) stringParam(action.text, 256);
         if (action.url !== undefined) webOrigin(stringParam(action.url, 65536));
         if (action.navigation !== undefined && action.navigation !== 'commit') fail('invalid_actions');

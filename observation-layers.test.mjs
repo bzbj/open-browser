@@ -1,0 +1,195 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
+import {once} from 'node:events';
+import {randomUUID} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
+import {launchBrowser} from './control.mjs';
+import {BrowserService} from './engine-service.mjs';
+
+test('layered observations separate background context, exact controls, clipping and pixels',async t=>{
+  const files = [];
+  const server=createServer((req,res)=>{
+    const [,kind,file]=req.url.split('/');
+    if(file==='sample.csv'){
+      files.push(kind);
+      return res.writeHead(200,{'content-disposition':'attachment; filename=sample.csv','content-type':'text/csv'}).end('sample,1');
+    }
+    res.writeHead(200,{'content-type':'text/html'}).end(`<!doctype html><title>Reports</title>
+      <style>button{width:110px;height:35px}body{overflow:hidden;margin:0}
+      section{position:fixed;top:20px;left:200px;width:320px;background:white;z-index:2;
+      ${kind==='scroll'?'height:180px;overflow:auto':kind==='clip'?'height:180px;overflow:clip':''}}</style>
+      <main><h1>Transaction history</h1><button onclick="window.bg++">Export</button>
+      <select aria-label="Format"><option value="csv">CSV</option><option value="xlsx">Excel</option></select>
+      <span data-open-browser-private>Secret</span><span inert>Hidden</span><input value="Password">
+      ${'<button>Row</button>'.repeat(205)}</main>
+      <script>window.bg=0;window.fg=0</script>
+      <div style="position:fixed;inset:0;background:#0004"></div>
+      <section role="dialog" aria-label="Excel" ${kind==='custom'?'':'aria-modal="true"'}>
+        <div style="height:${['scroll','clip','fixed'].includes(kind)?590:70}px">File format</div>
+        <button onclick="if(event.isTrusted){window.fg++;location.href='/${kind}/sample.csv'}">Export</button>
+      </section>`);
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  const browser=await launchBrowser({headless:true}),svc=new BrowserService(browser);
+  t.after(async()=>{await svc.shutdown();await browser.close();server.closeAllConnections();server.close();});
+  const call=(method,params)=>svc.call(method,params,'test');
+  for(const kind of ['visible','custom','scroll','fixed','clip']) await t.test(kind,async()=>{
+    const {workspaceId}=await call('createWorkspace',{name:kind});
+    const handle=await call('openPage',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/'+kind});
+    const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    const view=await call('observe',{...handle,brief:true});
+    assert.equal(view.foreground?.name,'Excel');
+    assert.equal(view.elements.length,1);
+    assert.equal(view.screenshot,undefined);
+    assert.doesNotMatch(JSON.stringify(view),/Transaction history|Secret|Hidden|Password/);
+    assert.ok(view.overview.expand.includes('background'));
+    const locator={role:'button',name:'Export',within:{role:'dialog',name:'Excel'}};
+    const expanded=await call('observe',{...handle,locator,expand:['geometry','background','screenshot']});
+    assert.equal(expanded.match.status,'unique');
+    assert.match(expanded.background.text,/Transaction history/);
+    assert.doesNotMatch(JSON.stringify(expanded.background),/File format|Secret|Hidden|Password|"ref"/);
+    assert.equal(expanded.screenshot.documentId,view.documentId);
+    assert.equal(expanded.screenshot.mimeType,'image/png');
+    const [button]=expanded.elements;
+    assert.equal(button.ref,view.elements[0].ref);
+    assert.equal(button.geometry.bounds.x,200);
+    assert.equal(button.geometry.hit,['visible','custom'].includes(kind));
+    assert.equal(button.geometry.scrollable,kind==='scroll');
+    const reader=await call('observeReadOnly',{...handle,expand:['background','geometry']});
+    assert.equal(reader.elements[0].ref,undefined);
+    const {nextCursor}=await call('eventCursor',{workspaceId});
+    const operationId=randomUUID();
+    await call('act',{...handle,documentId:expanded.documentId,controlGeneration:expanded.controlGeneration,
+      operationId,actions:[{kind:'click',ref:button.ref}]});
+    const r=await call('getOperation',{workspaceId,operationId,waitMs:4000});
+    if(kind==='clip') {
+      assert.notEqual(r.state,'completed');
+      assert.ok(!files.includes(kind));
+    }else{
+      assert.equal(r.state,'completed',r.error);
+      const ev=await call('waitForEvent',{...handle,after:nextCursor,kind:'download',timeoutMs:2500});
+      assert.ok(ev.event);
+      assert.equal(files.filter(v=>v===kind).length,1);
+    }
+    await delay(50);
+    assert.deepEqual(await tab.page.evaluate(()=>[window.bg,window.fg]),[0,kind==='clip'?0:1]);
+    assert.equal(await tab.page.evaluate(()=>innerHeight),view.overview.viewport.height);
+    if(kind==='visible') {
+      await tab.page.evaluate(()=>{
+        document.querySelector('section').remove();
+        document.querySelector('body > div').remove();
+      });
+      const brief=await call('observe',{...handle,brief:true});
+      assert.equal(brief.elements.length,12);
+      assert.deepEqual(brief.overview.headings,['Transaction history']);
+      assert.ok(brief.text.length<=480 && brief.nextCursor);
+      assert.ok(brief.overview.expand.includes('options'));
+      assert.equal(brief.elements.find(el=>el.role==='combobox').options,undefined);
+      const formats=await call('observe',{...handle,brief:true,name:'Format',expand:['options']});
+      assert.deepEqual(formats.elements[0].options.map(o=>o.value),['csv','xlsx']);
+      const visual=svc.visual;
+      visual.enabled=false;
+      try {
+        const fallback=await call('observe',{...handle,brief:true,expand:['screenshot']});
+        assert.equal(fallback.screenshotError,'visual_disabled');
+        assert.equal(fallback.overview.expand.includes('screenshot'),false);
+        assert.equal(fallback.elements.length,12);
+      } finally {visual.enabled=true;}
+      assert.equal(brief.overview.layer,'page');
+      assert.equal(brief.overview.expand.includes('background'),false);
+      assert.equal((await call('observe',{...handle,cursor:brief.nextCursor})).elements.length,12);
+      assert.equal((await call('observe',handle)).elements.length,180);
+      await assert.rejects(call('observe',{...handle,expand:['other']}),{code:'invalid_params'});
+    }
+    await call('closeWorkspace',{workspaceId});
+  });
+});
+
+test('brief observation groups landmarks, preserves every control, scopes deltas and checks new files', async t=>{
+  const server=createServer((req,res)=>{
+    if(req.url==='/report.csv') return res.writeHead(200,{'content-type':'text/csv',
+      'content-disposition':'attachment; filename=report.csv'}).end('key,value');
+    res.writeHead(200,{'content-type':'text/html'}).end(`<!doctype html><title>Accounts</title>
+      <section aria-label="History">${Array.from({length:150},(_,i)=>'<button>Row '+i+'</button>').join('')}</section>
+      <section aria-label="Billing">
+        <button onclick="document.querySelector('[role=status]').textContent='Saved'">Apply</button>
+        <button onclick="location.href='/report.csv'">Export</button>
+        <button>Ignore</button>
+      </section>
+      <div role="status">Pending</div><section data-open-browser-private aria-label="Private">
+        <button>Danger</button><span role="alert">Secret</span></section>`);
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  const browser=await launchBrowser({headless:true}),svc=new BrowserService(browser);
+  t.after(async()=>{await svc.shutdown();await browser.close();server.closeAllConnections();server.close();});
+  const call=(method,params)=>svc.call(method,params,'owner');
+  const {workspaceId}=await call('createWorkspace',{name:'Overview'});
+  const handle=await call('openPage',{workspaceId,url:'http://127.0.0.1:'+server.address().port});
+  const first=await call('observe',{...handle,brief:true});
+  assert.deepEqual(first.overview.areas,[{name:'History',controls:150},{name:'Billing',controls:3}]);
+  assert.deepEqual(first.overview.alerts,['Pending']);
+  assert.doesNotMatch(JSON.stringify(first),/Secret|Danger|Private/);
+  assert.equal(first.overview.controls,153);
+  assert.ok(first.elements.some(el=>el.name==='Export' && el.area==='Billing'));
+  const names=[];
+  for(let page=first;page;page=page.nextCursor && await call('observe',{...handle,cursor:page.nextCursor})) {
+    names.push(...page.elements.map(el=>el.name));
+    assert.ok(names.length<=153);
+  }
+  assert.equal(new Set(names).size,153);
+  const scope={...handle,brief:true,area:'Billing'};
+  const billing=await call('observe',scope);
+  assert.match(billing.text,/Export/);
+  assert.doesNotMatch(billing.text,/Row|Pending/);
+  assert.deepEqual(billing.elements.map(el=>el.name),['Apply','Export','Ignore']);
+  const {receipt}=await call('observeAndAct',{...scope,operationId:randomUUID(),observeAfter:'delta',waitMs:4000,
+    actions:[{kind:'click',ref:billing.elements[0].ref}]});
+  assert.equal(receipt.state,'completed',receipt.error);
+  assert.deepEqual(receipt.delta.alerts,['Saved']);
+  assert.deepEqual(receipt.outcome.after.alerts,['Saved']);
+  assert.deepEqual(receipt.delta.added,[]);
+  assert.deepEqual(receipt.delta.removed,[]);
+  assert.equal(receipt.delta.textChanged,false);
+  const stored=svc.store.get('owner',workspaceId,receipt.operationId).receipt;
+  assert.deepEqual(stored.outcome.after.alerts,['Saved']);
+  const history=await call('exportWorkspaceHistory',{workspaceId});
+  assert.doesNotMatch(JSON.stringify(history),/Saved|Pending|Secret/);
+  const readonly=await call('observeReadOnly',scope);
+  assert.ok(readonly.elements.length===3 && readonly.elements.every(el=>!el.ref));
+  await assert.rejects(call('observe',{...scope,frameControls:true}),{code:'invalid_params'});
+  await assert.rejects(call('observe',{...scope,area:' '}),{code:'invalid_params'});
+  const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+  await tab.page.evaluate(()=>{
+    document.querySelector('section').insertAdjacentHTML('beforeend',
+      Array.from({length:370},(_,i)=>'<button>Row '+(i+150)+'</button>').join(''));
+  });
+  let section=await call('observe',{...handle,brief:true,limit:180});
+  assert.equal(section.overview.partial,true);
+  const all=[];
+  while(section) {
+    all.push(...section.elements.map(el=>el.name));
+    assert.ok(all.length<=523);
+    section=section.nextCursor && await call('observe',{...handle,cursor:section.nextCursor});
+  }
+  assert.equal(new Set(all).size,523);
+  const download=async(name,timeoutMs)=>{
+    const view=await call('observe',{...handle,locator:{role:'button',name}});
+    assert.equal(view.match.status,'unique');
+    const operationId=randomUUID();
+    await call('act',{...handle,operationId,documentId:view.documentId,controlGeneration:view.controlGeneration,
+      actions:[{kind:'click',ref:view.elements[0].ref},{kind:'wait',download:{state:'kept',filename:'report.csv'},timeoutMs}]});
+    return call('getOperation',{workspaceId,operationId,waitMs:5000});
+  };
+  const ok=await download('Export',3000);
+  assert.equal(ok.state,'completed',ok.error);
+  assert.deepEqual(svc.store.get('owner',workspaceId,ok.operationId).receipt.download,ok.download);
+  assert.equal(ok.download.state,'kept');
+  const chunk=await call('readOutput',{workspaceId,outputId:ok.download.outputId});
+  assert.equal(Buffer.from(chunk.data,'base64').toString(),'key,value');
+  const missing=await download('Ignore',120);
+  assert.equal(missing.error,'wait_timeout');
+  assert.equal(missing.download,undefined);
+  assert.equal((await call('listDownloads',{workspaceId})).length,1);
+  await call('closeWorkspace',{workspaceId});
+});

@@ -19,9 +19,9 @@ export function inspectDocument(options = {}) {
     return r.right>region.x && r.left<region.x+region.width && r.bottom>region.y && r.top<region.y+region.height;
   }
   const protectedText='script,style,noscript,canvas,input,textarea,select,[contenteditable]';
-  function* walk(root,mask) {
+  function* walk(root,mask,omit) {
     const skip = mask === NodeFilter.SHOW_TEXT ? excluded + ',' + protectedText : excluded;
-    const filter = node => node.nodeType === Node.ELEMENT_NODE && node.matches(skip)
+    const filter = node => node.nodeType === Node.ELEMENT_NODE && (node === omit || node.matches(skip))
       ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
     const walker = root => document.createTreeWalker(root, mask | NodeFilter.SHOW_ELEMENT, filter);
     const stack=[walker(root)];
@@ -41,13 +41,13 @@ export function inspectDocument(options = {}) {
       yield node;
     }
   }
-  function textWindow(root,limit,offset=0,scoped=false) {
+  function textWindow(root,limit,offset=0,scoped=false,omit) {
     let content='',position=0;
     if (root.nodeType === Node.ELEMENT_NODE && composedMatch(root, protectedText)) return {text:'',more:false};
-    for(const node of walk(root,NodeFilter.SHOW_TEXT)) {
+    for(const node of walk(root,NodeFilter.SHOW_TEXT,omit)) {
       if(node.nodeType!==Node.TEXT_NODE) continue;
       const el=node.parentElement || node.getRootNode().host;
-      if(!el || !visible(el) || composedMatch(el,protectedText) || (scoped && !intersects(el))) continue;
+      if(!el || !visible(el) || composedMatch(el,protectedText) || (scoped && (!intersects(el) || (options.area && areaFor(el)!==options.area)))) continue;
       const value=node.textContent.trim();
       if(!value) continue;
       const piece=(position?' ':'')+value;
@@ -60,17 +60,27 @@ export function inspectDocument(options = {}) {
   }
   const visibleText=(root,limit)=>textWindow(root,limit).text;
   // Native top-layer dialogs follow paint order, which can differ from DOM order.
-  const modalSelector='dialog:modal,[role="dialog"][aria-modal="true"],[role="alertdialog"][aria-modal="true"]';
+  const modalSelector='dialog:modal,[role="dialog"],[role="alertdialog"]';
   const dialogs=[...document.querySelectorAll(modalSelector)];
   for(let focused=document.activeElement;focused?.shadowRoot?.activeElement;) {
     const root=focused.shadowRoot;
     dialogs.push(...root.querySelectorAll(modalSelector));
     focused=root.activeElement;
   }
-  const painted=dialogs.filter(el=>el.checkVisibility({visibilityProperty:true,opacityProperty:true}) && el.getClientRects().length);
+  const painted=dialogs.filter(el=>{
+    if (!el.checkVisibility({visibilityProperty:true,opacityProperty:true}) || !el.getClientRects().length) return false;
+    if (el.matches('dialog:modal,[aria-modal="true"]')) return true;
+    // Many portals put a dialog inside a full-screen, fixed-position host.
+    // Leave inline and explicitly non-modal dialogs in the normal page flow.
+    if (el.matches('[aria-modal="false"]') || !visible(el)) return false;
+    for (let p=el;p;p=p.parentElement || p.getRootNode().host)
+      if (getComputedStyle(p).position==='fixed') return true;
+    return false;
+  });
   const front=painted.findLast(el=>{
     const r=el.getBoundingClientRect();
-    const hit=el.getRootNode().elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+    const hit=el.getRootNode().elementFromPoint((Math.max(0,r.left)+Math.min(innerWidth,r.right))/2,
+      (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2);
     return hit && (el===hit || el.contains(hit));
   }) ?? painted.at(-1);
   const target = options.foregroundTarget ?? options.frameOwner;
@@ -170,6 +180,57 @@ export function inspectDocument(options = {}) {
     if (el.getRootNode() === document && !(documentHasLabels ??= !!document.querySelector('label'))) return '';
     return Array.from(el.labels || []).filter(visible).map(label => visibleText(label, 160)).join(' ');
   }
+  // Group controls by accessible landmarks. Never expose a CSS selector or
+  // infer an action from the label. Identically named regions share a group.
+  const areaCache=new WeakMap(), areas=new Map();
+  const landmarks='main,nav,aside,form,section,article,fieldset,header,footer,[role="region"],[role="main"],[role="navigation"],[role="toolbar"],[role="form"]';
+  function areaFor(el) {
+    for(let p=el;p && p!==front;p=p.assignedSlot || p.parentElement || p.getRootNode().host) {
+      if (!p.matches(landmarks)) continue;
+      if (!areaCache.has(p)) {
+        const label=(p.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
+          .map(id=>p.getRootNode().getElementById(id)).filter(node=>node && visible(node))
+          .map(node=>visibleText(node,100)).join(' ');
+        const heading=p.querySelector(':scope > :is(h1,h2,h3,legend,[role="heading"])');
+        const name=(label || p.getAttribute('aria-label') || (heading && visible(heading) && visibleText(heading,100)) || '').trim();
+        areaCache.set(p,name.slice(0,100));
+      }
+      if (areaCache.get(p)) return areaCache.get(p);
+    }
+    return '';
+  }
+  // Rank a bounded prefix consistently on every cursor page. Keep overflow
+  // in document order, so each control remains reachable exactly once.
+  // Once ranking keeps document order, later cursors can stream controls
+  // directly. Persist only this bit in the existing page-bound cursor.
+  let linear=options.linear===true;
+  const rank=options.brief && !linear && !locator && !options.name && !region && offset!==null && offset<512;
+  const prefix=[], patterns=new Map();
+  function flushPrefix() {
+    if(!prefix.length) return;
+    if(prefix.length>limit) {
+      for(const row of prefix) {
+        const repeated=patterns.get(row.pattern)>1;
+        row.score=(row.el===document.activeElement ? 8 : 0) +
+          (row.el.form && row.el.type==='submit' ? 4 : 0) + (repeated ? 0 : 2) +
+          (row.role==='button' || row.role==='textbox' ? 1 : 0);
+      }
+      prefix.sort((a,b)=>b.score-a.score);
+      // Show one representative per named group before repeating a group.
+      const represented=new Set();
+      for(const row of prefix) {
+        row.first=!!row.area && !represented.has(row.area);
+        if(row.area) represented.add(row.area);
+      }
+      prefix.sort((a,b)=>Number(b.first)-Number(a.first));
+    }
+    linear=prefix.every((row,i)=>row.index===i);
+    for(const row of prefix) {
+      collect(row.el,row.role,row.name,row.control,row.area);
+      if(moreControls) break;
+    }
+    prefix.length=0;
+  }
   function semanticScope(el, wanted) {
     for(let parent=el.parentElement || el.getRootNode().host; parent;
         parent=parent.assignedSlot || parent.parentElement || parent.getRootNode().host) {
@@ -182,7 +243,39 @@ export function inspectDocument(options = {}) {
       if(!wanted || (role===wanted.role && name===wanted.name)) return {role,name};
     }
   }
+  function geometry(el) {
+    const {x,y,width,height}=el.getBoundingClientRect();
+    const cx=x+width/2,cy=y+height/2;
+    const target=el.getRootNode().elementFromPoint(cx,cy);
+    const hit=!!target && (target===el || el.contains(target));
+    let scrollable=false;
+    for(let p=el.parentElement;p;p=p.parentElement || p.getRootNode().host) {
+      const style=getComputedStyle(p);
+      if ((p.scrollHeight>p.clientHeight && /auto|scroll/.test(style.overflowY)) ||
+          (p.scrollWidth>p.clientWidth && /auto|scroll/.test(style.overflowX))) {
+        scrollable=true;
+        break;
+      }
+    }
+    const inViewport=cx>=0 && cy>=0 && cx<innerWidth && cy<innerHeight;
+    return {bounds:{x,y,width,height},hit,inViewport,scrollable};
+  }
   function add(el,role,name,control=el) {
+    const area=(rank || options.area) ? areaFor(el) : '';
+    if(options.area && area!==options.area) return;
+    if(rank && !prefixDone) {
+      scanned++;
+      const pattern=role+'\n'+name.replace(/\d+/g,'#');
+      patterns.set(pattern,(patterns.get(pattern) || 0)+1);
+      if(area) areas.set(area,(areas.get(area) || 0)+1);
+      prefix.push({el,role,name,control,area,pattern,index:prefix.length});
+      if(prefix.length===512) {prefixDone=true;flushPrefix();}
+      return;
+    }
+    collect(el,role,name,control,area);
+  }
+  let prefixDone=false,scanned=0;
+  function collect(el,role,name,control,area) {
     if(locator) {
       // Resolve cheap mismatches before asking Chromium for layout. Still
       // check every matching candidate so hidden duplicates stay excluded.
@@ -198,9 +291,10 @@ export function inspectDocument(options = {}) {
       if(seen++<offset) return;
       if(nodes.length===limit) {moreControls=true;return;}
     }
+    if(linear && !area) area=areaFor(el);
     // Read state and option lists only for controls entering the result.
     let choices;
-    if (role === 'combobox' && el.options) {
+    if (role === 'combobox' && el.options && (!options.brief || options.expand?.includes('options'))) {
       choices = [];
       for (const option of el.options) {
         if (composedMatch(option, excluded) || option.querySelector(excluded)) continue;
@@ -209,7 +303,7 @@ export function inspectDocument(options = {}) {
       }
     }
     nodes.push(el);
-    details.push({role,name,...stateOf(control),...(choices && {options:choices})});
+    details.push({role,name,...(area && !options.area && {area}),...stateOf(control),...(options.expand?.includes('geometry') && {geometry:geometry(el)}),...(choices && {options:choices})});
   }
   for(const el of textOnly || offset===null ? [] : walk(front || document,NodeFilter.SHOW_ELEMENT)) {
     if(moreControls) break;
@@ -254,6 +348,7 @@ export function inspectDocument(options = {}) {
       el.getAttribute('placeholder') || el.getAttribute('name') || role;
     add(el,role,name.trim().slice(0,160));
   }
+  flushPrefix();
   const textOffset=options.textOffset===undefined?0:options.textOffset;
   const textLimit=options.textLimit??8000,padding=options.padding??0;
   const start=Math.max(0,(textOffset??0)-padding);
@@ -266,9 +361,47 @@ export function inspectDocument(options = {}) {
   if (options.origins && textOnly) return {origin:self.origin,text,textWindowInfo};
   if (textOnly) return text;
   const next=moreControls || more ? {elementOffset:moreControls?offset+nodes.length:null,textOffset:more?textOffset+text.length:null} : null;
+  if(next && linear && moreControls) next.linear=true;
   if (options.expectedNode) return nodes.length===1 && nodes[0]===options.expectedNode;
   const match=locator ? {status:matchCount===1?'unique':matchCount?'ambiguous':'missing',count:matchCount,candidates} : undefined;
   const summary={text,details,next,...(hasCanvas && {hasCanvas}),origin:self.origin,textWindowInfo,foreground,...(match && {match})};
+  summary.overview={title:document.title.slice(0,160+padding),viewport:{width:innerWidth,height:innerHeight},
+    layer:foreground?'dialog':'page',expand:foreground?['background','geometry']:['geometry']};
+  if (options.brief) {
+    const root=front || document;
+    if (rank && !offset && !options.area) {
+      const groups=[...areas].map(([name,controls])=>({name,controls}));
+      if(groups.length) summary.overview.areas=groups.slice(0,8);
+      summary.overview.controls=scanned;
+      if(prefixDone || groups.length>8) summary.overview.partial=true;
+    }
+    const alerts=[];
+    for(const el of root.querySelectorAll('[role="alert"],[role="status"],[aria-live="assertive"],[aria-live="polite"]')) {
+      if(!visible(el) || composedMatch(el,protectedText)) continue;
+      const message=visibleText(el,160+padding);
+      if(message && !alerts.includes(message)) alerts.push(message);
+      if(alerts.length===3) break;
+    }
+    if(alerts.length) summary.overview.alerts=alerts;
+    const headings=[];
+    for(const h of root.querySelectorAll('h1,h2,h3,[role="heading"]')) {
+      if(!visible(h) || composedMatch(h,protectedText)) continue;
+      const label=visibleText(h,100+padding);
+      if(label) headings.push(label);
+      if(headings.length===5) break;
+    }
+    if(headings.length) summary.overview.headings=headings;
+    if (nodes.some(el=>el.matches('select'))) summary.overview.expand.push('options');
+    summary.overview.hasFrames=Array.from(root.querySelectorAll('iframe,frame')).some(visible);
+    if (foreground) {
+      const {x,y,width,height}=foreground.bounds;
+      summary.overview.dialogOverflow=x<0 || y<0 || x+width>innerWidth || y+height>innerHeight;
+    }
+  }
+  if(foreground && options.expand?.includes('background')) {
+    const bg=textWindow(document.body || document.documentElement,1200+padding,0,false,front);
+    summary.background={text:bg.text,more:bg.more || bg.text.length>1200};
+  }
   if (options.summaryOnly) return summary;
   if (options.reuseIfSame) return nodes.length === options.previousNodes.length &&
     nodes.every((node, i) => node === options.previousNodes[i]) ? summary : null;
@@ -353,5 +486,10 @@ export function observationDelta(before, after) {
     const old = oldByRef.get(item.ref);
     return old && observationStateKeys.some(key => item[key] !== old[key]);
   });
-  return { ...(changed.length && {changed}), textChanged, ...(textChanged && { text: after.text }), added, removed };
+  const alerts=after.overview?.alerts ?? [];
+  const layer=after.overview?.layer;
+  return {
+    ...(JSON.stringify(before.overview?.alerts ?? [])!==JSON.stringify(alerts) && {alerts}),
+    ...(layer && before.overview?.layer && layer!==before.overview.layer && {layer}),
+    ...(changed.length && {changed}), textChanged, ...(textChanged && { text: after.text }), added, removed };
 }

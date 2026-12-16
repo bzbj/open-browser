@@ -352,3 +352,26 @@ test('only a missing isolated context can retry, once, with the original frame a
   await assert.rejects(evaluate(), /Execution context was destroyed/);
   assert.deepEqual(calls, [1,2,2,3,4].map(contextId => ({expression:'run()', contextId, ...options})));
 });
+
+test('child frame commits and context destruction preserve unrelated control readers', async () => {
+  const manager=createNativeTargetManager(new FakeTransport());
+  const page=await manager.attach('page-1');
+  const send=(method,params)=>manager.handleEvent({method,params,sessionId:page.sessionId});
+  send('Page.frameNavigated',{frame:{id:'main',url:'https://example.org/'}});
+  const generation=page.documentGeneration;
+  page.frameContexts.set('main',11).set('child',22).set('peer',33);
+  send('Page.frameNavigated',{frame:{id:'child',parentId:'main'}});
+  assert.deepEqual([...page.frameContexts],[['main',11],['peer',33]]);
+  page.frameContexts.set('child',44);
+  send('Runtime.executionContextDestroyed',{executionContextId:22});
+  assert.equal(page.frameContexts.get('child'),44);
+  send('Runtime.executionContextDestroyed',{executionContextId:33});
+  assert.deepEqual([...page.frameContexts],[['main',11],['child',44]]);
+  assert.equal(page.documentGeneration,generation);
+  send('Page.frameDetached',{frameId:'child'});
+  assert.deepEqual([...page.frameContexts],[['main',11]]);
+  send('Page.frameNavigated',{frame:{id:'main',url:'https://example.org/next'}});
+  assert.equal(page.frameContexts.size,0);
+  assert.ok(page.documentGeneration>generation);
+  await manager.detach(page);
+});
