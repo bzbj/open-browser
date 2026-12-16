@@ -57,6 +57,7 @@ try {
   await mkdir(engine, { recursive: true });
   pythonArchive('extract', chromiumArchive, engine);
   await rename(path.join(engine, chromium.root), path.join(engine, chromium.directory));
+  execFileSync(python, [path.join(root, 'desktop/brand-locales.py'), path.join(engine, chromium.directory)], {stdio:'inherit'});
   const executable = [chromium.directory, chromium.executable].join('/');
   await access(path.join(engine, executable));
   await writeFile(path.join(engine, chromium.manifest), JSON.stringify({ executable, profileVersion: 2 }) + '\n');

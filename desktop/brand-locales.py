@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Brand the macOS Chromium 161 UI resources in a staged app before signing."""
+"""Brand the Chromium 161 UI resources in a staged app before signing."""
 import argparse
+import json
 from pathlib import Path
 import re
 import struct
@@ -16,11 +17,14 @@ DISPLAY = {
     302: 'About &Chromium',
     801: 'About Chromium',
     802: 'Get help with Chromium',
+    893: 'Go to About Chromium page',
     918: 'Chromium',
     951: '$1 - Chromium',
     953: '$1 - Chromium',
     1127: 'Customize Chromium',
 }
+VERSION_TEMPLATE = 'Version $1$2  ($3) $4 $5'
+VERSION_PREFIX = re.compile(r'^open-browser [0-9.]+ · Chromium ')
 PRODUCT = re.compile('Chromium|क्रोमियम|Çĥrömîûm', re.IGNORECASE)
 
 
@@ -58,19 +62,42 @@ def pack(values):
 
 
 def brand(app):
-    locations = sorted(app.glob('Contents/Frameworks/*.framework/Versions/[0-9]*/Resources/en.lproj/locale.pak'))
+    version = json.loads((Path(__file__).resolve().parents[1] / 'package.json').read_text())['version']
+    prefix = f'open-browser {version} · Chromium '
+    portable = app / 'locales' / 'en-US.pak'
+    locations = [portable] if portable.exists() else sorted(app.glob(
+        'Contents/Frameworks/*.framework/Versions/[0-9]*/Resources/en.lproj/locale.pak'))
     if not locations:
         raise ValueError(f'Missing Chromium English resources under {app}')
     changed = 0
     for english in locations:
         en = resources(english.read_bytes())
-        for key, expected in DISPLAY.items():
+        # Resource numbers differ by platform. Match the About template, then
+        # keep the translated engine version, build type and architecture intact.
+        version_keys = [k for k, value in en.items()
+                        if VERSION_PREFIX.sub('', value.decode(errors='replace')) == VERSION_TEMPLATE]
+        if len(version_keys) != 1:
+            raise ValueError('Review Chromium About version template')
+        version_key = version_keys[0]
+        if english == portable:
+            display = {key: DISPLAY[key] for key in (801, 893)}
+            paths = english.parent.glob('*.pak')
+        else:
+            display = DISPLAY
+            paths = english.parent.parent.glob('*.lproj/locale.pak')
+        for key, expected in display.items():
             if en.get(key, b'').decode() not in (expected, PRODUCT.sub('open-browser', expected)):
                 raise ValueError(f'Chromium English resource {key} changed; review this engine version')
-        for path in sorted(english.parent.parent.glob('*.lproj/locale.pak')):
+        for path in sorted(paths):
             values = resources(path.read_bytes())
             modified = False
-            for key in DISPLAY.keys() & values.keys():
+            if version_key in values:
+                original = values[version_key].decode()
+                updated = prefix + VERSION_PREFIX.sub('', original)
+                if updated != original:
+                    values[version_key] = updated.encode()
+                    modified = True
+            for key in display.keys() & values.keys():
                 original = values[key].decode()
                 replacement = PRODUCT.sub('open-browser', original)
                 if 'open-browser' not in replacement:
@@ -86,5 +113,5 @@ def brand(app):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('app', type=Path, help='Path to the staged Chromium .app')
+    parser.add_argument('app', type=Path, help='Staged Chromium .app or portable engine directory')
     print(f'Branded {brand(parser.parse_args().app)} Chromium locale packs')
