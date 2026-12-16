@@ -59,12 +59,20 @@ test('the app launches its private engine with fresh disposable profiles', async
 test('isolated ordered batches, bounded overlap and independent failures', async t => {
   let active = 0;
   let peak = 0;
-  const server = createServer((req, res) => {
+  let overlap;
+  const server = createServer(async (req, res) => {
     if (req.url !== '/form') {
       res.writeHead(404).end();
       return;
     }
     peak = Math.max(peak, ++active);
+    // Context startup on a busy runner can exceed the simulated response delay.
+    // Hold only the first parallel request until a second worker reaches the server.
+    if (overlap && peak === 1) {
+      const timer = setTimeout(overlap.resolve, 5000);
+      await overlap.promise;
+      clearTimeout(timer);
+    } else if (active > 1) overlap?.resolve();
     setTimeout(() => {
       --active;
       res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' });
@@ -99,6 +107,7 @@ test('isolated ordered batches, bounded overlap and independent failures', async
   const elapsed = { 1: [], 4: [] };
   for (const concurrency of [1, 4, 4, 1, 1, 4]) {
     peak = 0;
+    overlap = concurrency > 1 ? Promise.withResolvers() : undefined;
     const start = performance.now();
     const results = await runBatch(browser, { tasks, concurrency });
     elapsed[concurrency].push(Math.round(performance.now() - start));
