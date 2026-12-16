@@ -3,7 +3,7 @@
 body { margin: 0; min-width: 620px; background: Canvas; color: CanvasText; }
 header { height: 58px; display: flex; align-items: center; justify-content: space-between; padding: 0 34px; border-bottom: 1px solid color-mix(in srgb, CanvasText 14%, transparent); }
 .brand { display: flex; align-items: center; gap: 10px; font-size: 17px; letter-spacing: -.2px; } .brand img { border-radius: 7px; }
-#status { color: color-mix(in srgb, CanvasText 62%, Canvas); font-size: 12px; }
+#app-version, #status { color: color-mix(in srgb, CanvasText 62%, Canvas); font-size: 12px; }
 main { width: min(980px, calc(100% - 68px)); margin: 42px auto 72px; }
 .hero, .section-title { display: flex; align-items: center; justify-content: space-between; gap: 20px; } h1 { margin: 0; font-size: 28px; letter-spacing: -.8px; } h2 { margin: 0; font-size: 16px; } p { margin: 6px 0 0; color: color-mix(in srgb, CanvasText 66%, Canvas); }
 section { margin-top: 34px; } .section-title { margin-bottom: 12px; }

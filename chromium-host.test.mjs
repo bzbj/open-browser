@@ -1,10 +1,12 @@
 import { t as msg } from './i18n.mjs';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, mkdir, writeFile } from 'node:fs/promises';
+import { appendFile, cp, mkdtemp, readFile, rm, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { chromiumHost, extensionId } from './chromium-host.mjs';
+import { createNativeBrowserSurface, launchNativeBrowser } from './native-browser-host.mjs';
+import { persistentEngineExecutable, preparePersistentProfile, workerUrl } from './native-browser-config.mjs';
 import { launchChromiumShell } from './chromium-shell.mjs';
 import { BrowserService } from './engine-service.mjs';
 import { desktopWorkspaces, extensionWorkspace, workspaceSyncView } from './workspace-state.mjs';
@@ -40,6 +42,52 @@ test('trusted extension sync preserves owner order, activity and page identity w
   assert.equal(second.workspaceId, 'b');
 });
 
+test('an existing profile replaces its cached listWorkspaces worker on first launch', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'open-browser-upgrade-'));
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  const extensions = path.join(dir, 'extension');
+  const profile = path.join(dir, 'profile');
+  const source = new URL('./browser-extension/', import.meta.url);
+  await cp(source, extensions, {recursive:true});
+  const manifest = JSON.parse(await readFile(new URL('manifest.json', source)));
+  manifest.version = '0.3.5';
+  delete manifest.version_name;
+  manifest.background.service_worker = 'worker.js';
+  await writeFile(path.join(extensions, 'manifest.json'), JSON.stringify(manifest));
+  // Recreate the incompatible cached allowlist without shipping an old extension.
+  await appendFile(path.join(extensions, 'worker.js'), "\nnewtabMethods.delete('getWorkspace'); newtabMethods.add('listWorkspaces');\n");
+  await preparePersistentProfile(profile);
+  const executablePath = await persistentEngineExecutable();
+  async function start() {
+    const browser = await launchNativeBrowser({executablePath, userDataDir:profile, headless:true,
+      args:['--load-extension=' + extensions + ',' + path.join(extensions, 'console')]});
+    const {context} = await createNativeBrowserSurface(browser);
+    return {context, close: async () => { await context.close(); await browser.close(); }};
+  }
+  const old = await start();
+  try {
+    const page = await old.context.newPage();
+    await page.goto('chrome-extension://' + extensionId + '/newtab.html#standalone');
+    await page.getByText('invalid_request', {exact:true}).waitFor();
+  } finally { await old.close(); }
+
+  await cp(source, extensions, {recursive:true});
+  const current = await start();
+  t.after(current.close);
+  const host = await chromiumHost(current.context);
+  t.after(() => host.stop());
+  host.start(async method => method === 'listAgentHistory'
+    ? [{workspaceId:'past', name:'Saved run', state:'completed'}] : []);
+  const page = await current.context.newPage();
+  await page.goto('chrome-extension://' + extensionId + '/newtab.html#standalone');
+  await page.locator('#history article, #notice:not([hidden])').waitFor();
+  assert.equal(await page.evaluate(() => document.getElementById('notice').textContent), '');
+  assert.match(await page.locator('#history').innerText(), /Saved run/);
+  assert.equal(await page.evaluate(async () => (await chrome.runtime.sendMessage({
+    method:'getWorkspace', params:{workspaceId:'past'}
+  })).error), 'invalid_request');
+});
+
 test('Chromium new-tab cockpit shows running agents and history only', async () => {
   const stateDir = await mkdtemp(path.join(tmpdir(), 'open-browser-chromium-test-'));
   let context, host, engine, newtab;
@@ -47,7 +95,7 @@ test('Chromium new-tab cockpit shows running agents and history only', async () 
     context = await launchChromiumShell({ profileDir: path.join(stateDir, 'profile'), headless: true });
     context.setDefaultTimeout(15_000);
     host = await chromiumHost(context);
-    const worker = context.serviceWorkers().find(item => item.url().endsWith('/worker.js'));
+    const worker = context.serviceWorkers().find(item => item.url() === workerUrl);
     await worker.evaluate(() => { globalThis.qaCallCount = (globalThis.qaCallCount || 0) + 1; });
     assert.equal(await worker.evaluate(() => globalThis.qaCallCount), 1);
     engine = new BrowserService(context.browser(), {
@@ -70,6 +118,8 @@ test('Chromium new-tab cockpit shows running agents and history only', async () 
     newtab = await context.newPage();
     await newtab.goto('chrome-extension://' + extensionId + '/newtab.html#standalone');
     await newtab.locator('#status').waitFor();
+    assert.equal(await newtab.evaluate(() => document.getElementById('app-version')?.textContent),
+      'v' + JSON.parse(await readFile(new URL('./package.json', import.meta.url))).version);
     await newtab.locator('#empty').waitFor();
     await newtab.getByText(msg('No agents are running.'), {exact:true}).waitFor();
     await newtab.getByText('历史 Agent · 已完成任务').waitFor();

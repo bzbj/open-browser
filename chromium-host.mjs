@@ -7,8 +7,8 @@ import { pageActivity } from './page-activity.mjs';
 import { desktopCapabilities } from './capability-matrix.mjs';
 import { extensionWorkspace } from './workspace-state.mjs';
 
-export const extensionId = 'ehmdmliolflappfnmopemgojhbiilmpl';
-const workerUrl = 'chrome-extension://' + extensionId + '/worker.js';
+import { extensionId, workerUrl } from './native-browser-config.mjs';
+export { extensionId };
 const isHost = worker => worker.url() === workerUrl;
 const WORKER_EVAL_TIMEOUT_MS = 5000;
 
@@ -54,28 +54,14 @@ export async function chromiumHost(context) {
       throw extensionError('extension_unavailable', t("The workspace extension is offline. Restart Open Browser or reload the extension."), cause);
     }
   };
-  let initial = await worker();
-  const currentVersion = host => evaluateWorker(host, async () => {
-    // Chromium can expose the target before its extension script has run.
-    for (let attempt = 0; attempt < 20 && globalThis.openBrowserGroupVersion === undefined; attempt++)
+  // Only accept the URL of the packaged script. A restored profile can still
+  // expose the previous worker while Chromium registers the new one.
+  const updateLanguage = (host, settings) => evaluateWorker(host, async value => {
+    for (let attempt = 0; attempt < 20 && !globalThis.openBrowserSetLocale; attempt++)
       await new Promise(resolve => setTimeout(resolve, 50));
-    return globalThis.openBrowserGroupVersion;
-  });
-  if (await currentVersion(initial) !== 17) {
-    // A persistent Chromium profile can start the previous cached MV3 worker.
-    const replacement = context.waitForEvent('serviceworker', { predicate: isHost, timeout: workerTimeout });
-    try {
-    [initial] = await Promise.all([replacement, evaluateWorker(initial, () => {
-        setTimeout(() => chrome.runtime.reload(), 0);
-      })]);
-    } catch (cause) {
-      // Chromium can defer the replacement worker until its next profile launch.
-      throw Object.assign(new Error(t("The workspace extension requested an update."), { cause }), { code: 'extension_reload' });
-    }
-    if (await currentVersion(initial) !== 17) throw new Error(t("Rebuild the Open Browser workspace extension."));
-  }
-  const updateLanguage = (host, settings) => evaluateWorker(host, value => globalThis.openBrowserSetLocale(value), settings);
-  await updateLanguage(initial, interfaceLanguage());
+    return globalThis.openBrowserSetLocale(value);
+  }, settings);
+  await updateLanguage(await worker(), interfaceLanguage());
   // The starter tab may load before unpacked extensions register. Give Chromium
   // one chance to resolve its own new-tab URL, without redirecting future tabs.
   const startupTabs = context.pages?.() ?? [];

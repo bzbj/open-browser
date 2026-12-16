@@ -1,7 +1,7 @@
 // Run using the new package's Node runtime. Arguments are the prior and candidate package app directories.
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -35,14 +35,42 @@ async function launch(dir) {
 
 try {
   const previous = await launch(oldApp);
-  const {workspaceId} = await previous.createWorkspace({name:'prior release'});
-  const page = await previous.openPage(workspaceId,origin+'/login');
-  await previous.finishWorkspace(workspaceId,[page.pageId],'prior-delivery');
+  // Seed a real receipt with the SDK shipped by the prior installation.
+  const task = {name:'prior release'};
+  const url = origin + '/login';
+  const v3 = typeof previous.workspace === 'function';
+  const {workspaceId} = v3 ? await previous.workspace({method:'createWorkspace', params:task})
+    : await previous.createWorkspace(task);
+  const page = v3 ? await previous.open({workspaceId, url}) : await previous.openPage(workspaceId, url);
+  const delivery = {workspaceId, keepPageIds:[page.pageId], operationId:'prior-delivery'};
+  if (v3) await previous.workspace({method:'finishWorkspace', params:delivery});
+  else await previous.finishWorkspace(workspaceId, delivery.keepPageIds, delivery.operationId);
   await app.close(); app = null;
   const current = await launch(newApp);
   const receipt = await current.activity({method:'getOperation', params:{workspaceId, operationId:'prior-delivery'}});
   assert.equal(receipt.state,'completed');
   assert.deepEqual(receipt.keptPageIds,[page.pageId]);
+  const {version} = JSON.parse(await readFile(path.join(newApp, 'package.json'), 'utf8'));
+  const about = await app.sharedContext.newPage();
+  await about.goto('chrome://settings/help');
+  const versionLine = await about.evaluate(async () => {
+    for (let i = 0; i < 100; i++) {
+      const roots = [document];
+      for (const root of roots) for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) roots.push(el.shadowRoot);
+        if (!el.children.length && /\b\d+\.\d+\.\d+\.\d+\b/.test(el.innerText)) return el.innerText;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  });
+  assert.ok(versionLine?.startsWith('open-browser ' + version + ' · Chromium '), versionLine);
+  const {extensionId} = await import(pathToFileURL(path.resolve(newApp,'chromium-host.mjs')).href);
+  await about.goto('chrome-extension://' + extensionId + '/newtab.html#standalone');
+  await about.locator('#history .history-title').filter({hasText:'prior release'}).waitFor();
+  await about.locator('#history .record-button').first().click();
+  await about.locator('#history .timeline-row').first().waitFor();
+  assert.equal(await about.locator('#app-version').innerText(), 'v' + version);
+  await about.close();
   const editor = await app.sharedContext.newPage();
   await editor.goto(origin+'/account');
   assert.match(await editor.locator('p').innerText(),/signed in/);

@@ -1,3 +1,4 @@
+import manifest from './browser-extension/manifest.json' with {type:'json'};
 import { execFile } from 'node:child_process';
 import { copyFile, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -14,8 +15,9 @@ const extensionDir = fileURLToPath(new URL('./browser-extension', import.meta.ur
 const mac = process.platform === 'darwin';
 const isDevelopmentBuild = buildProfile === 'dev';
 const defaultProfile = path.join(stateDir, mac ? 'open-browser-profile-v2' : 'open-browser-profile');
-const extensionId = 'ehmdmliolflappfnmopemgojhbiilmpl';
+export const extensionId = 'ehmdmliolflappfnmopemgojhbiilmpl';
 
+export const workerUrl = 'chrome-extension://' + extensionId + '/' + manifest.background.service_worker;
 export const persistentProfile = defaultProfile;
 export const persistentExtensionDir = extensionDir;
 // Chromium can disable the new-tab provider when the user restores defaults.

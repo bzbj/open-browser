@@ -23,8 +23,6 @@ globalThis.openBrowserSetLocale = async settings => {
 const localeReady = chrome.storage.session.get('interfaceLanguage').then(({interfaceLanguage}) => {
   if (interfaceLanguage) globalThis.openBrowserI18n.setLocale(interfaceLanguage.locale);
 });
-globalThis.openBrowserGroupVersion = 17;
-
 const groupsInProgress = new Map();
 
 async function groupPage(state) {

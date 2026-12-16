@@ -3,6 +3,7 @@ import { errorLabel, kinds, modes, phases } from './phase-labels.js';
 const { t } = globalThis.openBrowserI18n;
 
 const el = id => document.getElementById(id);
+el('app-version').textContent = 'v' + chrome.runtime.getManifest().version_name;
 const showLanguage = globalThis.openBrowserI18n.bindLanguageSelect(el('interface-language'),
   preference => call('setInterfaceLanguage', {preference}), notify);
 

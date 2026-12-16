@@ -1,10 +1,8 @@
 import path from 'node:path';
 import { isDevelopmentBuild } from './build-profile.mjs';
-import { persistentEngineExecutable, persistentExtensionDir, persistentExtensions, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
+import { extensionId, workerUrl, persistentEngineExecutable, persistentExtensionDir, persistentExtensions, persistentProfile, preparePersistentProfile } from './native-browser-config.mjs';
 import { launchNativeBrowser, createNativeBrowserSurface } from './native-browser-host.mjs';
 import { stateDir } from './paths.mjs';
-
-const extensionId = 'ehmdmliolflappfnmopemgojhbiilmpl';
 
 /**
  * Compatibility name retained for embedders that used the desktop shell
@@ -33,7 +31,6 @@ export async function launchChromiumShell({profileDir = persistentProfile, headl
   // callers that select serviceWorkers()[0] never bind to an unrelated
   // extension.  This also removes a startup race in the native headless
   // harness where the worker is created a few turns after the first page.
-  const workerUrl = `chrome-extension://${extensionId}/worker.js`;
   const workerDeadline = Date.now() + 5000;
   while (!context.serviceWorkers().some(worker => worker.url() === workerUrl) && Date.now() < workerDeadline)
     await new Promise(resolve => setTimeout(resolve, 25));

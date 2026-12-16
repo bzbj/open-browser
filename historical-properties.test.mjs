@@ -163,10 +163,11 @@ test('popup selection is invariant under unrelated tab permutations and missing 
 
 // edc790b. Missing or blank configuration must still guard input.
 test('stable input guard defaults to fallback, honors explicit modes and rejects unknown modes', async t => {
-  const {chromiumHost,extensionId}=await import('./chromium-host.mjs');
+  const {workerUrl}=await import('./native-browser-config.mjs');
+  const {chromiumHost}=await import('./chromium-host.mjs');
   const original=process.env.OPEN_BROWSER_INPUT_GUARD;
   t.after(()=>{if(original===undefined) delete process.env.OPEN_BROWSER_INPUT_GUARD;else process.env.OPEN_BROWSER_INPUT_GUARD=original;});
-  const context={serviceWorkers:()=>[{url:()=> 'chrome-extension://'+extensionId+'/worker.js',evaluate:async()=>17}]};
+  const context={serviceWorkers:()=>[{url:()=>workerUrl,evaluate:async()=>{}}]};
   for(const mode of [undefined,' ','fallback','native','off','invalid']) {
     if(mode===undefined) delete process.env.OPEN_BROWSER_INPUT_GUARD;
     else process.env.OPEN_BROWSER_INPUT_GUARD=' '+mode.toUpperCase()+' ';

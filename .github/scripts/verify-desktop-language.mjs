@@ -73,7 +73,8 @@ try {
     const other = await api.open({workspaceId, url:origin + '/other'});
     const otherPage = context.pages().find(page => page.url() === origin + '/other');
     const otherSnapshot = await api.observe(other);
-    const worker = context.serviceWorkers().find(w => w.url().endsWith('/worker.js'));
+    const {workerUrl} = await fromApp('native-browser-config.mjs');
+    const worker = context.serviceWorkers().find(w => w.url() === workerUrl);
     const tabId = await worker.evaluate(async key => {
       const deadline = Date.now() + 15000;
       do {

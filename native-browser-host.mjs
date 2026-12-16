@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { engineExecutable } from './runtime.mjs';
-import { macKeychainArgs } from './native-browser-config.mjs';
+import { macKeychainArgs, workerUrl } from './native-browser-config.mjs';
 import { chromiumPrivacyArgs } from './privacy-config.mjs';
 import { devtoolsEndpoint, DirectCdpConnection } from './direct-cdp.mjs';
 import { NativeTargetManager } from './native-cdp-driver.mjs';
@@ -206,8 +206,8 @@ export class NativeBrowserContext extends EventEmitter {
     // ordering aligned with the browser facade so callers that select the
     // primary worker receive Open Browser's bridge worker.
     return [...this._workers.values()].sort((left, right) => {
-      const leftPrimary = left.url().endsWith('/worker.js') ? 0 : 1;
-      const rightPrimary = right.url().endsWith('/worker.js') ? 0 : 1;
+      const leftPrimary = left.url() === workerUrl ? 0 : 1;
+      const rightPrimary = right.url() === workerUrl ? 0 : 1;
       return leftPrimary - rightPrimary;
     });
   }
