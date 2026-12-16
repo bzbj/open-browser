@@ -40,9 +40,11 @@ flowchart LR
 
 ## 操作与恢复
 
-Agent 按 `observe → act → getOperation → observe` 推进任务。每个写操作带唯一 `operationId`，相同请求返回原回执，参数不同返回冲突。服务重启会把进行中的回执标记为待核实，调用方需要先核对网站结果再决定是否继续。
+Skill 按定位页面、观察、执行和核实结果组织操作。MCP、CLI、SDK 和服务端共用 `api-contract.mjs`。工具列表直接包含引用操作，复杂的等待、坐标和工作流参数由 `act` 的 `describe` 按需提供。查询只读本地契约，不启动浏览器。提交执行请求时仍按完整契约校验，参数查询与执行互斥。
 
-原生控制通过 `DevToolsActivePort` 建立浏览器级 CDP 多路复用连接，再为每个 target 建立独立 session。页面导航、renderer 替换、人工接管和服务重启都会使旧观察代次失效，必须重新 `reattachPage` 和 `observe`。`act` 加 `observeBefore:true` 的原生等待使用有界轮询，超时返回确定结果。target 被遮挡时回执包含目标边界、遮挡元素、弹窗归属和下一步诊断信息。
+Agent 优先用已有观察结果执行 `act`，传 `waitMs` 在同一次调用内等待回执。需要先重读页面时才传 `observeBefore:true`。三种执行方式共用同一个等待逻辑，`waitMs` 限制本次等待，`timeoutMs` 限制排队和执行总时间。等待到期不会取消任务，仍在排队、执行或响应丢失时才需用 `getOperation` 续查。每个写操作带唯一 `operationId`，改变等待时长不会重复执行，改变动作内容会返回冲突。服务重启会把进行中的回执标记为待核实，调用方需要先核对网站结果再决定是否继续。
+
+原生控制通过 `DevToolsActivePort` 建立浏览器级 CDP 多路复用连接，再为每个 target 建立独立 session。页面导航、renderer 替换、人工接管和服务重启都会使旧观察代次失效，必须重新 `reattachPage` 和 `observe`。target 被遮挡时回执包含目标边界、遮挡元素、弹窗归属和下一步诊断信息。
 
 任务完成时调用 `finishWorkspace`。服务等待在途操作收束，撤销任务标签组，关闭临时页，并把用户选中的结果页保留为普通标签。下载交付物留在本机资料目录，Agent 通过分块 `readOutput` 读取。
 

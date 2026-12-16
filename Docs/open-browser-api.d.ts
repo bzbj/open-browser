@@ -207,6 +207,7 @@ export interface WorkflowRequest {
   documentId:string;
   controlGeneration:string;
   operationId:string;
+  waitMs?:number;
   workflow:{version:1;origin:string;steps:readonly WorkflowStep[]};
   bindings?:Record<string,string>;
   /** Wall-clock budget shared by queueing and execution, up to 60 seconds. */
@@ -335,6 +336,8 @@ interface Group<T> {
 export interface OpenBrowserV1 {
   open(input: (OpenOptions & {workspaceId?:never}) | {workspaceId:string;url:string;name?:never}, options?: CallOptions): Promise<PageHandle>;
   observe(input: PageHandle & InspectOptions, options?: CallOptions): Promise<PageObservation>;
+  /** Offline schema only. wait and spatial describe one actions[] item. */
+  act(input:{describe:'all'|'workflow'|'wait'|'spatial'}, options?:CallOptions): Promise<ToolSchema>;
   act(input: PageHandle & ObserveOptions & {
     operationId:string; actions:readonly PageAction[]; observeBefore:true; waitMs?:number;
     documentId?:never; controlGeneration?:never; workflow?:never; observeAfter?:'full'|'delta'; timeoutMs?:number;
@@ -343,6 +346,7 @@ export interface OpenBrowserV1 {
   act(input: PageHandle & {
     observeBefore?:never;
     workflow?:never;
+    waitMs?:number;
     operationId: string;
     documentId: string;
     controlGeneration: string;

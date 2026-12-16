@@ -81,6 +81,8 @@ printf '%s\n' '{"url":"https://example.org","name":"Page check"}' | node cli.mjs
 
 Contract v3 has seven tools and 32 operations. Upgrade the SDK, CLI, MCP and service together. Pass `name` to `open` for a new task or `workspaceId` to add a page. Use `workspace` with `getWorkspace` to list tasks or pass an ID for details. Use `act` with observed actions, `observeBefore:true` for a fresh observation, or an origin-bound `workflow`. Reuse the same `operationId` on retries. Under `activity`, `getOperation` includes diagnostics on failure and `listEvents` accepts `cursorOnly:true` for the current cursor.
 
+With a current observation, send the page handle, `documentId`, `controlGeneration`, a unique `operationId`, `actions` and `waitMs:3000` to `act`. Read the receipt immediately. If still queued or running, use `activity` with `getOperation`. Send only `{"describe":"wait"}` or `{"describe":"spatial"}` to `act` for a single action schema, `{"describe":"workflow"}` for the workflow request or `{"describe":"all"}` for every execution form. [See examples](skills/open-browser/references/operations.en.md).
+
 For continuous tasks, run `open-browser session` and send one JSON request per line with `id`, `method` and `params`. The session reuses one Node client and local connection to avoid process startup on every action.
 
 For multi-step work, use the full SDK lifecycle.

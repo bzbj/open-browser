@@ -22,8 +22,8 @@ function target(value,allowScope=true) {
 }
 
 export function workflowRequest(params) {
-  const {workflow,bindings={},workspaceId,pageId,documentId,controlGeneration,operationId,timeoutMs}=params;
-  fields(params,['workflow','bindings','workspaceId','pageId','documentId','controlGeneration','operationId','timeoutMs']);
+  const {workflow,bindings={},workspaceId,pageId,documentId,controlGeneration,operationId,timeoutMs,waitMs}=params;
+  fields(params,['workflow','bindings','workspaceId','pageId','documentId','controlGeneration','operationId','timeoutMs','waitMs']);
   if(timeoutMs!==undefined && (!Number.isInteger(timeoutMs) || timeoutMs<1 || timeoutMs>60000)) invalid();
   fields(workflow,['version','origin','steps']);
   if(workflow.version!==1 || !Array.isArray(workflow.steps) || !workflow.steps.length || workflow.steps.length>32) invalid();
@@ -66,7 +66,7 @@ export function workflowRequest(params) {
     return action;
   });
   fields(bindings,[...keys]);
-  return {workspaceId,pageId,documentId,controlGeneration,operationId, ...(timeoutMs!==undefined && {timeoutMs}), [workflowOrigin]:origin.origin,actions};
+  return {workspaceId,pageId,documentId,controlGeneration,operationId,waitMs, ...(timeoutMs!==undefined && {timeoutMs}), [workflowOrigin]:origin.origin,actions};
 }
 
 // Calls ordinary observe and act execution inside the scheduler's existing

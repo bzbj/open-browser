@@ -1,7 +1,10 @@
 // Chinese copy for the CLI, MCP server and desktop packaging tools.
 export default {
   "Open a URL in an existing workspace with workspaceId, or create a new workspace with name. Only new tasks accept origin policy and profile options.": "传 workspaceId 在已有工作区打开网址，或传 name 新建工作区。仅新建时可指定来源策略和资料。",
-  "Supply a unique operationId. Use actions with documentId and controlGeneration, or observeBefore:true with observation filters and optional waitMs to get a fresh observation and receipt. For an origin-bound workflow supply workflow and both IDs instead of actions. Check getOperation before retrying.": "提供唯一 operationId。使用 actions 时传 documentId 和 controlGeneration，或传 observeBefore:true、观察筛选条件和可选的 waitMs 获取新观察及回执。执行限定来源的工作流时传 workflow 和这两个 ID，省略 actions。重试前用 getOperation 核实结果。",
+  "Use fresh documentId + controlGeneration and a unique operationId. Send actions or an origin-bound workflow. For a new observation use observeBefore:true with actions instead of both IDs. waitMs waits for a receipt. Send only describe to inspect a topic.": "使用最新 documentId、controlGeneration 和唯一 operationId，提交 actions 或限定来源的 workflow。先观察再执行时用 observeBefore:true 和 actions，省略这两个代次字段。waitMs 等待回执。单独传 describe 查看指定主题。",
+  "One coordinate action in actions. Use the frameId from captureVisual.": "actions 中的单个坐标动作。使用 captureVisual 返回的 frameId。",
+  "One wait in actions. Choose exactly one condition. Put a download wait last after an action.": "actions 中的单个等待步骤。仅选一个条件。等待下载须放在操作之后的最后一步。",
+  "Pass only describe with an act topic.": "查看 act 参数时仅传 describe，选择有效主题。",
   "List accessible workspaces. Supply workspaceId for details and optionally profileId to verify the profile.": "列出可访问的工作区。传 workspaceId 查详情，可选传 profileId 核对资料。",
   "Create a named empty workspace for a tab or strict origin policy. For manual assignment use listEvents with cursorOnly:true before waiting for page_bound.": "新建命名空工作区，用来接收标签页或设置严格来源策略。手动交接时先用 listEvents 加 cursorOnly:true 取游标，再等待 page_bound。",
   "Read a receipt. Use waitMs for pending work. Failures include a redacted diagnostic. Set diagnostic:true to request one for any state.": "查询回执。用 waitMs 等待执行，失败时附带脱敏诊断。传 diagnostic:true 可查询任意状态的诊断。",
@@ -12,7 +15,7 @@ export default {
   "Find, create, resume, hand off or finish tasks and tabs.": "查找、创建、继续、交接或完成任务和标签页。",
   "Prepare uploads, inspect downloads and read saved outputs.": "准备上传、查看下载和读取已保存文件。",
   "Check capabilities, operations, events, console messages and recovery.": "查看能力、操作、事件、控制台消息和恢复信息。",
-  "Grouped tools take method and params. Use describe:true with method to get its schema without running it. ": "分组工具接收 method 和 params。传入 method 并设置 describe:true 可仅查询参数格式，不执行操作。",
+  "Call open, observe and act directly. For grouped tools send {method,params} or {method,describe:true}. After act, check the receipt and site result. Poll activity.getOperation only for pending or uncertain outcomes. ": "直接调用 open、observe 和 act。分组工具传 {method,params} 或 {method,describe:true}。执行后核实回执和网站结果，仍在执行或结果不明时用 activity 的 getOperation 查询。",
   "Invalid grouped tool request.": "分组工具的参数无效。",
   "Open Browser controls its own Chromium through a local native CDP service. Use workspace with getWorkspace to list tasks or read one by ID. Use open for a URL or workspace with listOrdinaryTabs and moveTabToWorkspace for an existing desktop page. Use only the returned page handles. Verify uncertain actions before retrying.": "open-browser 通过本机原生 CDP 服务控制自带的 Chromium。用 getWorkspace 继续任务，用 open 打开指定网址，用 listOrdinaryTabs 和 moveTabToWorkspace 接收桌面上的普通标签页。仅使用任务返回的页面句柄。操作结果不确定时先核对再决定是否重试。",
   "The extension service worker timed out. Check the extension and try again.": "open-browser 扩展 service worker 响应超时，请检查扩展状态后重试.",

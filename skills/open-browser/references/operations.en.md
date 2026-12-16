@@ -6,6 +6,18 @@ Local Chromium uses native CDP. SDK, CLI, MCP and service share seven tools. Cal
 
 - **User tab** — run `listOrdinaryTabs` in the desktop profile. Match the requested title and origin. If ambiguous, clarify. Call `createWorkspace` with a name, then `moveTabToWorkspace` with `workspaceId` and the listed `tabId`. Use the returned page handle. Re-list after navigation. For manual assignment, users can name a new task or choose an empty one via **Give to Agent**. Find the new task in `getWorkspace` or use `waitForEvent` with `kind:"page_bound"` and the saved task cursor.
 
+## Act with an observed page
+
+Replace the handles and ref with those from the current observation. This is the MCP argument object. In a CLI session wrap it as the params of method act.
+
+```json
+{"workspaceId":"w","pageId":"p","documentId":"d","controlGeneration":"g","operationId":"save-1","actions":[{"kind":"click","ref":"r1"},{"kind":"wait","text":"Saved"}],"observeAfter":"delta","waitMs":3000}
+```
+
+Read the receipt directly. When using `observeBefore:true`, omit documentId and controlGeneration and read `{observation,receipt}`. A workflow requires both IDs and replaces actions and observeAfter. Each form accepts waitMs (1–10000). It limits waiting for the response only. If queued or running, send `{"method":"getOperation","params":{"workspaceId":"w","operationId":"save-1","waitMs":5000}}` to activity. Never repeat a write just because a wait elapsed.
+
+Send only `{"describe":"spatial"}` or `{"describe":"wait"}` to act for one actions[] item, `{"describe":"workflow"}` for the complete workflow request or `{"describe":"all"}` for all execution forms. These lookups run locally without starting Chromium.
+
 ## Page ownership and input
 
 In agent mode, the managed page blocks human pointer, touch and keyboard input. The service opens a short dispatch window for each action and locks the page again afterward. The address bar, tabs and workspace bar stay available. Use the toolbar to take over, or click **Take over** at the bottom of the page on macOS. Manual takeover applies only to the selected tab. Check each page’s `mode` in `getWorkspace` and continue on other agent-controlled tabs. After **Return to agent**, call `reattachPage` for a fresh observation.

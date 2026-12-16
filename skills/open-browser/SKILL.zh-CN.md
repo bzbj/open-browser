@@ -5,14 +5,15 @@ description: 通过本机 MCP 或 CLI 操作 Chromium，打开网页、接收授
 
 [English](SKILL.md)
 
-复用本机 MCP 或运行 `scripts/open-browser session` 逐行发送 JSON。直接调用 `open`、`observe`、`act`。其他方法走 `workspace`、`page`、`files`、`activity`，CLI 会话示例 `{"id":1,"method":"workspace","params":{"method":"getWorkspace"}}`。传 method 和 `describe:true` 只查参数。
+复用 MCP 或运行 `scripts/open-browser session` 逐行发送 JSON。直接调用 `open`、`observe`、`act`。分组工具传 `{method,params}`，只查参数传 `{method,describe:true}`。
 
-- **继续已有页面**。用 `getWorkspace` 找回 ID，`reattachPage` 继续。普通页先 `listOrdinaryTabs`，确认唯一目标后 `moveTabToWorkspace`。用 `open` 加 url，传 name 新建任务或传 workspaceId 在已有任务开页。保留返回的 ID。
-- **观察**。已知目标直接用 locator 或 name。探索用 `brief:true`，按 area、expand 或 nextCursor 深入。
-- **操作**。用最新引用和唯一 operationId。用 `act` 加 `observeBefore:true` 保留筛选条件，加 `observeAfter:"delta"`、`waitMs:3000`。用 `activity` 的 `getOperation` 查进度和失败诊断，重试前先核对结果。
-- **交接**。密码用 credentialRef。本人验证时 `handOff` 一次，人工接管后等待交回。
-- 文件到 kept 后用 outputId 读取。核实任务结果后 `finishWorkspace`。
+1. **继续已有页面**。用 workspace 的 getWorkspace、reattachPage。普通页用 listOrdinaryTabs 唯一定位，再 createWorkspace、moveTabToWorkspace。新开网址用 open 加 name 或 workspaceId。
+2. **观察**。已知目标用 locator 或 name，探索用 brief:true。核对前景层，按 area 展开或用 cursor 翻页。只用返回的句柄和引用。
+3. **操作**。向 act 传 workspaceId、pageId、documentId、controlGeneration、唯一 operationId、actions、waitMs:3000 和 observeAfter:"delta"。查详细用法时只传 `{"describe":"wait"}`，主题也可选 "spatial"、"workflow" 或 "all"。
+4. **核实结果**。排队中、执行中或响应丢失时先用 activity 的 getOperation 查回执。用 files 的 listDownloads 核对 kept 和 outputId。完成后用 workspace 的 finishWorkspace。
 
-[CLI、标签、按键和文件](references/operations.md) · [恢复](references/recovery.md)
+密码用 credentialRef。本人验证时 handOff 一次，人工接管后等待交回。
 
-<!-- source-sha256: d52306dd224b3556ea119865e64c8c70e81d7aeb89d7761cbc1e7449ff99bd12 -->
+[示例、标签、按键和文件](references/operations.md) · [恢复](references/recovery.md)
+
+<!-- source-sha256: 458df732b5dbd85b81d28a1591b4b663d32122bfb5c2c85ff01a4e87336586c6 -->

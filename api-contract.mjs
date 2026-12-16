@@ -30,16 +30,17 @@ const waitConditions={
   navigation:{const:'commit'},element:object({role:id,name:id,...stateFields},['role','name']),
 };
 const target=(kinds,fields={})=>object({kind:{enum:kinds.split(' ')},ref:id,...fields});
-const action={oneOf:[
+const spatial = object({kind:{const:'spatial'},frameId:id,action:spatialAction});
+const wait = {...object({kind:{const:'wait'},...waitConditions,timeoutMs:waitTime},['kind']),
+  oneOf:Object.keys(waitConditions).map(key=>({required:[key]}))};
+const refActions = [
   object({kind:{const:'upload'},fileId:id,ref:id}),
-  object({kind:{const:'spatial'},frameId:id,action:spatialAction}),
-  {...object({kind:{const:'wait'},...waitConditions,timeoutMs:waitTime},['kind']),
-    oneOf:Object.keys(waitConditions).map(key=>({required:[key]}))},
   target('setChecked',{checked:{type:'boolean'}}),target('select fill',{value:{type:'string'}}),
   target('click doubleClick hover'),target('press',{key:id}),
   object({kind:{const:'scroll'},ref:id,deltaX:{type:'number'},deltaY:{type:'number'}},['kind','ref','deltaY']),
   target('drag',{toRef:id}),target('fillCredential',{credentialRef:id}),
-]};
+];
+const action = {oneOf:[...refActions,wait,spatial]};
 const batch={timeoutMs:{type:'integer',minimum:1,maximum:60000},observeAfter:{enum:['full','delta']},
   actions:{type:'array',minItems:1,maxItems:32,items:action}};
 const history = {...workspace, after:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:100}};
@@ -90,7 +91,7 @@ const taskFields = {
     allowedOrigins: { type: 'array', maxItems:32, items:{type:'string',format:'uri'} },
 };
 const forbid = keys => ({properties:Object.fromEntries(keys.map(key=>[key,false]))});
-const scopedFields = ['observeBefore','waitMs',...Object.keys(observationScope)];
+const scopedFields = ['observeBefore',...Object.keys(observationScope)];
 const direct = register({
   open: ['Open a URL in an existing workspace with workspaceId, or create a new workspace with name. Only new tasks accept origin policy and profile options.',
     {...taskFields,workspaceId:id,url:{type:'string',format:'uri'}}, ['url'],
@@ -99,7 +100,7 @@ const direct = register({
     ...page, ...observationScope,
     expand:{type:'array',uniqueItems:true,maxItems:4,items:{type:'string',enum:['geometry','background','screenshot','options']}}
   }, Object.keys(page)],
-  act: ['Supply a unique operationId. Use actions with documentId and controlGeneration, or observeBefore:true with observation filters and optional waitMs to get a fresh observation and receipt. For an origin-bound workflow supply workflow and both IDs instead of actions. Check getOperation before retrying.', {
+  act: ['Use fresh documentId + controlGeneration and a unique operationId. Send actions or an origin-bound workflow. For a new observation use observeBefore:true with actions instead of both IDs. waitMs waits for a receipt. Send only describe to inspect a topic.', {
     ...page,operationId:id,documentId:id,controlGeneration:id,...batch,
     observeBefore:{const:true},...observationScope,waitMs:waitTime,
     workflow:object({version:{const:1},origin:{type:'string',format:'uri'},steps:{type:'array',minItems:1,maxItems:32,items:workflowStep}}),
@@ -162,8 +163,32 @@ const activityTool = group('activity', t("Check capabilities, operations, events
   exportWorkspaceHistory:['Export redacted operation and event history. Use the independent cursors in a subsequent call when truncated is true. The limit and maxItems bounds apply independently to operations and events. The result is limited to metadata and redacted summaries retained for seven days.',exportHistory,['workspaceId']],
 });
 
+// Keep common actions explicit in discovery. The validator always uses the
+// complete operation, including nested fields left opaque in the index.
+const act = byName.get('act');
+const {properties:fields,required,allOf} = act.inputSchema;
+const {actions,workflow,bindings,timeoutMs,waitMs,documentId,controlGeneration,operationId} = fields;
+const actionHelp = (schema, description) => ({name:'actions[]',description,inputSchema:schema});
+const topics = new Map([
+  ['all',act],
+  ['spatial',actionHelp(spatial,t('One coordinate action in actions. Use the frameId from captureVisual.'))],
+  ['wait',actionHelp(wait,t('One wait in actions. Choose exactly one condition. Put a download wait last after an action.'))],
+  ['workflow',{...act,inputSchema:object({...page,operationId,documentId,controlGeneration,workflow,bindings,timeoutMs,waitMs},
+    [...required,'documentId','controlGeneration','workflow'])}],
+]);
+const summary = {
+  ...fields, describe:{type:'string',enum:[...topics.keys()]},
+  actions:{...actions,items:{oneOf:[...refActions,
+    object({...wait.properties,element:{type:'object'},absent:{type:'object'},download:{type:'object'}},wait.required),
+    object({...spatial.properties,action:{type:'object'}})]}},
+  workflow:{type:'object'},
+};
+const actIndex = {...act,inputSchema:{
+  ...object(summary,[]),if:{required:['describe']},then:{maxProperties:1},else:{required,allOf},
+}};
+
 export const operations = Object.freeze([...byName.values()]);
-export const tools = Object.freeze([...direct, workspaceTool, pageTool, filesTool, activityTool]);
+export const tools = Object.freeze([...direct.map(op => op===act ? actIndex : op), workspaceTool, pageTool, filesTool, activityTool]);
 export const agentMethods = Object.freeze(tools.map(tool => tool.name));
 
 // Translate an operation chosen by internal callers to the canonical wire request.
@@ -179,6 +204,12 @@ export function resolveTool(name, input = {}) {
   if (!agentMethods.includes(name))
     throw Object.assign(new Error(t("Unknown agent API method.")), {code:'UNKNOWN_METHOD'});
   if (!isObject(input)) throw Object.assign(new Error(t("Parameters must be a JSON object.")), {code:'INVALID_PARAMS'});
+  if (name === 'act' && Object.hasOwn(input,'describe')) {
+    const schema = topics.get(input.describe);
+    if (!schema || Object.keys(input).length !== 1)
+      throw Object.assign(new Error(t('Pass only describe with an act topic.')), {code:'INVALID_PARAMS'});
+    return {schema};
+  }
   if (byName.has(name)) return {method:name, params:input};
   const {method, params = {}, describe = false} = input;
   if (routes.get(method) !== name || !isObject(params) || typeof describe !== 'boolean' ||

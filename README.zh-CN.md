@@ -85,6 +85,8 @@ printf '%s\n' '{"url":"https://example.org","name":"网页检查"}' | node cli.m
 
 接口版本 3 统一为 7 个入口、32 项操作。SDK、CLI、MCP 和本地服务需一起升级。`open` 传 `name` 新建任务，传 `workspaceId` 在已有任务开页。`workspace` 的 `getWorkspace` 不传 ID 时列出工作区，传 ID 时查详情。`act` 接受已观察的动作、`observeBefore:true` 先观察再执行，或带来源限制的 `workflow`。重试沿用原 `operationId`。`activity` 的 `getOperation` 在失败时附带诊断，`listEvents` 加 `cursorOnly:true` 可单独读取游标。
 
+已有观察结果时，向 `act` 传页面句柄、`documentId`、`controlGeneration`、唯一 `operationId`、`actions` 和 `waitMs:3000`。直接读取回执，仍在排队或执行时再用 `activity` 的 `getOperation` 查询。向 `act` 单独传 `{"describe":"wait"}` 或 `{"describe":"spatial"}` 查看单个动作参数，传 `{"describe":"workflow"}` 查看工作流请求，传 `{"describe":"all"}` 查看全部执行格式。[查看示例](skills/open-browser/references/operations.md)。
+
 连续任务可以运行 `open-browser session`，按行发送带 `id`、`method` 和 `params` 的 JSON。该模式复用一个 Node 客户端和本地连接，减少每个动作的进程启动成本。
 
 需要跨多步复用工作区时，使用完整的 SDK 生命周期。

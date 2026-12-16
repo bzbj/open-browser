@@ -6,6 +6,18 @@
 
 - **使用普通标签**。在桌面资料中调用 `listOrdinaryTabs`，按用户指定的标题和来源匹配。匹配不唯一时先确认目标。用 `createWorkspace` 建立命名空工作区，传 `workspaceId` 和列出的 `tabId` 调用 `moveTabToWorkspace`，使用返回的页面句柄。页面导航后重新列出。手动交接可右键「交给 Agent」，输入名称新建任务或选择已有空任务。用 `getWorkspace` 找新任务，或用已保存的任务游标和 `kind:"page_bound"` 调用 `waitForEvent`。
 
+## 使用观察结果执行动作
+
+用本次观察返回的实际句柄和引用替换示例值。MCP 直接传这个参数对象。CLI 会话中把它放入 method 为 act 的请求的 params 字段。
+
+```json
+{"workspaceId":"w","pageId":"p","documentId":"d","controlGeneration":"g","operationId":"save-1","actions":[{"kind":"click","ref":"r1"},{"kind":"wait","text":"已保存"}],"observeAfter":"delta","waitMs":3000}
+```
+
+直接读取回执。使用 `observeBefore:true` 时省略 documentId 和 controlGeneration，读取 `{observation,receipt}`。工作流需要这两个字段，用 workflow 代替 actions 和 observeAfter。三种方式都支持 waitMs（1–10000 毫秒），仅限制本次等待回执的时间。若仍在排队或执行，向 activity 传 `{"method":"getOperation","params":{"workspaceId":"w","operationId":"save-1","waitMs":5000}}`。不要因等待超时重复提交。
+
+向 act 单独传 `{"describe":"spatial"}` 或 `{"describe":"wait"}` 查看 actions 数组里的单个动作，传 `{"describe":"workflow"}` 查看完整工作流请求，传 `{"describe":"all"}` 查看全部执行格式。查询在本地完成，无需启动 Chromium。
+
 ## Agent 控制时的输入保护
 
 标签页进入 `agent` 状态后，该页会拦截人工鼠标、触控板和键盘输入。服务在派发 Agent 动作时短暂放行，完成后重新锁定。地址栏、标签栏和工作区控制条仍可使用。用户可通过工具栏接管，macOS 也可点击页面底部的 **人工接管**。手动接管只影响当前页。通过 `getWorkspace` 查看各页的 `mode`，其他由 Agent 控制的标签页可以继续操作。点击 **交回 Agent** 后，用 `reattachPage` 获取新观察再继续。
@@ -84,4 +96,4 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 
 当 `observe` 返回 `blockedRequests` 或 `getWorkspace` 返回 `blockedOrigins` 时，先核对来源和资源类型。用户或 Agent 取得当前工作区控制权后，可用 `grantOrigin` 传入最新 `controlGeneration`、完整 `origin` 和 `scope`。`resource` 只放行图片、字体、样式和媒体，`navigation` 才允许文档和脚本等完整站点能力。授权后重新 `observe` 或重新执行原操作。
 
-<!-- source-sha256: 3e113140aff2f182274f958cd1b94f390330cce69cc7a82c05ef64ac98952bfe -->
+<!-- source-sha256: 36b0c64be785bd82bcf37c60e2fdf4d54fdb378835f0e9c2667b5ab0255b64ac -->

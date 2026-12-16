@@ -231,7 +231,12 @@ export class BrowserService {
     if (method === 'capabilities') return {
       ...(params.probeBrowser===true && {connection:await this.connectionStatus()}),
       version:1,contractVersion:3,packageVersion,runtime:'native-cdp',packaged:packagedRuntime,buildProfile,methods:agentMethods,capabilities:capabilityProfiles,limits,privacy:privacyCapabilities(),visual:{enabled:this.visual.enabled,actions:this.visual.enabled ? visualActions : []}};
-    if (method === 'act' && params.workflow !== undefined) params = workflowRequest(params);
+    if (method === 'act') {
+      const {waitMs} = params;
+      if (waitMs !== undefined && (!Number.isInteger(waitMs) || waitMs < 1 || waitMs > limits.waitMs))
+        fail('invalid_params');
+      if (params.workflow !== undefined) params = workflowRequest(params);
+    }
     if (method === 'createWorkspace') return this.create(params, clientId);
     if (method === 'open' && params.workspaceId === undefined) return this.openWorkspace(params, clientId);
     if (method === 'listOrdinaryTabs') return listOrdinaryTabs(this);
@@ -432,7 +437,7 @@ export class BrowserService {
         this.checkSearchRetry(clientId, params.url);
         return this.open(ws, params.url, job);
       }, { kind: 'open' });
-      case 'act': return params.observeBefore ? this.actWithObservation(ws, params) : this.act(ws, params);
+      case 'act': return this.submitAction(ws, params);
       case 'setCredential': return this.setCredential(ws, params);
       case 'resolveCredential': {
         const request = ws.credentialRequests.get(params.pageId);
@@ -1398,19 +1403,25 @@ export class BrowserService {
       ...(documentStatus(tab) && {document:documentStatus(tab)}), blockedRequests:blockedRequests(tab.page)};
   }
 
-  async actWithObservation(ws, params) {
-    const tab = this.tab(ws, params.pageId);
-    const { workspaceId, pageId, operationId, actions, timeoutMs, observeAfter, waitMs,
-      documentId, controlGeneration, observeBefore, ...observeParams } = params;
-    if (observeBefore !== true || workspaceId !== ws.id || documentId !== undefined || controlGeneration !== undefined)
-      fail('invalid_params');
-    const observation = await this.enqueue(ws, () => this.observe(ws, tab, observeParams),
-      { kind: 'observe', pageId: tab.id });
-    const receipt = this.act(ws, { workspaceId: ws.id, pageId: tab.id, operationId,
-      documentId: observation.documentId, controlGeneration: observation.controlGeneration,
-      actions, timeoutMs, observeAfter, observationOptions: observationScope(observeParams) }, observation);
-    const op = ws.operations.get(operationId);
-    return { observation, receipt:waitMs && op ? await this.waitReceipt(ws, op, waitMs) : receipt };
+  async submitAction(ws, params) {
+    const {operationId, waitMs} = params;
+    let observation;
+    if (params.observeBefore) {
+      const {workspaceId,pageId,actions,timeoutMs,observeAfter,documentId,controlGeneration,observeBefore} = params;
+      const scope = observationScope(params);
+      if (observeBefore !== true || workspaceId !== ws.id || documentId !== undefined || controlGeneration !== undefined)
+        fail('invalid_params');
+      const tab = this.tab(ws, pageId);
+      observation = await this.enqueue(ws, () => this.observe(ws, tab, scope), {kind:'observe', pageId});
+      params = {workspaceId,pageId,operationId,actions,timeoutMs,observeAfter,
+        documentId:observation.documentId,controlGeneration:observation.controlGeneration,
+        observationOptions:scope};
+    }
+    // Waiting changes the response time only, never the queued job or replay key.
+    let receipt = this.act(ws, params, observation);
+    const op = waitMs && ws.operations.get(operationId);
+    if (op) receipt = await this.waitReceipt(ws, op, waitMs);
+    return observation ? {observation,receipt} : receipt;
   }
 
   actionDigest(params) {

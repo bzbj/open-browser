@@ -519,3 +519,37 @@ test('label discovery is scoped to the current observation and tree', async t =>
   await page.evaluate(() => { document.querySelector('label').hidden = true; });
   assert.deepEqual(await names(), ['Fallback','Shadow']);
 });
+
+test('waiting on guarded actions and workflows does not change identity or repeat writes', async t => {
+  const server = createServer((_req,res) => res.writeHead(200,{'content-type':'text/html'}).end(
+    '<button onclick="document.querySelector(\'output\').textContent=++count">Add</button><output>0</output><script>let count=0</script>'));
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const browser = await launchBrowser({headless:true});
+  const service = new BrowserService(browser);
+  t.after(async () => {
+    await service.shutdown();
+    await browser.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const call = (method,params) => service.call(method,params,'guarded-wait');
+  const page = await call('open',{name:'Wait for receipt',url:origin});
+  const {documentId,controlGeneration,elements} = await call('observe',page);
+  const ids = {...page,documentId,controlGeneration};
+  const actions = [{kind:'click',ref:elements.find(e=>e.name==='Add').ref},{kind:'wait',text:'1'}];
+  const request = {...ids,actions,operationId:'first',observeAfter:'delta'};
+  await assert.rejects(call('act',{...request,waitMs:10001}),{code:'invalid_params'});
+  const initial = await call('act',{...request,waitMs:1});
+  assert.ok(['queued','running','completed'].includes(initial.state));
+  const done = await call('act',{...request,waitMs:5000});
+  assert.equal(done.state,'completed');
+  assert.equal(done.completedSteps,2);
+  assert.equal((await call('act',request)).state,'completed');
+  const workflow = {version:1,origin,steps:[{kind:'click',target:{role:'button',name:'Add'}}]};
+  const flow = {...ids,workflow,operationId:'second',waitMs:5000};
+  assert.equal((await call('act',flow)).state,'completed');
+  assert.equal((await call('act',{...flow,waitMs:100})).state,'completed');
+  assert.match((await call('observe',page)).text,/Add\s+2/);
+});

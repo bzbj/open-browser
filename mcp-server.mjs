@@ -15,7 +15,7 @@ const text = value => ({ type:'text', text:JSON.stringify(value) });
 export function createMcpServer() {
   const server = new Server({ name: 'open-browser', version }, {
     capabilities: { tools: {} }, jsonSchemaValidator: validator,
-    instructions: t("Grouped tools take method and params. Use describe:true with method to get its schema without running it. ") + t("Open Browser controls its own Chromium through a local native CDP service. Use workspace with getWorkspace to list tasks or read one by ID. Use open for a URL or workspace with listOrdinaryTabs and moveTabToWorkspace for an existing desktop page. Use only the returned page handles. Verify uncertain actions before retrying."),
+    instructions: t("Call open, observe and act directly. For grouped tools send {method,params} or {method,describe:true}. After act, check the receipt and site result. Poll activity.getOperation only for pending or uncertain outcomes. ") + t("Open Browser controls its own Chromium through a local native CDP service. Use workspace with getWorkspace to list tasks or read one by ID. Use open for a URL or workspace with listOrdinaryTabs and moveTabToWorkspace for an existing desktop page. Use only the returned page handles. Verify uncertain actions before retrying."),
   });
   let api;
   server.onclose = () => { api?.close(); api = undefined; };

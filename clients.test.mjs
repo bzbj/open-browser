@@ -94,6 +94,14 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
     const listing = await mcp.listTools();
     assert.deepEqual(listing.tools.map(tool=>tool.name),['open','observe','act','workspace','page','files','activity']);
     const {tools}=await import('./api-contract.mjs');
+    for (const describe of ['all','workflow','wait','spatial']) {
+      const expected = await sdk.act({describe});
+      const result = await mcp.callTool({name:'act',arguments:{describe}});
+      assert.deepEqual(JSON.parse(result.content[0].text),expected);
+      const cli = await runCli('act',{describe},env);
+      assert.deepEqual(JSON.parse(cli.output),expected);
+    }
+    await assert.rejects(mcp.callTool({name:'act',arguments:{describe:'wait',actions:[]}}));
     const exposed=[];
     for(const tool of listing.tools) {
       const names=tool.inputSchema.properties.method?.enum;
@@ -373,4 +381,68 @@ test('32 operations use exclusive open, action, event and workspace forms', asyn
   for(const variant of [{actions},{...ids,actions,observeBefore:true},{...ids,actions,workflow},
       {actions,observeBefore:true,bindings:{}},{...ids,workflow:{...workflow,steps:[{...step,key:'Enter'}]}},
       {...ids,actions:[{kind:'wait',text:'Saved',url}]}]) invalid('act',{...task,...variant});
+});
+
+test('act discovery is compact, offline and never executes a mixed request', async () => {
+  const {tools} = await import('./api-contract.mjs');
+  const {validator,checkAgentRequest} = await import('./contract-validation.mjs');
+  const catalog = tools.find(t => t.name==='act');
+  const accepts = validator.getValidator(catalog.inputSchema);
+  const sdk = new OpenBrowserClient({socketPath:'unused',tokenPath:'unused'});
+  const full = await sdk.act({describe:'all'});
+  assert.deepEqual(full, operations.find(op => op.name==='act'));
+  assert.ok(JSON.stringify(catalog).length < JSON.stringify(full).length * 0.6);
+  const ids = {workspaceId:'w',pageId:'p',operationId:'op',documentId:'d',controlGeneration:'g',waitMs:3000};
+  const workflow = {version:1,origin:'https://example.org',steps:[{kind:'click',target:{role:'button',name:'Save'}}]};
+  const requests = [{...ids,workflow}];
+  for (const action of [{kind:'spatial',frameId:'frame',action:{type:'click',x:1,y:2}},
+    {kind:'wait',text:'Saved'}, {kind:'click',ref:'save'}]) {
+    const request = {...ids,actions:[action]};
+    requests.push(request);
+    if (action.kind==='click') continue;
+    const detail = await sdk.act({describe:action.kind});
+    assert.equal(detail.name,'actions[]');
+    assert.ok(validator.getValidator(detail.inputSchema)(action).valid);
+    assert.throws(()=>checkAgentRequest('act',{...ids,actions:[{kind:action.kind}]}),{code:'invalid_params'});
+  }
+  const flow = await sdk.act({describe:'workflow'});
+  assert.ok(validator.getValidator(flow.inputSchema)(requests[0]).valid);
+  for (const request of requests) {
+    assert.ok(accepts(request).valid);
+    checkAgentRequest('act',request);
+  }
+  for (const describe of ['all','wait','workflow','spatial']) {
+    assert.ok(accepts({describe}).valid);
+    const mixed = {describe,...requests[0]};
+    assert.equal(accepts(mixed).valid,false);
+    await assert.rejects(sdk.act(mixed),{code:'INVALID_PARAMS'});
+  }
+  for(const describe of ['constructor','__proto__',true,null,['wait']])
+    await assert.rejects(sdk.act({describe}),{code:'INVALID_PARAMS'});
+  for(const waitMs of [0,10001,0.5])
+    assert.throws(()=>checkAgentRequest('act',{...requests[0],waitMs}),{code:'invalid_params'});
+  sdk.close();
+});
+
+test('act errors identify the failed step without suggesting unrelated writes or echoing inputs', async () => {
+  const {checkAgentRequest} = await import('./contract-validation.mjs');
+  const ids = {workspaceId:'w',pageId:'p',documentId:'d',controlGeneration:'g',operationId:'test'};
+  const click = {kind:'click',ref:'valid'};
+  for(const [extra,path,hint] of [
+    [{actions:[click,{kind:'press',ref:'private-value'}]},'$.actions[1]',/key/],
+    [{actions:[{kind:'wait',text:'private-value',url:'https://example.org'}]},'$.actions[0]',/describe.*wait/],
+    [{actions:[{kind:'spatial',action:{type:'private-value'},frameId:'f'}]},'$.actions[0]',/describe.*spatial/],
+    [{actions:[{kind:'private-value'}]},'$.actions[0]',/kind/],
+    [{workflow:{steps:[]}},'$.workflow',/describe.*workflow/],
+    [{actions:[click],waitMs:10001},'$.waitMs',/10000/],
+    [{actions:[click],documentId:undefined},'$.documentId',/Required/],
+    [{actions:[]},'$.actions',/1 to 32/],
+    [{actions:[click],observeBefore:true},'$.documentId',/Omit/],
+  ]) assert.throws(()=>checkAgentRequest('act',{...ids,...extra}),error=>{
+    assert.equal(error.code,'invalid_params');
+    assert.equal(error.details.path,path);
+    assert.match(error.details.reason,hint);
+    assert.doesNotMatch(JSON.stringify(error.details),/upload|private-value/);
+    return true;
+  });
 });
