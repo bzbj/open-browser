@@ -70,11 +70,22 @@ export function inspectDocument(options = {}) {
   const painted=dialogs.filter(el=>{
     if (!el.checkVisibility({visibilityProperty:true,opacityProperty:true}) || !el.getClientRects().length) return false;
     if (el.matches('dialog:modal,[aria-modal="true"]')) return true;
-    // Many portals put a dialog inside a full-screen, fixed-position host.
-    // Leave inline and explicitly non-modal dialogs in the normal page flow.
+    // A floating chat panel may leave the rest of the page usable. Infer a
+    // modal only with evidence of a viewport-covering, pointer-blocking host.
     if (el.matches('[aria-modal="false"]') || !visible(el)) return false;
-    for (let p=el;p;p=p.parentElement || p.getRootNode().host)
-      if (getComputedStyle(p).position==='fixed') return true;
+    const covers=node=>{
+      const r=node.getBoundingClientRect();
+      return r.left<=0 && r.top<=0 && r.right>=innerWidth && r.bottom>=innerHeight &&
+        getComputedStyle(node).pointerEvents!=='none';
+    };
+    for (let p=el;p;p=p.parentElement || p.getRootNode().host) {
+      if(getComputedStyle(p).position!=='fixed') continue;
+      if(covers(p)) return true;
+      const backdrop=p.previousElementSibling;
+      if(backdrop && getComputedStyle(backdrop).position==='fixed' && covers(backdrop) &&
+          visible(backdrop) && [[1,1],[innerWidth-1,innerHeight-1]].some(([x,y])=>
+            backdrop===p.getRootNode().elementFromPoint(x,y))) return true;
+    }
     return false;
   });
   const front=painted.findLast(el=>{
@@ -211,8 +222,7 @@ export function inspectDocument(options = {}) {
     if(prefix.length>limit) {
       for(const row of prefix) {
         const repeated=patterns.get(row.pattern)>1;
-        row.score=(row.el===document.activeElement ? 8 : 0) +
-          (row.el.form && row.el.type==='submit' ? 4 : 0) + (repeated ? 0 : 2) +
+        row.score=(row.el.form && row.el.type==='submit' ? 4 : 0) + (repeated ? 0 : 2) +
           (row.role==='button' || row.role==='textbox' ? 1 : 0);
       }
       prefix.sort((a,b)=>b.score-a.score);
@@ -353,8 +363,11 @@ export function inspectDocument(options = {}) {
   const textLimit=options.textLimit??8000,padding=options.padding??0;
   const start=Math.max(0,(textOffset??0)-padding);
   const skip=(textOffset??0)-start;
+  // Keep a bounded comparison window for late results without sending the
+  // whole document to the model. Only the initial brief page needs it.
+  const compare=options.brief && textOffset===0 && !textOnly;
   const window=locator || options.name || textOffset===null ? {text:'',more:false} :
-    textWindow(front || document.body || document.documentElement,textLimit+skip+padding,start,true);
+    textWindow(front || document.body || document.documentElement,(compare?8000:textLimit)+skip+padding,start,true);
   const text=window.text.slice(skip,skip+textLimit);
   const more=window.more || window.text.length>skip+textLimit;
   const textWindowInfo=padding ? {padded:window.text,skip,length:text.length} : undefined;
@@ -365,6 +378,7 @@ export function inspectDocument(options = {}) {
   if (options.expectedNode) return nodes.length===1 && nodes[0]===options.expectedNode;
   const match=locator ? {status:matchCount===1?'unique':matchCount?'ambiguous':'missing',count:matchCount,candidates} : undefined;
   const summary={text,details,next,...(hasCanvas && {hasCanvas}),origin:self.origin,textWindowInfo,foreground,...(match && {match})};
+  if(compare && more) summary.comparison={padded:window.text,more:window.more};
   summary.overview={title:document.title.slice(0,160+padding),viewport:{width:innerWidth,height:innerHeight},
     layer:foreground?'dialog':'page',expand:foreground?['background','geometry']:['geometry']};
   if (options.brief) {
@@ -454,6 +468,10 @@ export async function readDocumentSummary(tab, origins, options = {}) {
 export const observationStateKeys = Object.freeze(['checked', 'pressed', 'expanded', 'selected', 'valueNow', 'valueMin', 'valueMax',
   'level', 'positionInSet', 'setSize', 'orientation']);
 
+// Internal only. A spread of the observation keeps the symbol while JSON
+// (including MCP responses and persisted receipts) cannot serialize it.
+export const comparisonText=Symbol('comparisonText');
+
 export function observationDelta(before, after) {
   // Match duplicate role/name pairs with a multiset. The previous splice plus
   // findIndex implementation was quadratic for large pages and made delta
@@ -480,7 +498,16 @@ export function observationDelta(before, after) {
     // old splice/findIndex ordering for duplicate labels.
     if (!matched.has(index)) removed.push({role, name});
   }
-  const textChanged = before.text !== after.text;
+  const prior=before[comparisonText]?.text ?? before.text;
+  const current=after[comparisonText]?.text ?? after.text;
+  const textChanged=prior!==current;
+  let text=after.text;
+  if(textChanged && after[comparisonText]) {
+    let first=0;
+    while(first<current.length && current[first]===prior[first]) first++;
+    const start=Math.max(0,first-120);
+    text=current.slice(start,start+480);
+  }
   const oldByRef = new Map(before.elements.map(item => [item.ref, item]));
   const changed = after.elements.filter(item => {
     const old = oldByRef.get(item.ref);
@@ -491,5 +518,5 @@ export function observationDelta(before, after) {
   return {
     ...(JSON.stringify(before.overview?.alerts ?? [])!==JSON.stringify(alerts) && {alerts}),
     ...(layer && before.overview?.layer && layer!==before.overview.layer && {layer}),
-    ...(changed.length && {changed}), textChanged, ...(textChanged && { text: after.text }), added, removed };
+    ...(changed.length && {changed}), textChanged, ...(textChanged && {text}), ...((before[comparisonText]?.more || after[comparisonText]?.more) && {textPartial:true}), added, removed };
 }

@@ -37,14 +37,16 @@ test('language fallback, interpolation and localization resources retain all par
 test('CLI and stdio MCP expose both languages with identical tool schemas and error codes', async () => {
   const contracts = new Map();
   for (const [language, description, skillHeading] of [
-    ['en', 'List the workspaces available to this agent.', 'Continue an existing page'],
-    ['zh-CN', '列出当前 Agent 可访问的工作区。', '继续已有页面'],
+    ['en', 'List accessible workspaces. Supply workspaceId for details and optionally profileId to verify the profile.', 'Continue an existing page'],
+    ['zh-CN', '列出可访问的工作区。传 workspaceId 查详情，可选传 profileId 核对资料。', '继续已有页面'],
   ]) {
     const env = { ...process.env, OPEN_BROWSER_LOCALE: language };
     const cli = (...args) => run(process.execPath, [path.join(root, 'cli.mjs'), ...args], { env });
     const { stdout } = await cli('--schema');
     const schema = JSON.parse(stdout);
-    assert.equal(schema.find(tool => tool.name === 'listWorkspaces').description, description);
+    const selected=await cli('--schema','observe');
+    assert.deepEqual(JSON.parse(selected.stdout),schema.find(tool=>tool.name==='observe'));
+    assert.equal(schema.length,7);
     assert.ok((await cli('skill')).stdout.includes(skillHeading));
     await assert.rejects(cli('--json', 'notAMethod'), error => {
       const detail = JSON.parse(error.stdout).error;
@@ -57,8 +59,10 @@ test('CLI and stdio MCP expose both languages with identical tool schemas and er
         args: [path.join(root, 'mcp.mjs')], env: { OPEN_BROWSER_LOCALE: language } }));
       assert.deepEqual((await client.listTools()).tools, schema);
       assert.match(client.getInstructions(), language === 'en' ? /local native CDP service/ : /本机原生 CDP 服务/);
-      assert.match(schema.find(tool => tool.name === 'capabilities').description, /probeBrowser/);
-      assert.match(schema.find(tool => tool.name === 'createWorkspace').description, /page_bound/);
+      const describe = async (name,method) => JSON.parse((await client.callTool({name,arguments:{method,describe:true}})).content[0].text).description;
+      assert.equal(await describe('workspace','getWorkspace'),description);
+      assert.match(await describe('activity','capabilities'), /probeBrowser/);
+      assert.match(await describe('workspace','createWorkspace'), /page_bound/);
     } finally { await client.close(); }
     contracts.set(language, schema);
   }

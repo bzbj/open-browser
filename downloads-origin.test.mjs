@@ -40,34 +40,32 @@ test('browser-mode unauthorized attachment download is cancelled and surfaced as
   });
   app = await startApplication({headless: true, mode: 'chromium'});
   const sdk = new OpenBrowserClient();
-  const caps = await sdk.capabilities();
+  const caps = await sdk.activity({method:'capabilities'});
   assert.equal(caps.connection,undefined);
-  assert.equal((await sdk.capabilities({probeBrowser:true})).connection.browser,'ready');
+  assert.equal((await sdk.activity({method:'capabilities', params:{probeBrowser:true}})).connection.browser,'ready');
   assert.equal(caps.runtime, 'native-cdp');
   assert.equal(caps.packaged, false);
   assert.match(caps.packageVersion, /^\d+\.\d+\.\d+/);
   const page = await sdk.open({name: 'Browser mode attachment', url: origin + '/'});
-  const { nextCursor } = await sdk.eventCursor(page.workspaceId);
+  const { nextCursor } = await sdk.activity({method:'listEvents', params:{cursorOnly:true, workspaceId:page.workspaceId}});
   const view = await sdk.observe(page);
   const ref = view.elements.find(el => el.name === 'External attachment')?.ref;
   assert.ok(ref);
-  await sdk.act(page, {
-    documentId: view.documentId,
+  await sdk.act({documentId: view.documentId,
     controlGeneration: view.controlGeneration,
     operationId: 'external-attachment',
-    actions: [{kind: 'click', ref}],
-  });
-  const receipt = await sdk.getOperation(page.workspaceId, 'external-attachment', {waitMs: 10_000});
+    actions: [{kind: 'click', ref}], ...page});
+  const receipt = await sdk.activity({method:'getOperation', params:{workspaceId:page.workspaceId, operationId:'external-attachment', waitMs: 10_000}});
   assert.equal(receipt.state, 'completed');
-  const blockedEvent = await sdk.waitForEvent(page, {after: nextCursor, kind: 'download', timeoutMs: 5000});
+  const blockedEvent = await sdk.activity({method:'waitForEvent', params:{after: nextCursor, kind: 'download', timeoutMs: 5000, ...page}});
   assert.equal(blockedEvent.event?.state, 'origin_denied');
   assert.equal(otherRequests, 1);
-  assert.deepEqual(await sdk.call('listDownloads', {workspaceId: page.workspaceId}), []);
+  assert.deepEqual(await sdk.files({method:'listDownloads', params:{workspaceId: page.workspaceId}}), []);
   const observed = await sdk.observe(page);
   assert.ok(observed.blockedRequests.some(item => item.origin === otherOrigin && item.resourceType === 'download' && item.reason === 'origin_denied'));
-  const workspace = await sdk.getWorkspace(page.workspaceId);
+  const workspace = await sdk.workspace({method:'getWorkspace', params:{workspaceId:page.workspaceId}});
   assert.ok(workspace.blockedOrigins.some(item => item.origin === otherOrigin && item.resourceType === 'download' && item.reason === 'origin_denied'));
-  const events = await sdk.call('listEvents', {workspaceId: page.workspaceId});
+  const events = await sdk.activity({method:'listEvents', params:{workspaceId: page.workspaceId}});
   assert.doesNotMatch(JSON.stringify([blockedEvent, observed.blockedRequests, workspace.blockedOrigins, events]),
     /TOPSECRET_COS_SIG|SECRET_TOK|q-signature|secret\.txt/);
   await delay(150);
@@ -83,30 +81,28 @@ test('browser-mode unauthorized attachment download is cancelled and surfaced as
   const cdp = await app.sharedContext.newCDPSession(ordinary);
   const { targetInfo } = await cdp.send('Target.getTargetInfo');
   await cdp.detach();
-  const adoptedWs = await sdk.createWorkspace({name: 'Adopted COS attachment'});
+  const adoptedWs = await sdk.workspace({method:'createWorkspace', params:{name: 'Adopted COS attachment'}});
   const adoptedPage = await app.hostCall('offerCurrentTab', {
     workspaceId: adoptedWs.workspaceId,
     targetId: targetInfo.targetId,
     origin,
     bindOnApproval: true,
   });
-  const adoptedCursor = await sdk.eventCursor(adoptedWs.workspaceId);
-  const adoptedView = await sdk.reattachPage(adoptedPage);
+  const adoptedCursor = await sdk.activity({method:'listEvents', params:{cursorOnly:true, workspaceId:adoptedWs.workspaceId}});
+  const adoptedView = await sdk.workspace({method:'reattachPage', params:adoptedPage});
   const adoptedRef = adoptedView.elements.find(el => el.name === 'External attachment')?.ref;
   assert.ok(adoptedRef);
-  await sdk.act(adoptedPage, {
-    documentId: adoptedView.documentId,
+  await sdk.act({documentId: adoptedView.documentId,
     controlGeneration: adoptedView.controlGeneration,
     operationId: 'adopted-external-attachment',
-    actions: [{kind: 'click', ref: adoptedRef}],
-  });
-  const adoptedReceipt = await sdk.getOperation(adoptedWs.workspaceId, 'adopted-external-attachment', {waitMs: 10_000});
+    actions: [{kind: 'click', ref: adoptedRef}], ...adoptedPage});
+  const adoptedReceipt = await sdk.activity({method:'getOperation', params:{workspaceId:adoptedWs.workspaceId, operationId:'adopted-external-attachment', waitMs: 10_000}});
   assert.equal(adoptedReceipt.state, 'completed');
-  const adoptedBlockedEvent = await sdk.waitForEvent(adoptedPage, {after: adoptedCursor.nextCursor, kind: 'download', timeoutMs: 5000});
+  const adoptedBlockedEvent = await sdk.activity({method:'waitForEvent', params:{after: adoptedCursor.nextCursor, kind: 'download', timeoutMs: 5000, ...adoptedPage}});
   assert.equal(adoptedBlockedEvent.event?.state, 'origin_denied');
   assert.equal(otherRequests, 2);
-  assert.deepEqual(await sdk.call('listDownloads', {workspaceId: adoptedWs.workspaceId}), []);
-  const adoptedState = await sdk.getWorkspace(adoptedWs.workspaceId);
+  assert.deepEqual(await sdk.files({method:'listDownloads', params:{workspaceId: adoptedWs.workspaceId}}), []);
+  const adoptedState = await sdk.workspace({method:'getWorkspace', params:{workspaceId:adoptedWs.workspaceId}});
   assert.ok(adoptedState.blockedOrigins.some(item => item.origin === otherOrigin && item.resourceType === 'download' && item.reason === 'origin_denied'));
   assert.doesNotMatch(JSON.stringify([adoptedBlockedEvent, adoptedState.blockedOrigins]),
     /TOPSECRET_COS_SIG|SECRET_TOK|q-signature|secret\.txt/);
@@ -122,24 +118,24 @@ test('browser-mode unauthorized attachment download is cancelled and surfaced as
   await delay(150);
   const stagedAfterAdopted = await readdir(path.join(state, 'open-browser-downloads', 'shared')).catch(() => []);
   assert.deepEqual(stagedAfterAdopted, []);
-  await sdk.closeWorkspace(adoptedWs.workspaceId);
+  await sdk.workspace({method:'closeWorkspace', params:{workspaceId:adoptedWs.workspaceId}});
   // A CDN attachment needs no document or script privileges.
   const block = workspace.blockedOrigins.find(item => item.resourceType === 'download' && item.origin === otherOrigin);
   assert.equal(block.scope, 'download');
   const grant = {workspaceId:page.workspaceId, origin:otherOrigin, scope:block.scope, controlGeneration:workspace.controlGeneration};
-  await assert.rejects(sdk.grantOrigin({...grant, origin}), {code:'origin_not_requested'});
-  await assert.rejects(sdk.grantOrigin({...grant, controlGeneration:'old'}), {code:'stale_control'});
-  assert.equal((await sdk.grantOrigin(grant)).granted, true);
-  await assert.rejects(sdk.grantOrigin(grant), {code:'origin_not_requested'});
-  const cursor = await sdk.eventCursor(page.workspaceId);
-  const retry = await sdk.observeAndAct(page, {operationId:'approved-attachment',waitMs:5000,
+  await assert.rejects(sdk.workspace({method:'grantOrigin', params:{...grant, origin}}), {code:'origin_not_requested'});
+  await assert.rejects(sdk.workspace({method:'grantOrigin', params:{...grant, controlGeneration:'old'}}), {code:'stale_control'});
+  assert.equal((await sdk.workspace({method:'grantOrigin', params:grant})).granted, true);
+  await assert.rejects(sdk.workspace({method:'grantOrigin', params:grant}), {code:'origin_not_requested'});
+  const cursor = await sdk.activity({method:'listEvents', params:{cursorOnly:true, workspaceId:page.workspaceId}});
+  const retry = await sdk.act({observeBefore:true, ...page, operationId:'approved-attachment',waitMs:5000,
     actions:[{kind:'click',ref:observed.elements.find(el=>el.name==='External attachment').ref}]});
   assert.equal(retry.receipt.state, 'completed');
-  const allowed = await sdk.waitForEvent(page, {after:cursor.nextCursor,kind:'download',timeoutMs:5000});
+  const allowed = await sdk.activity({method:'waitForEvent', params:{after:cursor.nextCursor,kind:'download',timeoutMs:5000, ...page}});
   assert.notEqual(allowed.event?.state, 'origin_denied');
-  assert.equal((await sdk.listDownloads(page.workspaceId))[0].downloadId, allowed.event.resourceId);
-  await assert.rejects(sdk.openPage(page.workspaceId, otherOrigin+'/'), {code:'origin_denied'});
-  await sdk.closeWorkspace(page.workspaceId);
+  assert.equal((await sdk.files({method:'listDownloads', params:{workspaceId:page.workspaceId}}))[0].downloadId, allowed.event.resourceId);
+  await assert.rejects(sdk.open({workspaceId:page.workspaceId, url:otherOrigin+'/'}), {code:'origin_denied'});
+  await sdk.workspace({method:'closeWorkspace', params:{workspaceId:page.workspaceId}});
 });
 
 test('attachment grants match the exact origin across both trackers and omit denied file metadata', async () => {

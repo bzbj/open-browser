@@ -42,7 +42,7 @@ flowchart LR
 
 Agent 按 `observe → act → getOperation → observe` 推进任务。每个写操作带唯一 `operationId`，相同请求返回原回执，参数不同返回冲突。服务重启会把进行中的回执标记为待核实，调用方需要先核对网站结果再决定是否继续。
 
-原生控制通过 `DevToolsActivePort` 建立浏览器级 CDP 多路复用连接，再为每个 target 建立独立 session。页面导航、renderer 替换、人工接管和服务重启都会使旧观察代次失效，必须重新 `reattachPage` 和 `observe`。`observeAndAct` 的原生等待使用有界轮询，超时返回确定结果。target 被遮挡时回执包含目标边界、遮挡元素、弹窗归属和下一步诊断信息。
+原生控制通过 `DevToolsActivePort` 建立浏览器级 CDP 多路复用连接，再为每个 target 建立独立 session。页面导航、renderer 替换、人工接管和服务重启都会使旧观察代次失效，必须重新 `reattachPage` 和 `observe`。`act` 加 `observeBefore:true` 的原生等待使用有界轮询，超时返回确定结果。target 被遮挡时回执包含目标边界、遮挡元素、弹窗归属和下一步诊断信息。
 
 任务完成时调用 `finishWorkspace`。服务等待在途操作收束，撤销任务标签组，关闭临时页，并把用户选中的结果页保留为普通标签。下载交付物留在本机资料目录，Agent 通过分块 `readOutput` 读取。
 

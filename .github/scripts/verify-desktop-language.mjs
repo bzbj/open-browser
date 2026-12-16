@@ -70,6 +70,9 @@ try {
     const chosen = context.pages().find(page => page.url() === origin + '/');
     assert.ok(chosen);
     const first = await api.observe(handle);
+    const other = await api.open({workspaceId, url:origin + '/other'});
+    const otherPage = context.pages().find(page => page.url() === origin + '/other');
+    const otherSnapshot = await api.observe(other);
     const worker = context.serviceWorkers().find(w => w.url().endsWith('/worker.js'));
     const tabId = await worker.evaluate(async key => {
       const deadline = Date.now() + 15000;
@@ -96,8 +99,8 @@ try {
     assert.equal(invalid.error,'invalid_language');
     let generation = first.controlGeneration;
     for (const [language, take, give, refresh] of [
-      ['en','Take over workspace','Return to agent','Refresh'],
-      ['zh-CN','接管工作区','交回 Agent','刷新'],
+      ['en','Take over this tab','Return to agent','Refresh'],
+      ['zh-CN','接管此页','交回 Agent','刷新'],
     ]) {
       await select.selectOption(language);
       await current(language, language);
@@ -106,7 +109,7 @@ try {
       await panel.getByRole('button', {name:take, exact:true}).waitFor();
       assert.equal(await panel.locator('html').getAttribute('lang'), language);
       assert.equal(await panel.evaluate(() => performance.timeOrigin), start);
-      assert.equal((await api.getWorkspace(workspaceId)).controlGeneration, generation);
+      assert.equal((await api.workspace({method:'getWorkspace', params:{workspaceId}})).pages.find(p => p.pageId === pageId).controlGeneration, generation);
       assert.equal(await keep.isChecked(), false);
       assert.equal(await delivery.getAttribute('open'),'');
       const geometry = await panel.evaluate(() => {
@@ -129,25 +132,33 @@ try {
         await panel.screenshot({path:path.join(process.env.OPEN_BROWSER_QA_ARTIFACTS,'popup-' + language + '.png')});
       await panel.getByRole('button', {name:take, exact:true}).click();
       await panel.getByRole('button', {name:give, exact:true}).waitFor();
-      assert.equal((await api.getWorkspace(workspaceId)).mode, 'human');
+      const mixed = await api.workspace({method:'getWorkspace', params:{workspaceId}});
+      assert.equal(mixed.pages.find(p => p.pageId === pageId).mode, 'human');
+      assert.equal(mixed.pages.find(p => p.pageId === other.pageId).mode, 'agent');
+      assert.equal((await api.observe(other)).controlGeneration, otherSnapshot.controlGeneration);
+      const sibling = await api.act({observeBefore:true, ...other, operationId:'other-' + language, waitMs:5000,
+        actions:[{kind:'click', ref:otherSnapshot.elements.find(item => item.name === 'Save').ref}]});
+      assert.equal(sibling.receipt.state, 'completed');
+      assert.equal(await otherPage.locator('button').getAttribute('data-count'), language === 'en' ? '1' : '2');
+      const modes = await worker.evaluate(async ws => Object.entries(await chrome.storage.session.get(null))
+        .filter(([key, row]) => key.startsWith('tab:') && row.workspaceId === ws)
+        .map(([,row]) => [row.pageId, row.mode]), workspaceId);
+      assert.equal(new Map(modes).get(pageId), 'human');
+      assert.equal(new Map(modes).get(other.pageId), 'agent');
       await assert.rejects(api.observe(handle), {code:'workspace_under_user_control'});
       await chosen.locator('button').click();
       await panel.getByRole('button', {name:give, exact:true}).click();
-      const fresh = await api.reattachPage(handle, {waitMs:10000});
+      const fresh = await api.workspace({method:'reattachPage', params:{waitMs:10000, ...handle}});
       assert.equal(fresh.pageId, pageId);
       assert.equal(fresh.documentId, first.documentId);
       assert.notEqual(fresh.controlGeneration, generation);
       generation = fresh.controlGeneration;
-      const {receipt} = await api.observeAndAct(handle, {operationId:'verify-' + language, waitMs:5000,
+      const {receipt} = await api.act({observeBefore:true, ...handle, operationId:'verify-' + language, waitMs:5000,
         actions:[{kind:'click',ref:fresh.elements.find(item => item.name === 'Save').ref}]});
       assert.equal(receipt.state,'completed');
       assert.equal(await chosen.locator('button').getAttribute('data-count'), language === 'en' ? '2' : '4');
       await panel.getByRole('button', {name:take, exact:true}).waitFor();
-      // Refresh the editable delivery selection for the next language switch.
-      if (language === 'en') {
-        await delivery.locator('summary').click();
-        await keep.uncheck();
-      }
+      assert.equal(await keep.isChecked(), false, 'a tab handoff preserves the delivery selection');
       console.log(language + ' popup width ' + geometry.width + 'px; takeover, human click, return and agent click passed.');
     }
   }

@@ -1,4 +1,5 @@
 // Use only a disposable profile and synthetic local content. The persistent result is host names and counts.
+import { toolRequest } from '../api-contract.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { channel } from 'node:diagnostics_channel';
@@ -57,6 +58,7 @@ channel('net.client.socket').subscribe(({socket}) => {
   });
 });
 async function cli(method, params) {
+  if (!method.startsWith('admin.')) ({method, params} = toolRequest(method, params));
   const proc = spawn(packaged ? process.execPath : cliPath, packaged ? [cliPath,method] : [method],
     {env:{...process.env,OPEN_BROWSER_USE_SOURCE:'1'}, stdio:['pipe','pipe','inherit']});
   const exit = once(proc,'close');
@@ -78,7 +80,7 @@ try {
   next('idle'); await delay(4000);
   next('local-task');
   const ws = await cli('createWorkspace',{name:'privacy fixture',agentName:'privacy test'});
-  const page = await cli('openPage',{workspaceId:ws.workspaceId,url:'http://127.0.0.1:'+site.address().port});
+  const page = await cli('open',{workspaceId:ws.workspaceId,url:'http://127.0.0.1:'+site.address().port});
   let complete = false;
   for (let i=0; i<20 && !complete; i++) complete = (await cli('observe',page)).text.includes('Fixture result');
   assert.ok(complete, 'fixture must attempt both requests and complete');

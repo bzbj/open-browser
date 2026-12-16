@@ -58,7 +58,7 @@ Pages implemented as a pure Canvas need a page-owned `globalThis.__openBrowserCa
 - open-browser uses a dedicated profile separate from personal Chrome. Ordinary desktop tabs and workspaces in the same profile can share same-site cookies. Use separate `OPEN_BROWSER_PROFILE` values for separate accounts.
 - The default `strict` configuration reduces Chromium background services. A managed workspace uses the first site's origin by default. Specify `allowedOrigins` for other task sites and `resourceOrigins` for resources such as images or fonts. Ordinary tabs follow Chromium's own network settings.
 - Site credentials are kept in service memory and scoped to a workspace and origin. Observations redact bound credentials and common token formats. Visible business data may still reach the agent. The client controls what it forwards to its model.
-- The default configuration includes no product telemetry, ad scripts or remote account service. Inspect the running configuration with `node cli.mjs capabilities` and use `node benchmarks/privacy-audit.mjs` to inspect a loopback task. Chromium may contact built-in services during startup. [Privacy and open-source audit](Docs/open-browser隐私与开源审计.md)
+- The default configuration includes no product telemetry, ad scripts or remote account service. Inspect the running configuration with `echo '{"method":"capabilities"}' | node cli.mjs activity` and use `node benchmarks/privacy-audit.mjs` to inspect a loopback task. Chromium may contact built-in services during startup. [Privacy and open-source audit](Docs/open-browser隐私与开源审计.md)
 
 ## SDK, CLI and MCP
 
@@ -79,7 +79,7 @@ For one explicit URL, an agent can use one `open` call to create a workspace and
 printf '%s\n' '{"url":"https://example.org","name":"Page check"}' | node cli.mjs open
 ```
 
-The SDK also provides `openAndObserve(options)`, `observeAndAct(page, { actions })`, `actAfterObserve(page, { actions })` and `finish(workspaceId, keepPageIds)`. Observation and action submission can use one service request while preserving fresh document IDs, control generations, workspace permissions and idempotent operation receipts.
+Contract v3 has seven tools and 32 operations. Upgrade the SDK, CLI, MCP and service together. Pass `name` to `open` for a new task or `workspaceId` to add a page. Use `workspace` with `getWorkspace` to list tasks or pass an ID for details. Use `act` with observed actions, `observeBefore:true` for a fresh observation, or an origin-bound `workflow`. Reuse the same `operationId` on retries. Under `activity`, `getOperation` includes diagnostics on failure and `listEvents` accepts `cursorOnly:true` for the current cursor.
 
 For continuous tasks, run `open-browser session` and send one JSON request per line with `id`, `method` and `params`. The session reuses one Node client and local connection to avoid process startup on every action.
 
@@ -89,15 +89,20 @@ For multi-step work, use the full SDK lifecycle.
 node --input-type=module <<'JS'
 import { OpenBrowserClient } from './sdk.mjs';
 const api = new OpenBrowserClient();
-const { workspaceId } = await api.createWorkspace({ name: 'SDK example' });
+const { workspaceId } = await api.workspace({method:'createWorkspace', params:{name: 'SDK example'}});
 try {
-  const page = await api.openPage(workspaceId, 'https://example.org');
+  const page = await api.open({workspaceId, url:'https://example.org'});
   console.log((await api.observe(page)).text);
 } finally {
-  await api.closeWorkspace(workspaceId);
+  await api.workspace({method:'closeWorkspace', params:{workspaceId}});
+  api.close();
 }
 JS
 ```
+
+For known targets use `name` or `locator` directly. To explore, use `api.observe({...page, brief:true})` for ranked controls, alerts and named areas. Pass an area name as `area` to inspect it. Select a control, follow `nextCursor`, or choose details from `overview.expand`. For a dialog, `expand:["geometry","background"]` adds control positions and read-only context. Screenshots are optional.
+
+All clients use the same seven tools. Call `open`, `observe` and `act` directly. For `workspace`, `page`, `files` and `activity`, specify the operation in `method`. Send `{"method":"listDownloads","params":{"workspaceId":"…"}}` to `files` to list downloads or `{"method":"listDownloads","describe":true}` to inspect its schema. A CLI session accepts `{"id":1,"method":"workspace","params":{"method":"getWorkspace"}}`.
 
 MCP uses stdio. The example below assumes the app is installed in `/Applications`. Replace both paths with the absolute path to a local build when needed.
 
@@ -136,7 +141,7 @@ A local administrator can pair a client and give it the resulting token file. Re
 
 ```sh
 printf '%s\n' '{"name":"Reviewer","tokenFile":"/tmp/open-browser-reviewer.token"}' | node cli.mjs admin.pair
-OPEN_BROWSER_CLIENT_TOKEN_FILE=/tmp/open-browser-reviewer.token node cli.mjs listWorkspaces
+echo '{"method":"getWorkspace"}' | OPEN_BROWSER_CLIENT_TOKEN_FILE=/tmp/open-browser-reviewer.token node cli.mjs workspace
 printf '%s\n' '{"principalId":"CLIENT_ID","workspaceId":"WORKSPACE_ID","permission":"read"}' | node cli.mjs admin.grant
 printf '%s\n' '{"principalId":"CLIENT_ID","workspaceId":"WORKSPACE_ID"}' | node cli.mjs admin.revoke
 ```

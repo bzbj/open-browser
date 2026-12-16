@@ -1,12 +1,11 @@
 import { t } from "./i18n.mjs";
 import { readFile } from 'node:fs/promises';
 import { Agent, request } from 'node:http';
-import { randomUUID } from 'node:crypto';
 import { pathsForProfile, profileId } from './paths.mjs';
 import { parameterDetails } from './error-envelope.mjs';
 
-import { agentMethods, limits } from './api-contract.mjs';
-export { agentMethods };
+import { agentMethods, limits, resolveTool, toolRequest, tools } from './api-contract.mjs';
+export { agentMethods, tools };
 
 /**
  * A short, machine-readable hint for the next safe operation after a common
@@ -14,9 +13,9 @@ export { agentMethods };
  */
 export const recoveryHints = Object.freeze({
   SERVICE_UNAVAILABLE: t("The request did not reach the service. Start Open Browser and check the local connection credentials before retrying."),
-  RESPONSE_LOST: t("After creating a task, check listWorkspaces. For an existing workspace, check getWorkspace. If there is an operationId, check getOperation. You can repeat reads."),
+  RESPONSE_LOST: t("Use getWorkspace without an ID to list tasks, or with workspaceId for details. If there is an operationId, check getOperation. You can repeat reads."),
   TASK_NAME_REQUIRED: t("Give createWorkspace or open a clear, non-empty name, then create the task again."),
-  REQUEST_TIMEOUT: t("Check getOperation or diagnoseOperation with the same operationId before continuing."),
+  REQUEST_TIMEOUT: t("Check getOperation with the same operationId before continuing."),
   stale_ref: t("Observe the page again and use the new ref for your action."),
   stale_document: t("Observe the current page again before acting."),
   stale_control: t("Call observe again for the current controlGeneration."),
@@ -39,7 +38,7 @@ export const recoveryHints = Object.freeze({
   finish_preview_changed: t("Wait for the current operation to finish, then run previewFinish again."),
   input_guard_unavailable: t("Check whether the development Chromium build includes the native managed input guard."),
   workspace_under_user_control: t("Call reattachPage with the original page handle and waitMs to wait for control and a fresh observation."),
-  outcome_unknown: t("Check getOperation or diagnoseOperation and verify the site before retrying."),
+  outcome_unknown: t("Check getOperation and verify the site before retrying."),
   inspect_before_retry: t("Check whether the site already applied the action before submitting a new operationId."),
   run_timeout: t("The operation timed out. Query the receipt with the same operationId and check the site before continuing."),
   invalid_params: t("Run --schema or read capabilities for the accepted parameters."),
@@ -60,7 +59,7 @@ const responseLost = () => new OpenBrowserError('RESPONSE_LOST', t("The connecti
 
 // Check this before the general MCP schema so both clients report TASK_NAME_REQUIRED.
 export function validateTaskName(method, params) {
-  if (method !== 'createWorkspace' && method !== 'open') return false;
+  if (method !== 'createWorkspace' && (method !== 'open' || params.workspaceId !== undefined)) return false;
   if (typeof params.name === 'string' && params.name.trim()) return true;
   throw new OpenBrowserError('TASK_NAME_REQUIRED', t("Supply a non-empty task name when creating an agent workspace."),
     parameterDetails('$.name', 'must be a non-empty string', {
@@ -83,100 +82,26 @@ export class OpenBrowserClient {
       (codex ? 'Codex' : options.fallbackName ?? 'SDK'));
   }
 
-  async call(method, params = {}, {signal} = {}) {
-    if (!agentMethods.includes(method))
-      throw new OpenBrowserError('UNKNOWN_METHOD', t("Unknown agent API method."));
-    if (!params || typeof params !== 'object' || Array.isArray(params))
-      throw new OpenBrowserError('INVALID_PARAMS', t("Parameters must be a JSON object."),
-        parameterDetails('$', 'must be a JSON object'));
+  async call(name, input = {}, {signal} = {}) {
+    const {method, params, schema} = resolveTool(name, input);
+    if (schema) return schema;
+    let args = input;
     if (validateTaskName(method, params) && params.agentName === undefined)
-      params = { ...params, agentName: this.agentName };
-    // A pending receipt, event or handoff can require another client call to finish.
+      args = toolRequest(method, {...params, agentName:this.agentName}).params;
+    // Pending receipts and waits must not starve cancellation or follow-up calls.
     const pool = method === 'waitForEvent' || params.waitMs > 0 ? this.#waitAgent : this.agent;
     const lifetime = this.#lifetime.signal;
-    return localRequest(this.socketPath, this.tokenPath, '/v1/call', method, params, pool,
+    return localRequest(this.socketPath, this.tokenPath, '/v1/call', name, args, pool,
       signal ? AbortSignal.any([signal, lifetime]) : lifetime);
   }
-  async capabilities(options) {
-    try { return await this.call('capabilities', options?.probeBrowser ? {probeBrowser:true} : {}, options); }
-    catch(error) {
-      if (['UNKNOWN_METHOD','unknown_method','forbidden'].includes(error.code)) return {version:0,visual:{enabled:false,actions:[]}};
-      throw error;
-    }
-  }
-  captureVisual(page, options = {}) { return this.call('captureVisual',{...options,...page}); }
-  respondDialog(page, response) { return this.call('respondDialog',{...response,...page}); }
-  prepareUpload(params) { return this.call('prepareUpload',params); }
-  listUploads(workspaceId) { return this.call('listUploads',{workspaceId}); }
-  listDownloads(workspaceId) { return this.call('listDownloads', {workspaceId}); }
-  listConsole(page, options = {}) { return this.call('listConsole', { ...options, ...page }); }
-  listOutputs(workspaceId) { return this.call('listOutputs', {workspaceId}); }
-  readOutput(workspaceId, outputId, options = {}) { return this.call('readOutput', { ...options, workspaceId, outputId }); }
-  cancelDownload(workspaceId, downloadId) { return this.call('cancelDownload', {workspaceId, downloadId}); }
-  eventCursor(workspaceId) { return this.call('eventCursor',{workspaceId}); }
-  waitForEvent(page,options) { return this.call('waitForEvent',{...options,...page}); }
-  listEvents(workspaceId, options = {}) { return this.call('listEvents', { ...options, workspaceId }); }
-  getRecoverySummary(workspaceId, options = {}) { return this.call('getRecoverySummary', { ...options, workspaceId }); }
-  listOperations(workspaceId, options = {}) { return this.call('listOperations', { ...options, workspaceId }); }
-  exportWorkspaceHistory(workspaceId, options = {}) {
-    return this.call('exportWorkspaceHistory', { ...options, workspaceId });
-  }
-  finishWorkspace(workspaceId, keepPageIds, operationId, previewId) {
-    return this.call('finishWorkspace', {workspaceId, keepPageIds, operationId, previewId});
-  }
 
-  /** Finish a workspace with a fresh idempotency key generated by the SDK. */
-  finish(workspaceId, keepPageIds = []) {
-    return this.finishWorkspace(workspaceId, keepPageIds, randomUUID());
-  }
-
-  createWorkspace(params = {}) { return this.call('createWorkspace', params); }
-  open(params = {}) { return this.call('open', params); }
-  grantOrigin(params) { return this.call('grantOrigin', params); }
-  listOrdinaryTabs() { return this.call('listOrdinaryTabs'); }
-  moveTabToWorkspace(workspaceId, tabId) { return this.call('moveTabToWorkspace', {workspaceId, tabId}); }
-  listWorkspaces() { return this.call('listWorkspaces'); }
-  getWorkspace(workspaceId) { return this.call('getWorkspace', { workspaceId }); }
-  openPage(workspaceId, url) { return this.call('openPage', { workspaceId, url }); }
-  canvasSnapshot(page) { return this.call('canvasSnapshot', page); }
-  adoptCurrentTab(workspaceId, adoptionToken) { return this.call('adoptCurrentTab', {workspaceId, adoptionToken}); }
-  reattachPage(page, options = {}) { return this.call('reattachPage', {...options, ...page}); }
-  previewFinish(workspaceId, keepPageIds = []) { return this.call('previewFinish', {workspaceId, keepPageIds}); }
-  observe(page) { return this.call('observe', page); }
-  observeAndAct(page, request = {}) {
-    const { actions, observeAfter, timeoutMs, operationId = randomUUID(), ...observeOptions } = request;
-    if (!Array.isArray(actions) || actions.length === 0)
-      return Promise.reject(new OpenBrowserError('INVALID_PARAMS', t("observeAndAct requires at least one action."),
-        parameterDetails('$.actions', 'must contain at least one action', {
-          type: 'object', required: ['actions'], properties: {
-            actions: { type: 'array', minItems: 1, items: { type: 'object', required: ['kind'] } },
-          },
-        })));
-    return this.call('observeAndAct', {
-      ...page, ...observeOptions, actions, observeAfter, timeoutMs, operationId,
-    });
-  }
-  /** Open one URL and immediately return its first observation. */
-  async openAndObserve(options = {}, observeOptions = {}) {
-    const page = await this.open(options);
-    const observation = await this.observe({ ...page, ...observeOptions });
-    return { ...page, observation };
-  }
-  /** Observe immediately before acting, while preserving document and control checks. */
-  async actAfterObserve(page, request = {}) {
-    return this.observeAndAct(page, request).then(({ observation, receipt }) => ({ observation, receipt }));
-  }
-  runWorkflow(page, request) { return this.call('runWorkflow',{...request,...page}); }
-  act(page, operation) { return this.call('act', { ...operation, ...page }); }
-  diagnoseOperation(workspaceId, operationId) { return this.call('diagnoseOperation', {workspaceId, operationId}); }
-  getOperation(workspaceId, operationId, {waitMs} = {}) {
-    return this.call('getOperation', { workspaceId, operationId, ...(waitMs !== undefined && {waitMs}) });
-  }
-  cancelOperation(workspaceId, operationId) {
-    return this.call('cancelOperation', { workspaceId, operationId });
-  }
-  handOff(workspaceId) { return this.call('handOff', { workspaceId }); }
-  closeWorkspace(workspaceId) { return this.call('closeWorkspace', { workspaceId }); }
+  open(input, options) { return this.call('open', input, options); }
+  observe(input, options) { return this.call('observe', input, options); }
+  act(input, options) { return this.call('act', input, options); }
+  workspace(input, options) { return this.call('workspace', input, options); }
+  page(input, options) { return this.call('page', input, options); }
+  files(input, options) { return this.call('files', input, options); }
+  activity(input, options) { return this.call('activity', input, options); }
   close() {
     // Agent.destroy() closes sockets, but can assign a new one to a queued request.
     this.#lifetime.abort(responseLost());

@@ -10,7 +10,7 @@ import { createInterface } from 'node:readline';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { agentMethods } from './sdk.mjs';
+import { agentMethods } from './api-contract.mjs';
 import { BrowserService } from './engine-service.mjs';
 import { desktopWorkspaces, workspaceSyncView } from './workspace-state.mjs';
 import { autoInstallSkillLinks } from './skill-links.mjs';
@@ -195,8 +195,8 @@ export async function startApplication({ headless = false, mode = 'service', onS
       onActionTarget: shell?.onActionTarget });
     if (sharedContext) await restoreApprovedTabs(engine, registry);
     const call = async (method, params = {}) => {
-      if (method === 'createWorkspace') return registry.call(engine, 'local', method, params);
-      if (method === 'listWorkspaces') return desktopWorkspaces(engine.workspaces);
+      if (method === 'createWorkspace') return registry.call(engine, 'local', 'workspace', {method,params});
+      if (method === 'getWorkspace' && params.workspaceId === undefined) return desktopWorkspaces(engine.workspaces);
       return engine.call(method === 'finishWorkspace' ? 'hostFinishWorkspace' : method, params, registry.owner(params.workspaceId) || 'local', 'desktop');
     };
     if (mode === 'web') {
@@ -212,7 +212,6 @@ export async function startApplication({ headless = false, mode = 'service', onS
     async function hostCall(method, params = {}) {
       if (!ready) throw Object.assign(new Error('not_ready'), { code: 'not_ready' });
       switch (method) {
-        case 'listWorkspaces': return call(method, params);
         case 'offerCurrentTab': {
           if (params.workspaceId === undefined && params.bindOnApproval === true && typeof params.name === 'string') {
             const {workspaceId} = await call('createWorkspace', {name:params.name.trim()});
@@ -233,12 +232,11 @@ export async function startApplication({ headless = false, mode = 'service', onS
           if (params.bindOnApproval !== true) return offer;
           const owner = registry.owner(offer.workspaceId);
           if (!owner) throw Object.assign(new Error(), {code:'workspace_not_found'});
-          return registry.call(engine, owner, 'adoptCurrentTab', {
-            workspaceId:offer.workspaceId, adoptionToken:offer.adoptionToken
+          return registry.call(engine, owner, 'workspace', {
+            method:'adoptCurrentTab', params:{workspaceId:offer.workspaceId, adoptionToken:offer.adoptionToken}
           });
         }
         case 'listAgentHistory': return registry.listHistory(engine, 'local', params);
-        case 'getWorkspace': return call(method, params);
         default: return call(method, params);
       }
     }

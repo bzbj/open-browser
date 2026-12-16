@@ -26,7 +26,7 @@ test('scoped pixels and one-shot spatial input use a real masked canvas fixture'
   t.after(async()=>{await engine.shutdown();await browser.close();site.closeAllConnections();await new Promise(r=>site.close(r));});
   const call=(m,p,actor='owner')=>engine.call(m,p,'owner',actor);
   const {workspaceId}=await call('createWorkspace',{name:'测试任务',allowedOrigins:[origin]});
-  const handle=await call('openPage',{workspaceId,url:origin});
+  const handle=await call('open',{workspaceId,url:origin});
   const tab=engine.workspaces.get(workspaceId).pages.get(handle.pageId);
   const region={x:0,y:0,width:200,height:100}, params={...handle,region};
   const grant=allow=>call('setPixelPermission',{workspaceId,principalId:'owner',origin,allow});
@@ -163,7 +163,7 @@ test('desktop zoom and pinch keep decoded canvas pixels, redaction, scroll and i
   const origin='http://127.0.0.1:'+site.address().port;
   const call=(m,p)=>engine.call(m,p,'owner');
   const {workspaceId}=await call('createWorkspace',{name:'测试任务',allowedOrigins:[origin]});
-  const handle=await call('openPage',{workspaceId,url:origin});
+  const handle=await call('open',{workspaceId,url:origin});
   const ws=engine.workspaces.get(workspaceId), page=ws.pages.get(handle.pageId).page;
   await page.bringToFront();
   const worker=context.serviceWorkers().find(w=>w.url().startsWith('chrome-extension://')) ||
@@ -257,7 +257,7 @@ test('agent canvas holds survive calls, renew without repeating, and release bef
   t.after(async()=>{await engine.shutdown();await browser.close();site.closeAllConnections();await new Promise(r=>site.close(r))});
   const call=(m,p,actor='owner')=>engine.call(m,p,'owner',actor);
   const {workspaceId}=await call('createWorkspace',{name:'canvas hold',allowedOrigins:[origin]});
-  const h=await call('openPage',{workspaceId,url:origin});
+  const h=await call('open',{workspaceId,url:origin});
   const ws=engine.workspaces.get(workspaceId),tab=ws.pages.get(h.pageId);
   const grant=(allow,principalId='owner')=>call('setPixelPermission',{workspaceId,principalId,origin,allow});
   const capture=async()=>{await delay(160);return call('captureVisual',{...h,liveCanvas:true,region:{x:0,y:0,width:100,height:100}})};

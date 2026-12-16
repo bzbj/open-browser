@@ -136,9 +136,9 @@ export function workspaceView(ws, includeCredentialRequest = false) {
   const activity = workspaceActivity(ws, includeCredentialRequest);
   const { current } = activity;
   return { ...workspaceIdentity(ws), profileId: serviceProfileId, pages,
-    pageAvailability:pages.length ? 'managed' : current?.kind === 'openPage' ? 'sync_pending' : ws.everRegistered ? 'closed' : 'unregistered',
+    pageAvailability:pages.length ? 'managed' : current?.kind === 'open' ? 'sync_pending' : ws.everRegistered ? 'closed' : 'unregistered',
     scope:ws.singleTab ? 'single_tab' : 'workspace',
-    nextAction:pages.length ? managedPageNextAction(ws) : current?.kind === 'openPage' ? 'wait_for_sync' : 'request_tab_selection',
+    nextAction:pages.length ? managedPageNextAction(ws) : current?.kind === 'open' ? 'wait_for_sync' : 'request_tab_selection',
     ...(includeCredentialRequest && {pendingDialogs: [...ws.pages.values()].flatMap(tab=>tab.dialog ? [tab.dialog.info] : [])}),
     ...(includeCredentialRequest && { blockedOrigins: [...ws.blockedOrigins.values()] }),
     ...(workspaceControl(ws).unlockPending && {unlockPending:true}),

@@ -146,7 +146,7 @@ function renderHistory(items) {
 async function refresh() {
   try {
     const [workspaces, history] = await Promise.all([
-      call('listWorkspaces'),
+      call('getWorkspace'),
       call('listAgentHistory', { limit: 24 }),
     ]);
     renderWorkspaces(workspaces);

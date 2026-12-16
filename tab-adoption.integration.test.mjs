@@ -59,7 +59,7 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
     return (await chrome.debugger.getTargets()).find(t => t.tabId === tab.id && t.type === 'page');
   });
   const target = await getActiveTarget(worker);
-  const newTask = async () => ({workspaceId:(await api.createWorkspace({name:'Session review'})).workspaceId});
+  const newTask = async () => ({workspaceId:(await api.workspace({method:'createWorkspace', params:{name:'Session review'}})).workspaceId});
   const ws = await newTask();
   await other.bringToFront();
   const otherTarget = await getActiveTarget(worker);
@@ -90,27 +90,27 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   assert.equal(await worker.evaluate(async id => (await chrome.tabs.get(id)).active, target.tabId), false);
   assert.equal(await panel.evaluate(() => document.querySelectorAll('#adopt-alias, #resume-tab').length), 0);
   const startTime = performance.now();
-  const {nextCursor} = await api.eventCursor(ws.workspaceId);
+  const {nextCursor} = await api.activity({method:'listEvents', params:{cursorOnly:true, workspaceId:ws.workspaceId}});
   await panel.locator('[data-assign-task="'+ws.workspaceId+'"]').click({timeout:3000});
-  const {event} = await api.waitForEvent(ws,{after:nextCursor,kind:'page_bound',timeoutMs:3000});
+  const {event} = await api.activity({method:'waitForEvent', params:{after:nextCursor,kind:'page_bound',timeoutMs:3000, ...ws}});
   assert.ok(event);
   const page = {...ws,pageId:event.pageId};
   assert.deepEqual(recoverable(), [ws.workspaceId]);
-  const first = await api.reattachPage(page);
+  const first = await api.workspace({method:'reattachPage', params:page});
   t.diagnostic('user selection to first observation: ' + Math.round(performance.now()-startTime) + ' ms');
   assert.match(first.text,/Selected session/);
 
-  await assert.rejects(api.openPage(ws.workspaceId,origin), {code:'single_tab_scope'});
-  const {receipt:clickReceipt} = await api.observeAndAct(page, {operationId:'select', waitMs:3000, observeAfter:'delta',
+  await assert.rejects(api.open({workspaceId:ws.workspaceId, url:origin}), {code:'single_tab_scope'});
+  const {receipt:clickReceipt} = await api.act({observeBefore:true, ...page, operationId:'select', waitMs:3000, observeAfter:'delta',
     actions:[{kind:'click',ref:first.elements.find(el => el.name === 'Selected session').ref}]});
   assert.equal(clickReceipt.state,'completed');
   assert.equal(await chosen.locator('button').getAttribute('data-clicked'),'1');
   let lastGeneration = first.controlGeneration;
   for (let i=0; i<10; i++) {
-    const human = await api.handOff(ws.workspaceId);
-    if (i === 0) await assert.rejects(api.captureVisual(page), {code:'workspace_under_user_control'});
-    await assert.rejects(api.reattachPage(page), {code:'workspace_under_user_control'});
-    const waiting = api.reattachPage(page,{waitMs:3000});
+    const human = await api.workspace({method:'handOff', params:{workspaceId:ws.workspaceId}});
+    if (i === 0) await assert.rejects(api.page({method:'captureVisual', params:page}), {code:'workspace_under_user_control'});
+    await assert.rejects(api.workspace({method:'reattachPage', params:page}), {code:'workspace_under_user_control'});
+    const waiting = api.workspace({method:'reattachPage', params:{waitMs:3000, ...page}});
     const returned = await app.hostCall('returnToAgent',{...page,controlGeneration:human.controlGeneration});
     assert.equal(returned.observation.pageId,page.pageId);
     const fresh = await waiting;
@@ -119,39 +119,39 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
     assert.match(fresh.text,/Selected session/);
     lastGeneration = fresh.controlGeneration;
   }
-  const state = await api.getWorkspace(ws.workspaceId);
-  await assert.rejects(api.call('getWorkspace',{...ws,profileId:'different'}),{code:'profile_mismatch'});
+  const state = await api.workspace({method:'getWorkspace', params:{workspaceId:ws.workspaceId}});
+  await assert.rejects(api.workspace({method:'getWorkspace', params:{...ws,profileId:'different'}}),{code:'profile_mismatch'});
   assert.ok(!Object.hasOwn(state, 'accountAlias'));
   assert.equal(state.pages.length, 1);
   assert.equal(state.pages[0].readyForAgent,true);
   assert.equal(state.pages[0].syncState,'synced');
   assert.ok(state.pages[0].syncRevision >= 21);
-  const canvas = await api.canvasSnapshot(page);
+  const canvas = await api.page({method:'canvasSnapshot', params:page});
   assert.deepEqual(canvas.nodes,[{id:'draft',label:'Draft',selected:true}]);
   assert.equal(canvas.edges[0].id, 'ab');
   assert.deepEqual(canvas.messages,[{role:'assistant',text:'Finished'}]);
   assert.deepEqual(canvas.attachments,[{label:'Report'}]);
-  const adoptedCursor = await api.eventCursor(ws.workspaceId);
+  const adoptedCursor = await api.activity({method:'listEvents', params:{cursorOnly:true, workspaceId:ws.workspaceId}});
   const report = await api.observe(page);
   const reportRef = report.elements.find(element => element.name === 'Report')?.ref;
   assert.ok(reportRef);
-  await api.act(page, {documentId:report.documentId, controlGeneration:report.controlGeneration,
-    operationId:'adopted-download', actions:[{kind:'click', ref:reportRef}]});
-  const adoptedDownload = await api.waitForEvent(page, {after:adoptedCursor.nextCursor, kind:'download', timeoutMs:3000});
+  await api.act({documentId:report.documentId, controlGeneration:report.controlGeneration,
+    operationId:'adopted-download', actions:[{kind:'click', ref:reportRef}], ...page});
+  const adoptedDownload = await api.activity({method:'waitForEvent', params:{after:adoptedCursor.nextCursor, kind:'download', timeoutMs:3000, ...page}});
   assert.equal(adoptedDownload.event?.state, 'receiving');
-  const adoptedDownloads = await api.listDownloads(ws.workspaceId);
+  const adoptedDownloads = await api.files({method:'listDownloads', params:{workspaceId:ws.workspaceId}});
   assert.equal(adoptedDownloads.length, 1);
-  for(let i=0;i<60 && !(await api.listOutputs(ws.workspaceId)).length;i++) await new Promise(r=>setTimeout(r,50));
-  assert.equal((await api.listOutputs(ws.workspaceId)).length,1);
+  for(let i=0;i<60 && !(await api.files({method:'listOutputs', params:{workspaceId:ws.workspaceId}})).length;i++) await new Promise(r=>setTimeout(r,50));
+  assert.equal((await api.files({method:'listOutputs', params:{workspaceId:ws.workspaceId}})).length,1);
   await chosen.locator('.react-flow__node').evaluate(el=>el.classList.remove('selected'));
-  assert.notEqual((await api.canvasSnapshot(page)).snapshotVersion, canvas.snapshotVersion);
+  assert.notEqual((await api.page({method:'canvasSnapshot', params:page})).snapshotVersion, canvas.snapshotVersion);
   await chosen.goto(origin + '/canvas');
   const board = await api.observe(page);
   assert.doesNotMatch(board.text, /does not support/);
   assert.equal(board.canvas?.inspect, 'canvasSnapshot');
   assert.equal(board.canvas.visualStatus, 'available');
   assert.equal(board.canvas.visual, 'captureVisual');
-  const unsupported = await api.canvasSnapshot(page);
+  const unsupported = await api.page({method:'canvasSnapshot', params:page});
   assert.deepEqual(unsupported.surfaces.map(s => s.label), ['Game board']);
   assert.equal(unsupported.surfaces[0].bounds.width, 300);
   assert.equal(unsupported.surfaces[0].bounds.height, 150);
@@ -160,11 +160,11 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   assert.deepEqual(unsupported.fallback,{dom:'observe',visualStatus:'available',visual:'captureVisual'});
   for (const type of ['click','key']) {
     await new Promise(resolve => setTimeout(resolve,160));
-    const frame = await api.captureVisual(page,{region:{x:0,y:0,width:220,height:120}});
+    const frame = await api.page({method:'captureVisual', params:{region:{x:0,y:0,width:220,height:120}, ...page}});
     const operationId = 'canvas-' + type;
-    await api.act(page,{operationId,documentId:frame.documentId,controlGeneration:frame.controlGeneration,
-      actions:[{kind:'spatial',frameId:frame.frameId,action:{type,x:40,y:40,...(type === 'key' && {keys:['a']})}}]});
-    const result = await api.getOperation(ws.workspaceId,operationId,{waitMs:3000});
+    await api.act({operationId,documentId:frame.documentId,controlGeneration:frame.controlGeneration,
+      actions:[{kind:'spatial',frameId:frame.frameId,action:{type,x:40,y:40,...(type === 'key' && {keys:['a']})}}], ...page});
+    const result = await api.activity({method:'getOperation', params:{workspaceId:ws.workspaceId, operationId, waitMs:3000}});
     assert.equal(result.state,'completed',JSON.stringify(result));
   }
   await panel.reload();
@@ -185,9 +185,9 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
     cover.setAttribute('role','dialog');
     document.body.append(cover);
   });
-  await api.act(page,{documentId:beforeBlock.documentId,controlGeneration:beforeBlock.controlGeneration,
-    operationId:'blocked',actions:[{kind:'click',ref:save.ref}]});
-  const blocked = await api.getOperation(ws.workspaceId,'blocked',{waitMs:8000});
+  await api.act({documentId:beforeBlock.documentId,controlGeneration:beforeBlock.controlGeneration,
+    operationId:'blocked',actions:[{kind:'click',ref:save.ref}], ...page});
+  const blocked = await api.activity({method:'getOperation', params:{workspaceId:ws.workspaceId, operationId:'blocked', waitMs:8000}});
   assert.equal(blocked.error,'target_obscured');
   assert.equal(blocked.obstruction.element,'aside');
   assert.equal(blocked.obstruction.inDialog,true);
@@ -197,33 +197,33 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   assert.ok(blocked.obstruction.obstructionBounds.width > 0);
   assert.ok(blocked.obstruction.dialogBounds.width > 0);
   await chosen.goto(origin.replace('127.0.0.1','localhost'));
-  await assert.rejects(api.reattachPage(page),{code:'origin_denied'});
+  await assert.rejects(api.workspace({method:'reattachPage', params:page}),{code:'origin_denied'});
   await chosen.goto(origin);
-  const preview = await api.previewFinish(ws.workspaceId);
+  const preview = await api.workspace({method:'previewFinish', params:{workspaceId:ws.workspaceId,keepPageIds:[]}});
   assert.deepEqual(preview.keptPageIds,[page.pageId]);
-  await assert.rejects(api.finishWorkspace(ws.workspaceId,[],'stale-finish','obsolete'),{code:'finish_preview_changed'});
-  const receipt = await api.finishWorkspace(ws.workspaceId,[],'done',preview.previewId);
+  await assert.rejects(api.workspace({method:'finishWorkspace', params:{workspaceId:ws.workspaceId, keepPageIds:[], operationId:'stale-finish', previewId:'obsolete'}}),{code:'finish_preview_changed'});
+  const receipt = await api.workspace({method:'finishWorkspace', params:{workspaceId:ws.workspaceId, keepPageIds:[], operationId:'done', previewId:preview.previewId}});
   assert.equal(receipt.state,'completed');
   assert.equal(chosen.isClosed(),false);
   assert.deepEqual(recoverable(), []);
   const next = await newTask();
   async function adopt(work) {
     const offer = await app.hostCall('offerCurrentTab',{...work,targetId:target.id,origin});
-    return api.adoptCurrentTab(work.workspaceId,offer.adoptionToken);
+    return api.workspace({method:'adoptCurrentTab', params:{workspaceId:work.workspaceId, adoptionToken:offer.adoptionToken}});
   }
   const oldOffer = await app.hostCall('offerCurrentTab',{...next,targetId:target.id,origin});
   await chosen.reload();
-  await assert.rejects(api.adoptCurrentTab(next.workspaceId,oldOffer.adoptionToken),{code:'adoption_expired'});
+  await assert.rejects(api.workspace({method:'adoptCurrentTab', params:{workspaceId:next.workspaceId, adoptionToken:oldOffer.adoptionToken}}),{code:'adoption_expired'});
   const adoptedAgain = await adopt(next);
   assert.deepEqual(recoverable(), [next.workspaceId]);
-  await api.closeWorkspace(next.workspaceId);
+  await api.workspace({method:'closeWorkspace', params:{workspaceId:next.workspaceId}});
   assert.deepEqual(recoverable(), []);
   assert.equal(chosen.isClosed(),false);
   const last = await newTask();
   const finalPage = await adopt(last);
   await chosen.close();
-  await assert.rejects(api.reattachPage(finalPage),{code:'page_not_found'});
-  assert.equal((await api.getWorkspace(last.workspaceId)).pageAvailability,'closed');
+  await assert.rejects(api.workspace({method:'reattachPage', params:finalPage}),{code:'page_not_found'});
+  assert.equal((await api.workspace({method:'getWorkspace', params:{workspaceId:last.workspaceId}})).pageAvailability,'closed');
   assert.deepEqual(recoverable(), []);
   assert.equal(await other.locator('button').innerText(),'Save');
   const restartTarget = await ctx.newPage();
@@ -232,32 +232,32 @@ test('only the selected ordinary tab becomes manageable and ten handoffs retain 
   const restartWork = await newTask();
   const historyKey = await restartTarget.evaluate(() => navigation.currentEntry.key);
   const bound = await app.hostCall('offerCurrentTab',{...restartWork,targetId:(await getActiveTarget(worker)).id,origin,bindOnApproval:true});
-  const live = await api.reattachPage(bound);
-  const saveBeforeRestart = await api.observeAndAct(bound,{waitMs:3000,
+  const live = await api.workspace({method:'reattachPage', params:bound});
+  const saveBeforeRestart = await api.act({observeBefore:true, ...bound, operationId:'save-before-restart', waitMs:3000,
     actions:[{kind:'click',ref:live.elements.find(el => el.name === 'Save').ref}]});
   assert.equal(saveBeforeRestart.receipt.state,'completed');
-  const handoff = await api.handOff(bound.workspaceId);
+  const handoff = await api.workspace({method:'handOff', params:{workspaceId:bound.workspaceId}});
   const returned = await app.hostCall('returnToAgent',{...bound,controlGeneration:handoff.controlGeneration});
   assert.equal(returned.observation.pageId,bound.pageId);
   await app.close();
   app = await start();
-  const history = await api.getRecoverySummary(next.workspaceId);
+  const history = await api.activity({method:'getRecoverySummary', params:{workspaceId:next.workspaceId}});
   assert.equal(history.closeReason,'explicit_close');
-  const restartHistory = await api.getRecoverySummary(restartWork.workspaceId);
+  const restartHistory = await api.activity({method:'getRecoverySummary', params:{workspaceId:restartWork.workspaceId}});
   assert.equal(restartHistory.mode,'agent');
   assert.equal(restartHistory.pages[0].pageAvailability,'managed');
   assert.equal(restartHistory.pages[0].origin,origin);
-  const fresh = await api.reattachPage(bound);
+  const fresh = await api.workspace({method:'reattachPage', params:bound});
   assert.notEqual(fresh.controlGeneration, live.controlGeneration);
   assert.notEqual(fresh.documentId,live.documentId);
   assert.match(fresh.text,/Save/);
-  const restoredFrame = await api.captureVisual(bound,{region:{x:0,y:0,width:80,height:50}});
+  const restoredFrame = await api.page({method:'captureVisual', params:{region:{x:0,y:0,width:80,height:50}, ...bound}});
   assert.equal(restoredFrame.documentId,fresh.documentId);
   assert.equal(restoredFrame.controlGeneration,fresh.controlGeneration);
   const recovered = app.sharedContext.pages().find(p => p.url() === origin + '/resume');
   assert.equal(await recovered.evaluate(() => navigation.currentEntry.key),historyKey);
-  assert.deepEqual((await api.listWorkspaces()).map(ws => ws.workspaceId),[restartWork.workspaceId]);
-  assert.equal((await api.getRecoverySummary(last.workspaceId)).closeReason,'service_shutdown');
+  assert.deepEqual((await api.workspace({method:'getWorkspace'})).map(ws => ws.workspaceId),[restartWork.workspaceId]);
+  assert.equal((await api.activity({method:'getRecoverySummary', params:{workspaceId:last.workspaceId}})).closeReason,'service_shutdown');
   assert.equal(history.pages[0].pageId,adoptedAgain.pageId);
   assert.equal(history.pages[0].lastDisposition,'released');
   assert.equal(history.pages[0].nextAction,'request_tab_selection');

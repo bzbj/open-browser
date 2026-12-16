@@ -68,8 +68,8 @@ test('desktop bar follows the foreground tab and validates clicks against the cu
   });
   site.listen(0, '127.0.0.1');
   await once(site, 'listening');
-  const { workspaceId } = await api.createWorkspace({ name: 'Bar test', agentName: 'bar-fixture' });
-  const page = await api.openPage(workspaceId, 'http://127.0.0.1:' + site.address().port);
+  const { workspaceId } = await api.workspace({method:'createWorkspace', params:{ name: 'Bar test', agentName: 'bar-fixture' }});
+  const page = await api.open({workspaceId, url:'http://127.0.0.1:' + site.address().port});
   const active = (mode, from) => waitFrame(mode + ' active managed tab', f => f.event === 'desktop.bar' &&
     f.bar?.pageId === page.pageId && f.bar.workspaceId === workspaceId && f.bar.mode === mode, from).then(f => f.bar);
   function click(bar, patch = {}) {
@@ -78,7 +78,7 @@ test('desktop bar follows the foreground tab and validates clicks against the cu
       windowId, mode, controlGeneration, ...patch }) + '\n');
   }
   let from = frames.length;
-  const handoff = await api.handOff(workspaceId);
+  const handoff = await api.workspace({method:'handOff', params:{workspaceId}});
   const human = await active('human', from);
   assert.equal(human.agentName, 'bar-fixture');
   assert.equal(human.controlGeneration, handoff.controlGeneration);
@@ -95,12 +95,12 @@ test('desktop bar follows the foreground tab and validates clicks against the cu
     // Ignored clicks have no acknowledgement. Check over multiple sync intervals.
     for (let i = 0; i < 5; i++) {
       await delay(200);
-      const current = await api.getWorkspace(workspaceId);
+      const current = await api.workspace({method:'getWorkspace', params:{workspaceId}});
       assert.equal(current.mode, 'agent');
       assert.equal(current.controlGeneration, agent.controlGeneration);
     }
   }
-  const background = await api.openPage(workspaceId, 'http://127.0.0.1:' + site.address().port + '/background');
+  const background = await api.open({workspaceId, url:'http://127.0.0.1:' + site.address().port + '/background'});
   const before = await api.observe(background);
   from = frames.length;
   click(agent);
@@ -121,7 +121,7 @@ test('desktop bar follows the foreground tab and validates clicks against the cu
   // one atomic transition.
   await until('workspace closure', async () => {
     try {
-      await api.getWorkspace(workspaceId);
+      await api.workspace({method:'getWorkspace', params:{workspaceId}});
       return false;
     } catch (error) {
       if (error.code === 'workspace_not_found') return true;

@@ -41,7 +41,7 @@ printf '%s\n' '{"sessionId":"demo"}' | node hosted/cli.mjs acquire
 | `nodes`、`sessions` | `{}`，列出本租户获准节点或会话 |
 | `status`、`acquire` | `{"sessionId":"demo"}` |
 | `renew`、`release` | `{"sessionId":"demo","lease":"…"}` |
-| `openPage` | `{"sessionId":"demo","lease":"…","operationId":"p1","params":{"url":"https://example.org/"}}` |
+| `open` | `{"sessionId":"demo","lease":"…","operationId":"p1","params":{"url":"https://example.org/"}}` |
 | `observe` | `{"sessionId":"demo","lease":"…","pageId":"打开页回执中的 pageId"}`，可传 `name`、`limit`、`region`、`includeFrames` 或 `frameControls`。续读时仅附上 `cursor`。 |
 | `act` | `{"sessionId":"demo","lease":"…","operationId":"a1","params":{"pageId":"…","documentId":"…","controlGeneration":"…","actions":[{"kind":"click","ref":"观察返回的 ref"}]}}` |
 | `receipt` | `{"sessionId":"demo","operationId":"a1"}`，允许原持有者断线后按会话和操作 ID 核实 |

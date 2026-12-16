@@ -40,7 +40,7 @@ try {
   await previous.finishWorkspace(workspaceId,[page.pageId],'prior-delivery');
   await app.close(); app = null;
   const current = await launch(newApp);
-  const receipt = await current.getOperation(workspaceId,'prior-delivery');
+  const receipt = await current.activity({method:'getOperation', params:{workspaceId, operationId:'prior-delivery'}});
   assert.equal(receipt.state,'completed');
   assert.deepEqual(receipt.keptPageIds,[page.pageId]);
   const editor = await app.sharedContext.newPage();
@@ -56,11 +56,11 @@ try {
   await cdp.send('Input.imeSetComposition',{text:'输入',selectionStart:2,selectionEnd:2});
   await cdp.send('Input.insertText',{text:'输入'});
   const handles = await Promise.all(['left','right'].map(async name => {
-    const ws = await current.createWorkspace({name,agentName:name});
-    const handle = await current.openPage(ws.workspaceId,origin+'/work');
+    const ws = await current.workspace({method:'createWorkspace', params:{name,agentName:name}});
+    const handle = await current.open({workspaceId:ws.workspaceId, url:origin+'/work'});
     const snapshot = await current.observe(handle);
     assert.match(snapshot.text,/signed in/);
-    await current.finishWorkspace(ws.workspaceId,[],name+'-done');
+    await current.workspace({method:'finishWorkspace', params:{workspaceId:ws.workspaceId, keepPageIds:[], operationId:name+'-done'}});
     return handle;
   }));
   assert.equal(handles.length,2);

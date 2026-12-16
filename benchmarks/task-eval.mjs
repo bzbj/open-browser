@@ -1,4 +1,5 @@
 // A deterministic task driver and independent HTTP outcome grader. JSON Lines on stdout.
+import { toolRequest } from '../api-contract.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -48,6 +49,7 @@ async function runCase(id, origin) {
   let calls = 0, bytes = 0, workspaceId, failure;
   const rubric = { located:false, savedOnce:false, billingPreserved:false, delivered:false };
   async function call(method, params) {
+    if (!method.startsWith('admin.')) ({method, params} = toolRequest(method, params));
     calls++;
     const windows = process.platform === 'win32';
     const proc = spawn(windows ? process.execPath : path.join(root,'skills/open-browser/scripts/open-browser'),
@@ -66,7 +68,7 @@ async function runCase(id, origin) {
   }
   try {
     ({workspaceId} = await call('createWorkspace',{name:'task-eval',agentName:'grader-fixture'}));
-    const page = await call('openPage',{workspaceId,url:origin+'/'+key});
+    const page = await call('open',{workspaceId,url:origin+'/'+key});
     const snapshot = await call('observe',page);
     const matches = snapshot.elements.filter(e => e.role === 'textbox' && e.name === 'Delivery city');
     const button = snapshot.elements.find(e => e.role === 'button' && e.name === 'Save');
@@ -88,7 +90,7 @@ async function runCase(id, origin) {
     rubric.billingPreserved = first?.get('billing') === 'Original';
     const finish = await call('finishWorkspace',{workspaceId,operationId:randomUUID(),keepPageIds:[]});
     rubric.delivered = finish.state === 'completed' && finish.closedPageIds.includes(page.pageId) &&
-      !(await call('listWorkspaces',{})).some(w => w.workspaceId === workspaceId);
+      !(await call('getWorkspace',{})).some(w => w.workspaceId === workspaceId);
   } catch (error) { failure = error.message; }
   finally {
     if (workspaceId && !rubric.delivered) await call('closeWorkspace',{workspaceId});

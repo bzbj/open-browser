@@ -11,9 +11,9 @@
 | `page_not_found`、`origin_denied` | 先核对页面身份和允许的站点。普通任务可用 `grantOrigin` 处理任务范围内已记录的阻断。不要按网址猜测私人标签的归属。 |
 | `stale_document`、`stale_control`、`stale_ref` | 对原页重新观察，核对控件再提交。 |
 | `outcome_unknown`、请求超时 | 保留原 operationId，查询动作回执，核对站点结果后再决定是否重试。 |
-| `RESPONSE_LOST` | 请求已发出，服务可能已执行。创建任务后用 `listWorkspaces` 核对名称和页面。有 operationId 时用 `getOperation` 核对回执。 |
+| `RESPONSE_LOST` | 请求已发出，服务可能已执行。创建任务后用 `getWorkspace` 核对名称和页面。有 operationId 时用 `getOperation` 核对回执。 |
 | `target_obscured` | 查看回执的 obstruction 和观察中的前景弹窗，核对后再处理遮挡。 |
-| `human_verification_required` | 停止重试。若 `open` 或 `openPage` 没有返回新句柄，用 `listWorkspaces` 找到原搜索任务，核对 `activity.needsHumanVerification`。用 `handOff` 将原任务交给用户完成验证。用原句柄调用 `reattachPage`，传 `waitMs:30000` 等待自动或人工交回，然后核对结果。 |
+| `human_verification_required` | 停止重试。若 `open` 没有返回新句柄，用 `getWorkspace` 找到原搜索任务，核对 `activity.needsHumanVerification`。用 `handOff` 将原任务交给用户完成验证。用原句柄调用 `reattachPage`，传 `waitMs:30000` 等待自动或人工交回，然后核对结果。 |
 
 宿主进程关闭会结束当前 Chromium 上下文。恢复标签会得到新文档，旧控件引用和一次性视觉帧随之失效。备用授权流程由用户点击「生成备用授权码」，然后调用 `adoptCurrentTab` 兑换，一次有效，期限两分钟。
 
@@ -37,4 +37,4 @@ def call(launcher, method, params):
     raise RuntimeError(proc.returncode, detail)
 ```
 
-<!-- source-sha256: 4ec7efd3d1beb344b906886969fccf17d104d1fcf1dfeb6347712d83a0ebb2f7 -->
+<!-- source-sha256: 6e5e52a578d49b6810ea927486692bfa8e4f6ff4dc362ea7de8fa71b93f831da -->

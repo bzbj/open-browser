@@ -1,3 +1,4 @@
+import { operations, toolRequest, resolveTool } from './api-contract.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -11,6 +12,12 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { agentMethods, OpenBrowserClient, OpenBrowserError, recoveryHints } from './sdk.mjs';
+
+function decode(body) {
+  const {method,params}=JSON.parse(body);
+  assert.ok(agentMethods.includes(method));
+  return resolveTool(method,params);
+}
 
 const projectDir = fileURLToPath(new URL('./', import.meta.url));
 
@@ -47,7 +54,7 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
     assert.equal(req.headers.authorization, 'Bearer test-agent');
     let body = '';
     for await (const chunk of req) body += chunk;
-    const call = JSON.parse(body);
+    const call = decode(body);
     calls.push(call);
     if (call.method === 'waitForEvent') {
       eventWaits.set(call.params.pageId, res);
@@ -85,12 +92,31 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
     const pkg = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'));
     assert.equal(mcp.getServerVersion().version, pkg.version);
     const listing = await mcp.listTools();
-    assert.deepEqual(listing.tools.map(tool => tool.name), agentMethods);
+    assert.deepEqual(listing.tools.map(tool=>tool.name),['open','observe','act','workspace','page','files','activity']);
+    const {tools}=await import('./api-contract.mjs');
+    const exposed=[];
+    for(const tool of listing.tools) {
+      const names=tool.inputSchema.properties.method?.enum;
+      if(!names) {
+        exposed.push(tool.name);
+        assert.deepEqual(tool,tools.find(t=>t.name===tool.name));
+        continue;
+      }
+      for(const method of names) {
+        exposed.push(method);
+        const reply=await mcp.callTool({name:tool.name,arguments:{method,describe:true}});
+        assert.deepEqual(JSON.parse(reply.content[0].text),operations.find(t=>t.name===method));
+      }
+    }
+    assert.deepEqual(exposed.sort(),operations.map(op=>op.name).sort());
+    for(const args of [{method:'takeControl'},{method:'listDownloads'},{method:'closeWorkspace',params:[]},
+        {method:'getWorkspace',describe:'true'},{method:'getWorkspace',params:{profileId:'missing-task'}},{method:'closeWorkspace',extra:true}])
+      await assert.rejects(mcp.callTool({name:'workspace',arguments:args}));
     const observed = await mcp.callTool({ name: 'observe', arguments: handle });
     assert.deepEqual(JSON.parse(observed.content[0].text), sdkResult);
     assert.equal(calls.length, 3);
 
-    for (const name of ['setCredential', 'takeControl', 'returnToAgent', 'keepDownload']) {
+    for (const name of ['getWorkspace', 'createWorkspace', 'setCredential', 'takeControl', 'returnToAgent', 'keepDownload']) {
       assert.ok(!agentMethods.includes(name));
       await assert.rejects(sdk.call(name), { code: 'UNKNOWN_METHOD' });
       await assert.rejects(mcp.callTool({ name, arguments: {} }));
@@ -99,6 +125,13 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
     await assert.rejects(mcp.callTool({ name: 'observe', arguments: { workspaceId: 'missingPage' } }));
     assert.equal(calls.length, 3, 'forbidden clients and invalid tools must not reach the local API');
 
+    for(const [name,method,params] of [
+      ['workspace','getWorkspace',{}],['files','listDownloads',{workspaceId:handle.workspaceId}],
+      ['activity','listConsole',handle],['page','canvasSnapshot',handle]
+    ]) {
+      const grouped=await mcp.callTool({name,arguments:{method,params}});
+      assert.deepEqual(JSON.parse(grouped.content[0].text).echo,{method,params});
+    }
     const expanded = await mcp.callTool({name:'observe',arguments:{...handle,brief:true,expand:['geometry','screenshot']}});
     assert.deepEqual(JSON.parse(expanded.content[0].text),{text:'Report',screenshot:{frameId:'mock'}});
     assert.deepEqual(expanded.content[1],{type:'image',mimeType:'image/png',data:'YWJj'});
@@ -110,15 +143,16 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
       ['moveTabToWorkspace', {workspaceId:handle.workspaceId, tabId:'ordinary'}],
       ['observe', {...handle,brief:true,expand:['geometry','background']}],
       ['observe', {...handle,brief:true,area:'Billing'}],
-      ['observeAndAct', {...handle,brief:true,area:'Billing',operationId:'export-1',observeAfter:'delta',
+      ['act', {observeBefore:true,...handle,brief:true,area:'Billing',operationId:'export-1',observeAfter:'delta',
         actions:[{kind:'click',ref:'export'},{kind:'wait',download:{state:'kept',filename:'report.csv'}}]}],
       ['observe', filtered], ['observe', {...handle, cursor:'next'}],
       ['listDownloads', {workspaceId:handle.workspaceId}],
       ['cancelDownload', {workspaceId:handle.workspaceId, downloadId:'file'}],
     ]) {
-      const expected = await sdk.call(method, args);
-      assert.deepEqual(JSON.parse((await runCli(method, args, env)).output), expected);
-      const result = await mcp.callTool({name:method, arguments:args});
+      const wire = toolRequest(method, args);
+      const expected = await sdk.call(wire.method, wire.params);
+      assert.deepEqual(JSON.parse((await runCli(wire.method, wire.params, env)).output), expected);
+      const result = await mcp.callTool({name:wire.method, arguments:wire.params});
       assert.deepEqual(JSON.parse(result.content[0].text), expected);
     }
 
@@ -131,20 +165,20 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
       [{ name: '会话任务' }, { CODEX_SESSION_ID: 'session', OPEN_BROWSER_AGENT_NAME: '配置助手' }, '配置助手'],
       [{ name: '检查', allowedOrigins: origins, agentName: '子代理' }, { OPEN_BROWSER_AGENT_NAME: '配置助手' }, '子代理'],
     ]) {
-      const created = await runCli('createWorkspace', params, { ...cliEnv, ...settings });
+      const created = await runCli('workspace', {method:'createWorkspace',params}, { ...cliEnv, ...settings });
       assert.equal(created.status, 0, created.errors);
       assert.deepEqual(JSON.parse(created.output).echo.params, { ...params, agentName: expected });
     }
     const namedSdk = new OpenBrowserClient({ ...locations, agentName: 'SDK 调用方' });
-    await assert.rejects(namedSdk.createWorkspace(), { code: 'TASK_NAME_REQUIRED' });
-    assert.equal((await namedSdk.createWorkspace({name:'SDK 任务'})).echo.params.agentName, 'SDK 调用方');
-    assert.equal((await namedSdk.call('createWorkspace', { name: '测试任务', agentName: 'SDK 子代理' })).echo.params.agentName, 'SDK 子代理');
-    const inferred = await mcp.callTool({ name: 'createWorkspace', arguments: { name: 'MCP 任务' } });
+    await assert.rejects(namedSdk.workspace({method:'createWorkspace'}), { code: 'TASK_NAME_REQUIRED' });
+    assert.equal((await namedSdk.workspace({method:'createWorkspace', params:{name:'SDK 任务'}})).echo.params.agentName, 'SDK 调用方');
+    assert.equal((await namedSdk.workspace({method:'createWorkspace', params:{ name: '测试任务', agentName: 'SDK 子代理' }})).echo.params.agentName, 'SDK 子代理');
+    const inferred = await mcp.callTool({name:'workspace', arguments:{method:'createWorkspace',params:{ name: 'MCP 任务' }}});
     assert.equal(JSON.parse(inferred.content[0].text).echo.params.agentName, '核验助手');
     const options = { agentName: 'MCP 子代理', name: '测试', allowedOrigins: origins };
-    const selected = await mcp.callTool({ name: 'createWorkspace', arguments: options });
+    const selected = await mcp.callTool({name:'workspace', arguments:{method:'createWorkspace',params:options}});
     assert.deepEqual(JSON.parse(selected.content[0].text).echo.params, options);
-    await assert.rejects(mcp.callTool({ name: 'createWorkspace', arguments: { agentName: 34 } }), error =>
+    await assert.rejects(mcp.callTool({name:'workspace', arguments:{method:'createWorkspace',params:{ agentName: 34 }}}), error =>
       error.data?.details?.path === '$.name' && error.data.details.example.name === 'example');
 
     const fallbackMcp = new Client({ name: 'integration-client', version: '1.0.0' });
@@ -152,7 +186,7 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
       await fallbackMcp.connect(new StdioClientTransport({
         command: process.execPath, args: [path.join(projectDir, 'mcp.mjs')], env: mcpEnv,
       }));
-      const result = await fallbackMcp.callTool({ name: 'createWorkspace', arguments: { name: '回退任务' } });
+      const result = await fallbackMcp.callTool({name:'workspace', arguments:{method:'createWorkspace',params:{ name: '回退任务' }}});
       assert.equal(JSON.parse(result.content[0].text).echo.params.agentName, 'integration-client');
     } finally { await fallbackMcp.close(); }
 
@@ -162,17 +196,17 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
     };
     const submitted = await mcp.callTool({ name: 'act', arguments: params });
     assert.deepEqual(JSON.parse(submitted.content[0].text).echo, { method: 'act', params });
-    const failed = await mcp.callTool({ name: 'getOperation', arguments: { workspaceId: 'workspace', operationId: 'missing' } });
+    const failed = await mcp.callTool({name:'activity', arguments:{method:'getOperation',params:{ workspaceId: 'workspace', operationId: 'missing' }}});
     assert.equal(failed.isError, true);
     assert.equal(JSON.parse(failed.content[0].text).code, 'NOT_FOUND');
     assert.equal(JSON.parse(failed.content[0].text).details.path, '$.operationId');
-    const cliFailure = await runCli('getOperation', { workspaceId: 'workspace', operationId: 'missing' }, env);
+    const cliFailure = await runCli('activity', {method:'getOperation',params:{ workspaceId: 'workspace', operationId: 'missing' }}, env);
     assert.equal(cliFailure.status, 1);
     assert.equal(JSON.parse(cliFailure.errors).error.code, 'NOT_FOUND');
     assert.equal(JSON.parse(cliFailure.errors).error.details.path, '$.operationId');
     const pages = Array.from({length:8}, (_, index) => 'page-' + index);
-    const notifications = await Promise.all(pages.map(pageId => mcp.callTool({name:'waitForEvent',
-      arguments:{workspaceId:'work', pageId, kind:'dialog', after:0}}, undefined, {timeout:3000})));
+    const notifications = await Promise.all(pages.map(pageId => mcp.callTool({name:'activity',
+      arguments:{method:'waitForEvent',params:{workspaceId:'work', pageId, kind:'dialog', after:0}}}, undefined, {timeout:3000})));
     assert.deepEqual(notifications.map(result => JSON.parse(result.content[0].text).pageId), pages);
   } finally {
     await mcp.close();
@@ -184,56 +218,30 @@ test('SDK, CLI and stdio MCP share the authenticated API and isolate host contro
   }
 });
 
-test('capability discovery falls back on a legacy server and leaves unavailable service errors visible',async()=>{
-  const sdk=new OpenBrowserClient();
-  for(const code of ['unknown_method','forbidden']) {
-    sdk.call=async()=>{throw Object.assign(new Error(code),{code});};
-    assert.deepEqual(await sdk.capabilities(),{version:0,visual:{enabled:false,actions:[]}});
+test('SDK methods match the wire contract and discovery does not need a service', async () => {
+  const sdk = new OpenBrowserClient({socketPath:'unused',tokenPath:'unused'});
+  assert.deepEqual(Object.getOwnPropertyNames(OpenBrowserClient.prototype).sort(),
+    ['constructor','call','close',...agentMethods].sort());
+  for (const operation of operations) {
+    const {method,params} = toolRequest(operation.name);
+    assert.deepEqual(resolveTool(method, params), {method:operation.name, params:{}});
+    if (method === operation.name) continue;
+    assert.deepEqual(await sdk[method]({...params,describe:true}),operation);
+    await assert.rejects(sdk.call(operation.name), {code:'UNKNOWN_METHOD'});
   }
-  sdk.call=async()=>{throw Object.assign(new Error('offline'),{code:'SERVICE_UNAVAILABLE'});};
-  await assert.rejects(sdk.capabilities(),{code:'SERVICE_UNAVAILABLE'});
+  await assert.rejects(sdk.workspace({method:'getOperation'}),{code:'INVALID_PARAMS'});
+  await assert.rejects(sdk.activity({method:'capabilities'}),{code:'SERVICE_UNAVAILABLE'});
+  sdk.close();
 });
 
-test('SDK convenience helpers keep fresh observation metadata and idempotent finish IDs', async () => {
-  const api = new OpenBrowserClient({ socketPath: 'unused', tokenPath: 'unused' });
-  const page = { workspaceId: 'workspace', pageId: 'page' };
-  api.open = async options => ({ ...page, url: options.url });
-  api.observe = async handle => ({ ...handle, documentId: 'doc-2', controlGeneration: 'generation-2', text: 'Ready' });
-  let submitted;
-  api.act = async (handle, request) => { submitted = { handle, request }; return { operationId: request.operationId, state: 'completed' }; };
-  api.observeAndAct = async (handle, request) => {
-    const observation = await api.observe(handle);
-    const receipt = await api.act({ ...handle, documentId: observation.documentId,
-      controlGeneration: observation.controlGeneration }, {
-        ...request,
-        operationId: request.operationId ?? '00000000-0000-4000-8000-000000000000',
-      });
-    return { observation, receipt };
-  };
-  const opened = await api.openAndObserve({ url: 'https://example.org' });
-  assert.equal(opened.observation.documentId, 'doc-2');
-  const acted = await api.actAfterObserve(page, { actions: [{ kind: 'click', ref: 'button-1' }] });
-  assert.equal(submitted.handle.documentId, 'doc-2');
-  assert.equal(submitted.handle.controlGeneration, 'generation-2');
-  assert.match(submitted.request.operationId, /^[0-9a-f-]{36}$/);
-  assert.equal(acted.receipt.state, 'completed');
-  let finishArgs;
-  api.finishWorkspace = async (...args) => { finishArgs = args; return { state: 'completed' }; };
-  await api.finish('workspace', ['page']);
-  assert.deepEqual(finishArgs.slice(0, 2), ['workspace', ['page']]);
-  assert.match(finishArgs[2], /^[0-9a-f-]{36}$/);
-  const error = new OpenBrowserError('stale_ref', 'stale');
-  assert.equal(error.nextAction, recoveryHints.stale_ref);
-});
-
-test('observeAndAct submits one bounded request and getOperation can wait for its receipt', async () => {
+test('act with observeBefore submits one bounded request and getOperation can wait for its receipt', async () => {
   const calls = [];
   const server = createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
-    const request = JSON.parse(body);
+    const request = decode(body);
     calls.push(request);
-    const result = request.method === 'observeAndAct'
+    const result = request.method === 'act'
       ? { observation: { documentId: 'doc', controlGeneration: 'gen', elements: [] },
           receipt: { operationId: request.params.operationId, state: 'completed', completedSteps: 1 } }
       : { operationId: request.params.operationId, state: 'completed', completedSteps: 1 };
@@ -252,14 +260,12 @@ test('observeAndAct submits one bounded request and getOperation can wait for it
     await once(server, 'listening');
     const sdk = new OpenBrowserClient(locations);
     const page = {workspaceId:'workspace',pageId:'page'};
-    const result = await sdk.observeAndAct(page, {
-      operationId:'one-request', waitMs:3000, observeAfter:'delta',
-      actions:[{kind:'click',ref:'button'}],
-    });
+    const result = await sdk.act({observeBefore:true, ...page, operationId:'one-request', waitMs:3000, observeAfter:'delta',
+      actions:[{kind:'click',ref:'button'}]});
     assert.equal(result.receipt.state, 'completed');
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].method, 'observeAndAct');
-    const receipt = await sdk.getOperation('workspace','one-request',{waitMs:3000});
+    assert.equal(calls[0].method, 'act');
+    const receipt = await sdk.activity({method:'getOperation', params:{workspaceId:'workspace', operationId:'one-request', waitMs:3000}});
     assert.equal(receipt.state, 'completed');
     assert.equal(calls.length, 2);
     assert.equal(calls[1].params.waitMs, 3000);
@@ -283,7 +289,7 @@ test('SDK queries and cancellations reach the service while four receipt waits a
   const server = createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
-    const {method, params} = JSON.parse(body);
+    const {method, params} = decode(body);
     if (method === 'getOperation' && params.waitMs) {
       held.set(params.operationId, res);
       server.emit('held', params.operationId);
@@ -304,16 +310,17 @@ test('SDK queries and cancellations reach the service while four receipt waits a
     const polls = [];
     for (let i = 0; i < 4; i++) {
       const active = once(server, 'held', {signal});
-      polls.push(api.getOperation('w', String(i), {waitMs:10000}));
+      polls.push(api.activity({method:'getOperation', params:{workspaceId:'w', operationId:String(i), waitMs:10000}}));
       await active;
     }
     const drained = Promise.allSettled(polls);
-    for (const method of ['listWorkspaces', 'cancelOperation', 'getOperation']) {
-      const params = method === 'listWorkspaces' ? {} : {workspaceId:'w', operationId:'0'};
-      assert.deepEqual(await api.call(method, params, {signal}), {method, waiting:4});
+    for (const method of ['getWorkspace', 'cancelOperation', 'getOperation']) {
+      const params = method === 'getWorkspace' ? {} : {workspaceId:'w', operationId:'0'};
+      const wire = toolRequest(method,params);
+      assert.deepEqual(await api.call(wire.method, wire.params, {signal}), {method, waiting:4});
     }
 
-    const excess = api.getOperation('w', 'queued', {waitMs:10000});
+    const excess = api.activity({method:'getOperation', params:{workspaceId:'w', operationId:'queued', waitMs:10000}});
     const rejected = assert.rejects(excess, {code:'RESPONSE_LOST'});
     api.close();
     await rejected;
@@ -322,15 +329,15 @@ test('SDK queries and cancellations reach the service while four receipt waits a
 
     // A caller-supplied pool serves both kinds of requests and controls its own concurrency.
     const active = once(server, 'held', {signal});
-    const poll = custom.getOperation('w', 'custom', {waitMs:10000});
+    const poll = custom.activity({method:'getOperation', params:{workspaceId:'w', operationId:'custom', waitMs:10000}});
     const pollClosed = assert.rejects(poll, {code:'RESPONSE_LOST'});
     await active;
-    const read = custom.listWorkspaces();
+    const read = custom.workspace({method:'getWorkspace'});
     const readClosed = assert.rejects(read, {code:'RESPONSE_LOST'});
     while (!Object.keys(injected.requests).length) await setImmediate(undefined, {signal});
     custom.close();
     await Promise.all([pollClosed, readClosed]);
-    assert.equal((await custom.listWorkspaces()).method, 'listWorkspaces');
+    assert.equal((await custom.workspace({method:'getWorkspace'})).method, 'getWorkspace');
   } finally {
     api.close();
     custom.close();
@@ -338,4 +345,32 @@ test('SDK queries and cancellations reach the service while four receipt waits a
     await new Promise(resolve => server.close(resolve));
     await rm(dir, {recursive:true, force:true});
   }
+});
+
+test('32 operations use exclusive open, action, event and workspace forms', async () => {
+  const {checkAgentRequest}=await import('./contract-validation.mjs');
+  assert.equal(operations.length,32);
+  for (const method of ['openPage','listWorkspaces','runWorkflow','observeAndAct','eventCursor','diagnoseOperation']) {
+    assert.throws(()=>toolRequest(method),{code:'UNKNOWN_METHOD'});
+    assert.throws(()=>checkAgentRequest(method,{}),{code:'unknown_method'});
+  }
+  const ws={workspaceId:'w'}, url='https://example.org';
+  const task={...ws,pageId:'p',operationId:'op'};
+  const ids={documentId:'doc',controlGeneration:'g'};
+  const actions=[{kind:'click',ref:'button'}];
+  const step={kind:'click',target:{role:'button',name:'Save'}};
+  const workflow={version:1,origin:url,steps:[step]};
+  const invalid=(method,params)=>assert.throws(()=>checkAgentRequest(method,params),{code:'invalid_params'});
+  for (const input of [{name:'new',url},{...ws,url}]) checkAgentRequest('open',input);
+  for (const input of [{url},{...ws,name:'new',url},{...ws,url,allowedOrigins:[url]}]) invalid('open',input);
+  checkAgentRequest('getWorkspace',{});
+  checkAgentRequest('getWorkspace',{...ws,profileId:'default'});
+  invalid('getWorkspace',{profileId:'default'});
+  checkAgentRequest('listEvents',{...ws,cursorOnly:true});
+  invalid('listEvents',{...ws,cursorOnly:true,after:1});
+  for(const variant of [{...ids,actions},{...ids,workflow},{actions,observeBefore:true,brief:true,waitMs:100}])
+    checkAgentRequest('act',{...task,...variant});
+  for(const variant of [{actions},{...ids,actions,observeBefore:true},{...ids,actions,workflow},
+      {actions,observeBefore:true,bindings:{}},{...ids,workflow:{...workflow,steps:[{...step,key:'Enter'}]}},
+      {...ids,actions:[{kind:'wait',text:'Saved',url}]}]) invalid('act',{...task,...variant});
 });

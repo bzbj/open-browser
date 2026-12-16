@@ -8,7 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { agentMethods } from './api-contract.mjs';
+import { agentMethods, resolveTool, toolRequest } from './api-contract.mjs';
 
 test('MCP HTTP authenticates, isolates sessions, and serves queries and cancellations during waits', async () => {
   const state = await mkdtemp(path.join(tmpdir(), 'open-browser-mcp-http-'));
@@ -27,7 +27,8 @@ test('MCP HTTP authenticates, isolates sessions, and serves queries and cancella
   const backend = createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
-    const {method, params} = JSON.parse(body);
+    const wire = JSON.parse(body);
+    const {method,params} = resolveTool(wire.method,wire.params);
     if (method === 'getOperation') {
       pending.push(res);
       backend.emit('holding', params.operationId);
@@ -61,21 +62,23 @@ test('MCP HTTP authenticates, isolates sessions, and serves queries and cancella
     try {
       await client.connect(transport);
       const listing = await client.listTools();
-      assert.deepEqual(listing.tools.map(tool => tool.name), agentMethods);
+      assert.equal(listing.tools.length,7);
+      assert.deepEqual(listing.tools.map(t=>t.name).sort(),[...agentMethods].sort());
       const pkg = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'));
       assert.equal(client.getServerVersion().version, pkg.version);
       const call = async (name, args = {}, caller = client) => {
+        if (!agentMethods.includes(name)) ({method:name,params:args}=toolRequest(name,args));
         const result = await caller.callTool({name, arguments:args}, undefined, {timeout:3000});
         assert.ok(!result.isError, result.content[0].text);
         return JSON.parse(result.content[0].text);
       };
-      const first = await call('createWorkspace', {name:'First'});
+      const first = await call('workspace',{method:'createWorkspace',params:{name:'First'}});
       assert.equal(first.agentName, 'open-browser-http-test');
       await writeFile(tokenPath, 'rotated\n');
       const next = await call('capabilities');
       assert.equal(next.probeBrowser, undefined);
       assert.equal((await call('capabilities', {probeBrowser:true})).probeBrowser, true);
-      assert.equal((await call('capabilities', {probeBrowser:false})).probeBrowser, undefined);
+      assert.equal((await call('capabilities', {probeBrowser:false})).probeBrowser, false);
       assert.equal(next.socket, first.socket);
       assert.equal(next.token, 'Bearer rotated');
 
@@ -99,7 +102,7 @@ test('MCP HTTP authenticates, isolates sessions, and serves queries and cancella
       const completed = Promise.allSettled(held);
       try {
         await Promise.race([waiting, completed.then(() => { throw new Error('Long polls ended before the control calls'); })]);
-        assert.equal((await call('listWorkspaces')).waiting, 4);
+        assert.equal((await call('getWorkspace')).waiting, 4);
         assert.equal((await call('cancelOperation', {workspaceId:'work', operationId:'op-0'})).waiting, 4);
       } finally {
         for (const response of pending.splice(0)) response.end(JSON.stringify({result:{}}));

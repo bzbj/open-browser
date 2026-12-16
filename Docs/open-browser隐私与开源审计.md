@@ -27,7 +27,7 @@ Chromium 自身可能在启动阶段访问其内置服务（例如 `clients2.goo
 ## 复核命令
 
 ```sh
-node cli.mjs capabilities
+echo '{"method":"capabilities"}' | node cli.mjs activity
 node benchmarks/privacy-audit.mjs
 node --test privacy-config.test.mjs observation-boundaries.test.mjs
 ```

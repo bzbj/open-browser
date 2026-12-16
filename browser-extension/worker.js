@@ -207,8 +207,8 @@ globalThis.openBrowserShow = async function () {
   return (await chrome.windows.create({ focused: true })).id;
 };
 
-const newtabMethods = new Set(['listWorkspaces', 'listAgentHistory', 'listEvents', 'setInterfaceLanguage']);
-const methods = new Set(['offerCurrentTab','listUploads','grantUpload','revokeUpload','respondDialog','listDownloads','cancelDownload','keepDownload','visualStatus','listOperations','listEvents','exportWorkspaceHistory', 'listWorkspaces', 'getWorkspace', 'takeControl', 'returnToAgent', 'grantOrigin', 'resolveCredential', 'finishWorkspace']);
+const newtabMethods = new Set(['getWorkspace', 'listAgentHistory', 'listEvents', 'setInterfaceLanguage']);
+const methods = new Set(['offerCurrentTab','listUploads','grantUpload','revokeUpload','respondDialog','listDownloads','cancelDownload','keepDownload','visualStatus','listOperations','listEvents','exportWorkspaceHistory', 'getWorkspace', 'takeControl', 'returnToAgent', 'grantOrigin', 'resolveCredential', 'finishWorkspace']);
 const pending = new Map();
 const queued = [];
 let waiting;
@@ -236,7 +236,9 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id || (!popup && !newtab) ||
       (popup && sender.frameId !== undefined && sender.frameId !== 0)) return false;
   const allowed = newtab ? newtabMethods : methods;
-  if (!allowed.has(message?.method) || !message.params || typeof message.params !== 'object' || Array.isArray(message.params)) {
+  if (!allowed.has(message?.method) ||
+      (newtab && message.method === 'getWorkspace' && message.params?.workspaceId !== undefined) ||
+      !message.params || typeof message.params !== 'object' || Array.isArray(message.params)) {
     respond({ error: 'invalid_request' });
     return false;
   }

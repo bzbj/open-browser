@@ -59,7 +59,7 @@ test('Chromium new-tab cockpit shows running agents and history only', async () 
     host.start(async (method, params) => {
       if (method === 'listAgentHistory') return [{ workspaceId: 'history', agentName: '历史 Agent', name: '已完成任务', state: 'completed', createdAt: Date.now(), recentOperation: { kind: 'act', state: 'completed', completedSteps: 2 } }];
       if (method === 'listEvents') return { events: [{ kind: 'operation', state: 'completed', operationId: 'history-op', completedSteps: 2 }], nextCursor: 1 };
-    if (method === 'listWorkspaces' && showUnnamed) return [{ workspaceId: 'unnamed', agentName: 'Agent', name: '', mode: 'agent', pages: [], activity: {} }];
+    if (method === 'getWorkspace' && showUnnamed) return [{ workspaceId: 'unnamed', agentName: 'Agent', name: '', mode: 'agent', pages: [], activity: {} }];
       return call(method, params);
     });
     const home = context.pages()[0];

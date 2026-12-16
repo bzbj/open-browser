@@ -2,7 +2,7 @@ import { interfaceLanguage, locale, setInterfaceLanguage } from '../i18n.mjs';
 import { readFile } from 'node:fs/promises';
 import { startDemo, randomToken, reply, json, readBody, serve } from './demo-site.mjs';
 
-const methods = new Set(['createWorkspace', 'listWorkspaces', 'getWorkspace', 'openPage', 'observe', 'previewPage', 'showPage', 'act', 'getOperation', 'cancelOperation', 'closeWorkspace', 'setCredential', 'resolveCredential', 'takeControl', 'returnToAgent']);
+const methods = new Set(['createWorkspace', 'getWorkspace', 'open', 'observe', 'previewPage', 'showPage', 'act', 'getOperation', 'cancelOperation', 'closeWorkspace', 'setCredential', 'resolveCredential', 'takeControl', 'returnToAgent']);
 export async function startStudio({ call }) {
   const resources = {};
   for (const [route, name, type] of [

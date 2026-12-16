@@ -11,9 +11,9 @@ If an existing task only needs a public page for reading and the user already pr
 | `page_not_found`, `origin_denied` | Check page identity and the allowed origin first. In a regular task, use `grantOrigin` for a recorded block within scope. Do not guess which private tab belongs to this task. |
 | `stale_document`, `stale_control`, `stale_ref` | Observe the original page again and use the current target. |
 | `outcome_unknown`, timeout | Keep the operation ID. Check its receipt and the site’s result before deciding to retry. |
-| `RESPONSE_LOST` | The service may already have processed the request. After creating a workspace, verify its name and page with `listWorkspaces`. Query `getOperation` when you have an operation ID. |
+| `RESPONSE_LOST` | The service may already have processed the request. After creating a workspace, verify its name and page with `getWorkspace`. Query `getOperation` when you have an operation ID. |
 | `target_obscured` | Inspect `obstruction` in the receipt and the foreground dialog in the latest observation before clearing the obstruction. |
-| `human_verification_required` | Stop retries. If `open` or `openPage` returned no new handle, find the original search task with `listWorkspaces` and check `activity.needsHumanVerification`. Use `handOff` on that task. Wait with `reattachPage` and `waitMs:30000` on the original handle. Check the result after automatic or manual return. |
+| `human_verification_required` | Stop retries. If `open` returned no new handle, find the original search task with `getWorkspace` and check `activity.needsHumanVerification`. Use `handOff` on that task. Wait with `reattachPage` and `waitMs:30000` on the original handle. Check the result after automatic or manual return. |
 
 Closing the host ends the current Chromium context. A restored tab has a new document and needs fresh control refs and visual frames. For manual authorization, the user can click **Generate backup authorization code**. Redeem it once with `adoptCurrentTab` within two minutes.
 

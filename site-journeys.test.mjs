@@ -39,7 +39,7 @@ test('local SSO redirects, conditional OTP and SPA result confirmation', async t
   });
   const call = (method,args) => service.call(method,args,'local');
   const {workspaceId} = await call('createWorkspace',{name:'测试任务',allowedOrigins:[site,idp]});
-  const page = await call('openPage',{workspaceId,url:site + '/start'});
+  const page = await call('open',{workspaceId,url:site + '/start'});
   const snapshot = await call('observe',page);
   async function submit(s,actions) {
     const operationId = randomUUID();

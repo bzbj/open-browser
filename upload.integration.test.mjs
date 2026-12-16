@@ -76,7 +76,7 @@ test('file grants reuse exact bytes within their workspace and origin', async ()
       await service.hostCall('revokeUpload',{...a.page,fileId:expired.fileId});
       await assert.rejects(use(a,oa,expired.fileId),/file_grant_invalid/);
       const moved=await grant(a.page,oa,[2]);
-      const other=await cli('openPage',{workspaceId:a.page.workspaceId,url:origin+'/C'});
+      const other=await cli('open',{workspaceId:a.page.workspaceId,url:origin+'/C'});
       const oc=await cli('observe',other);
       let op=await cli('act',{...other,operationId:crypto.randomUUID(),documentId:oc.documentId,controlGeneration:oc.controlGeneration,
         actions:[{kind:'upload',ref:oc.elements.find(e=>e.name==='Attach').ref,fileId:moved.fileId}]});

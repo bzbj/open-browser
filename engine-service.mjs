@@ -12,7 +12,7 @@ import { createNativeCdpAdapter, installNativeNetworkPolicy } from './native-cdp
 import { profileId as serviceProfileId } from './paths.mjs';
 import { WorkspaceDownloads } from './downloads.mjs';
 import { WorkspaceScheduler } from './scheduler.mjs';
-import { readDocumentSummary } from './page-observation.mjs';
+import { comparisonText, readDocumentSummary } from './page-observation.mjs';
 import { blockedRequests, recordBlocked, rememberBlock } from './network-policy.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -105,7 +105,7 @@ export function documentStatus(tab) {
 
 const statusQueries = new Set(['getWorkspace', 'visualStatus', 'listDownloads', 'listOutputs', 'readOutput',
   'listConsole',
-  'listUploads', 'getOperation', 'diagnoseOperation', 'listOperations', 'listEvents', 'eventCursor',
+  'listUploads', 'getOperation', 'listOperations', 'listEvents',
   'waitForEvent', 'getRecoverySummary', 'exportWorkspaceHistory']);
 
 const observationScopeKeys = Object.freeze(['brief', 'area', 'name', 'region', 'locator', 'limit', 'frameControls', 'includeFrames', 'cursor']);
@@ -199,7 +199,16 @@ export class BrowserService {
   }
 
   call(method, params = {}, clientId, actorId = clientId) {
-    return this.actors.run(actorId, () => this.execute(method, params, clientId));
+    const result = this.actors.run(actorId, () => this.execute(method, params, clientId));
+    if (method !== 'act' && method !== 'getOperation' && method !== 'cancelOperation' &&
+        method !== 'finishWorkspace' && method !== 'hostFinishWorkspace') return result;
+    // Enrich client views only. Replay, polling and restart must agree without
+    // changing persisted receipts or the idempotency digest.
+    return result.then(value => {
+      const receipt = value.receipt ?? value;
+      const detail = this.store.receiptDetails(clientId, params, receipt);
+      return value.receipt ? {...value,receipt:detail} : detail;
+    });
   }
 
   async connectionStatus() {
@@ -221,19 +230,15 @@ export class BrowserService {
     if (!params || typeof params !== 'object' || Array.isArray(params)) fail('invalid_params');
     if (method === 'capabilities') return {
       ...(params.probeBrowser===true && {connection:await this.connectionStatus()}),
-      version:1,contractVersion:2,packageVersion,runtime:'native-cdp',packaged:packagedRuntime,buildProfile,methods:agentMethods,capabilities:capabilityProfiles,limits,privacy:privacyCapabilities(),visual:{enabled:this.visual.enabled,actions:this.visual.enabled ? visualActions : []}};
-    if(method==='runWorkflow') {
-      params=workflowRequest(params);
-      method='act';
-    }
+      version:1,contractVersion:3,packageVersion,runtime:'native-cdp',packaged:packagedRuntime,buildProfile,methods:agentMethods,capabilities:capabilityProfiles,limits,privacy:privacyCapabilities(),visual:{enabled:this.visual.enabled,actions:this.visual.enabled ? visualActions : []}};
+    if (method === 'act' && params.workflow !== undefined) params = workflowRequest(params);
     if (method === 'createWorkspace') return this.create(params, clientId);
-    if (method === 'open') return this.openWorkspace(params, clientId);
+    if (method === 'open' && params.workspaceId === undefined) return this.openWorkspace(params, clientId);
     if (method === 'listOrdinaryTabs') return listOrdinaryTabs(this);
-    if (method === 'listWorkspaces')
+    if (method === 'getWorkspace' && params.workspaceId === undefined)
       return [...this.workspaces.values()].filter(ws => ws.owner === clientId).map(ws => workspaceView(ws));
-    if (method === 'eventCursor') return this.store.cursor(clientId,params.workspaceId);
     if (method === 'waitForEvent') return this.store.waitForEvent(clientId,params);
-    if (method === 'listEvents') return this.store.events(clientId, params.workspaceId, params.after, params.limit);
+    if (method === 'listEvents') return this.store.events(clientId, params.workspaceId, params.after, params.limit, params.cursorOnly);
     if (method === 'exportWorkspaceHistory') {
       const result = this.store.exportHistory(clientId, params.workspaceId, params);
       return {schemaVersion: 1, workspaceId: params.workspaceId,
@@ -270,7 +275,6 @@ export class BrowserService {
         nextCursor, nextObjectCursor
       };
     }
-    if (method === 'diagnoseOperation') return this.store.diagnose(clientId, params.workspaceId, params.operationId);
     if (method === 'listOperations')
       return this.store.list(clientId, params.workspaceId, params.after, params.limit);
     if (method === 'getWorkspace' && params.profileId !== undefined && params.profileId !== serviceProfileId)
@@ -424,12 +428,11 @@ export class BrowserService {
         if (pageControl(ws, this.tab(ws, params.pageId)).mode !== 'human') fail('not_in_human_control');
         await this.tab(ws, params.pageId).page.bringToFront();
         return { workspaceId: ws.id, pageId: params.pageId };
-      case 'openPage': return this.enqueue(ws, job => {
+      case 'open': return this.enqueue(ws, job => {
         this.checkSearchRetry(clientId, params.url);
         return this.open(ws, params.url, job);
-      }, { kind: 'openPage' });
-      case 'observeAndAct': return this.observeAndAct(ws, params);
-      case 'act': return this.act(ws, params);
+      }, { kind: 'open' });
+      case 'act': return params.observeBefore ? this.actWithObservation(ws, params) : this.act(ws, params);
       case 'setCredential': return this.setCredential(ws, params);
       case 'resolveCredential': {
         const request = ws.credentialRequests.get(params.pageId);
@@ -593,7 +596,7 @@ export class BrowserService {
     const ws = this.workspaces.get(created.workspaceId);
     if (!ws) fail('workspace_unavailable');
     try {
-      return await this.enqueue(ws, job => this.open(ws, url, job), {kind:'openPage'});
+      return await this.enqueue(ws, job => this.open(ws, url, job), {kind:'open'});
     } catch (error) {
       // A takeover can happen while the first page is being opened. The
       // workspace and any opened tab then belong to the person taking control.
@@ -763,6 +766,7 @@ export class BrowserService {
       } catch { /* A closing page cannot change the workspace state. */ }
     };
     const closed = () => {
+      if (tab.consoleClosing) return;
       // Mark the tab before asynchronous cleanup starts. A console attach can
       // be in flight while a target is closing. Its completion must not leave
       // a listener attached to the adapter connection after unregister.
@@ -787,13 +791,7 @@ export class BrowserService {
       ws.credentialRequests.delete(tab.id);
       this.notify(ws);
     };
-    const downloaded = artifact => {
-      const resourceId=ws.downloads.receive(tab.id,artifact);
-      if (!resourceId) return;
-      const op=[...ws.jobs].find(job=>job.pageId===tab.id && job.dispatched);
-      op?.pendingDownloads?.add(resourceId);
-      this.store.event(ws.owner,ws.id,'download','receiving',op?.receipt.operationId,null,{pageId:tab.id,resourceId});
-    };
+    const downloaded = artifact => this.recordDownload(ws,tab,ws.downloads.receive(tab.id,artifact));
     if (!page.nativePage) page.on('download', downloaded);
     page.on('framenavigated', navigated);
     page.on('framedetached', navigated);
@@ -807,8 +805,6 @@ export class BrowserService {
       page.off('domcontentloaded', loaded);
       page.off('response', response);
       page.off('close', closed);
-      void tab.nativeDownloadTracker?.close().catch(() => {});
-      tab.nativeDownloadTracker = undefined;
       closed();
     };
     return tab;
@@ -919,7 +915,7 @@ export class BrowserService {
     this.notify(ws);
     const signal = control.signal;
     // A tab handoff drains only its lane. Closing the task still drains ws.tail.
-    const lane = job?.pageId || (job?.kind === 'openPage' ? Symbol() : 'workspace');
+    const lane = job?.pageId || (job?.kind === 'open' ? Symbol() : 'workspace');
     const previous = ws.lanes.get(lane) || Promise.resolve();
     const result = previous.then(() => this.slots.run(ws.id, async () => {
       if (job?.receipt.state === 'cancelled') return;
@@ -933,7 +929,7 @@ export class BrowserService {
       this.notify(ws);
       const value = await work(job);
       if (job?.deadline !== undefined && Date.now() >= job.deadline) fail('run_timeout');
-      this.requireControl(ws, generation, tab, job?.kind === 'openPage' ? value?.pageId : undefined);
+      this.requireControl(ws, generation, tab, job?.kind === 'open' ? value?.pageId : undefined);
       if (job?.receipt.state === 'running') {
         job.receipt.state = 'completed';
         job.receipt.phase = 'completed';
@@ -1181,9 +1177,7 @@ export class BrowserService {
     tab.nativeDownloadTracker.on('begin', item => {
       const resourceId = ws.downloads.receiveNative(tab.id, item);
       if (!resourceId) return;
-      const op = [...ws.jobs].find(job => job.pageId === tab.id && job.dispatched);
-      op?.pendingDownloads?.add(resourceId);
-      this.store.event(ws.owner, ws.id, 'download', 'receiving', op?.receipt.operationId, null, {pageId:tab.id, resourceId});
+      this.recordDownload(ws,tab,resourceId);
       const readCurrent = () => {
         const tracker = tab.nativeDownloadTracker;
         if (!tracker || tracker.closed) return { state: 'canceled' };
@@ -1269,6 +1263,15 @@ export class BrowserService {
         ws.pages.get(tab.id)!==tab) fail('stale_observation');
     this.store.event(ws.owner,ws.id,'visual_capture','completed',null,null,frame);
     return {...view,screenshot:frame};
+  }
+
+  recordDownload(ws,tab,resourceId) {
+    if (!resourceId) return;
+    // Waiting for a delayed download outlives the input dispatch flag.
+    const op=[...ws.jobs].find(job=>job.pageId===tab.id &&
+      (job.dispatched || (job.pendingDownloads && job.receipt.state==='running' && job.receipt.completedSteps>0)));
+    op?.pendingDownloads?.add(resourceId);
+    this.store.event(ws.owner,ws.id,'download','receiving',op?.receipt.operationId,null,{pageId:tab.id,resourceId});
   }
 
   observationRequest(tab,ws,params,readOnly) {
@@ -1365,6 +1368,11 @@ export class BrowserService {
         expand:[...summary.overview.expand.filter(key=>!readOnly || key!=='options'),...(this.canvasAccess(ws,tab).visual?['screenshot']:[])]}}),
       text:observationText(ws,summary.text,summary.textWindowInfo), elements};
     if (!readOnly) {
+      if(summary.comparison) {
+        const {padded,more}=summary.comparison;
+        const slice=padded.slice(0,8000);
+        view[comparisonText]={text:observationText(ws,slice,{padded,skip:0,length:slice.length}),more};
+      }
       tab.nativeElements = new Map(elements.map(element=>[element.ref,element]));
       tab.nativeRefActors = new Map(elements.map(element=>[element.ref,actor]));
       // observeFrames publishes fresh per-frame maps, including the execution
@@ -1390,11 +1398,11 @@ export class BrowserService {
       ...(documentStatus(tab) && {document:documentStatus(tab)}), blockedRequests:blockedRequests(tab.page)};
   }
 
-  async observeAndAct(ws, params) {
+  async actWithObservation(ws, params) {
     const tab = this.tab(ws, params.pageId);
     const { workspaceId, pageId, operationId, actions, timeoutMs, observeAfter, waitMs,
-      documentId, controlGeneration, ...observeParams } = params;
-    if (workspaceId !== ws.id || documentId !== undefined || controlGeneration !== undefined)
+      documentId, controlGeneration, observeBefore, ...observeParams } = params;
+    if (observeBefore !== true || workspaceId !== ws.id || documentId !== undefined || controlGeneration !== undefined)
       fail('invalid_params');
     const observation = await this.enqueue(ws, () => this.observe(ws, tab, observeParams),
       { kind: 'observe', pageId: tab.id });
@@ -1408,6 +1416,7 @@ export class BrowserService {
   actionDigest(params) {
     const {pageId,documentId,controlGeneration,actions,observeAfter,timeoutMs}=params;
     if(params[workflowOrigin]) return createHash('sha256').update(JSON.stringify(
+      // Keep the persisted workflow digest stable across upgrades.
       ['runWorkflow',pageId,documentId,controlGeneration,params[workflowOrigin],actions,timeoutMs])).digest('hex');
     const digest = ['act',pageId,documentId,controlGeneration,actions,observeAfter,timeoutMs];
     if (params.observationOptions !== undefined) digest.push(params.observationOptions);

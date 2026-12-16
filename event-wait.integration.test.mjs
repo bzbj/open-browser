@@ -18,7 +18,7 @@ test('page event cursors cover immediate and delayed events across CLI processes
       const url='http://127.0.0.1:'+site.address().port;
       const [a,b]=await Promise.all([open(url),open(url)]);
       async function run(target,button){
-        const {nextCursor:after}=await cli('eventCursor',target.page);
+        const {nextCursor:after}=await cli('listEvents',{...target.page,cursorOnly:true});
         const view=await target.observe(), operationId=crypto.randomUUID();
         const params={...target.page,after,kind:'popup',operationId,timeoutMs:3500};
         const wait=cli('waitForEvent',params);

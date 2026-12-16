@@ -1,3 +1,4 @@
+import { toolRequest } from './api-contract.mjs';
 import { t as msg } from './i18n.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -14,6 +15,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 const projectDir = fileURLToPath(new URL('./', import.meta.url));
 
 async function cli(method, params, stateDir, options = {}) {
+  if (!method.startsWith('admin.')) ({method, params} = toolRequest(method, params));
   const child = spawn(process.execPath, [path.join(projectDir, 'cli.mjs'), method], {
     env: { ...process.env, OPEN_BROWSER_STATE_DIR: stateDir, ...options.env },
   });
@@ -36,7 +38,7 @@ async function tryAnonymousRequest(socketPath) {
       res.on('end', () => resolve(res.statusCode));
     });
     req.on('error', reject);
-    req.end(JSON.stringify({ method: 'listWorkspaces' }));
+    req.end(JSON.stringify({ method: 'getWorkspace' }));
   });
 }
 
@@ -53,7 +55,7 @@ test('a CLI-created page survives process exit and can be observed by an authori
     assert.equal(await tryAnonymousRequest(socketPath), 403);
 
     const workspace = await cli('createWorkspace', { name: '测试任务' }, stateDir);
-    const handle = await cli('openPage', {
+    const handle = await cli('open', {
       workspaceId: workspace.workspaceId, url: app.studio.demoUrl,
     }, stateDir);
     assert.equal(handle.workspaceId, workspace.workspaceId);
@@ -77,7 +79,7 @@ test('a CLI-created page survives process exit and can be observed by an authori
     const origin=new URL(app.studio.demoUrl).origin;
     const fileArgs={...handle,origin,documentId:snapshot.documentId,controlGeneration:snapshot.controlGeneration,
       name:'task.txt',data:Buffer.from('Task output').toString('base64')};
-    const prepared=await mcp.callTool({name:'prepareUpload',arguments:fileArgs});
+    const prepared=await mcp.callTool({name:'files',arguments:{method:'prepareUpload',params:fileArgs}});
     assert.ok(!prepared.isError,prepared.content[0].text);
     const taskFile=JSON.parse(prepared.content[0].text);
     assert.ok(taskFile.fileId);
@@ -90,15 +92,20 @@ test('a CLI-created page survives process exit and can be observed by an authori
       await readerMcp.connect(new StdioClientTransport({command:process.execPath,args:[path.join(projectDir,'mcp.mjs')],
         env:{OPEN_BROWSER_STATE_DIR:stateDir,...readerEnv}}));
       async function denied(code) {
-        await assert.rejects(reader.captureVisual(handle,{region}),{code});
+        await assert.rejects(reader.page({method:'captureVisual', params:{region, ...handle}}),{code});
         assert.equal(await cli('captureVisual',args,stateDir,{env:readerEnv,error:true}),code);
-        const response=await readerMcp.callTool({name:'captureVisual',arguments:args});
+        const response=await readerMcp.callTool({name:'page',arguments:{method:'captureVisual',params:args}});
         assert.equal(response.isError,true);
         assert.equal(JSON.parse(response.content[0].text).code,code);
       }
       await denied('workspace_not_found');
+      const openExisting=()=>reader.open({workspaceId:handle.workspaceId,url:app.studio.demoUrl});
+      await assert.rejects(openExisting(),{code:'workspace_not_found'});
       await cli('admin.grant',{...scope,permission:'read'},stateDir);
-      const deniedUpload=await readerMcp.callTool({name:'prepareUpload',arguments:fileArgs});
+      await assert.rejects(openExisting(),{code:'forbidden'});
+      assert.equal((await reader.workspace({method:'getWorkspace'})).length,1);
+      assert.equal((await reader.workspace({method:'getWorkspace',params:{workspaceId:handle.workspaceId}})).pages.length,1);
+      const deniedUpload=await readerMcp.callTool({name:'files',arguments:{method:'prepareUpload',params:fileArgs}});
       assert.equal(deniedUpload.isError,true);
       assert.equal(JSON.parse(deniedUpload.content[0].text).code,'forbidden');
       // Pixel equality across transports needs the same active compositor surface.
@@ -108,25 +115,25 @@ test('a CLI-created page survives process exit and can be observed by an authori
       assert.ok(target,'temporary demo page is open');
       await target.bringToFront();
       await target.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-      const frame=await reader.captureVisual(handle,{region});
+      const frame=await reader.page({method:'captureVisual', params:{region, ...handle}});
       assert.equal(frame.mimeType,'image/png');
       await new Promise(r=>setTimeout(r,160));
       const cliFrame=await cli('captureVisual',args,stateDir,{env:readerEnv});
       assert.equal(cliFrame.data,frame.data);
       await new Promise(r=>setTimeout(r,160));
-      const response=await readerMcp.callTool({name:'captureVisual',arguments:args});
+      const response=await readerMcp.callTool({name:'page',arguments:{method:'captureVisual',params:args}});
       assert.ok(!response.isError);
       assert.equal(response.content[0].type,'image');
       assert.equal(response.content[0].data,frame.data);
       assert.deepEqual(JSON.parse(response.content[1].text).clip,region);
-      await assert.rejects(reader.act(handle,{operationId:'readonly',actions:[]}),{code:'forbidden'});
+      await assert.rejects(reader.act({operationId:'readonly',actions:[], ...handle}),{code:'forbidden'});
       await cli('admin.setPixelPermission',{...scope,origin,allow:false},stateDir);
       await denied('visual_disabled');
       await cli('admin.setPixelPermission',{...scope,origin,allow:true},stateDir);
       await cli('admin.revoke',scope,stateDir);
       await denied('workspace_not_found');
       await cli('admin.grant',{...scope,permission:'read'},stateDir);
-      assert.equal((await reader.captureVisual(handle,{region})).mimeType,'image/png');
+      assert.equal((await reader.page({method:'captureVisual', params:{region, ...handle}})).mimeType,'image/png');
     } finally { await readerMcp.close(); }
     const quick = await cli('open',{name:'快捷入口授权',url:app.studio.demoUrl},stateDir);
     assert.equal((await cli('captureVisual',{workspaceId:quick.workspaceId,pageId:quick.pageId,region},stateDir)).mimeType,'image/png');
@@ -136,9 +143,9 @@ test('a CLI-created page survives process exit and can be observed by an authori
       assert.ok(!listing.tools.some(tool => tool.name === name));
       await assert.rejects(mcp.callTool({ name, arguments: { workspaceId: handle.workspaceId } }));
     }
-    const closed = await mcp.callTool({ name: 'closeWorkspace', arguments: { workspaceId: handle.workspaceId } });
+    const closed = await mcp.callTool({name:'workspace',arguments:{method:'closeWorkspace',params:{workspaceId:handle.workspaceId}}});
     assert.ok(!closed.isError, closed.content[0].text);
-    const workspaces = await cli('listWorkspaces', {}, stateDir);
+    const workspaces = await cli('getWorkspace', {}, stateDir);
     assert.ok(!JSON.stringify(workspaces).includes(handle.workspaceId));
   } finally {
     await mcp.close();

@@ -86,7 +86,7 @@ export function nativeDemo(call, { deliverResult = true } = {}) {
       let page;
       try {
         const loginPath = withPassword ? '/login' : '/login?prompt=login';
-        page = await call('openPage', { workspaceId, url: site.origin + loginPath });
+        page = await call('open', { workspaceId, url: site.origin + loginPath });
         pages.set(workspaceId, page.pageId);
         const bind = (credentialRef, value) => call('setCredential', { workspaceId, origin: site.origin, credentialRef, value });
         await bind('demo.username', site.demoAccount.username);

@@ -5,7 +5,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { checkAgentRequest, validator } from './contract-validation.mjs';
 import { OpenBrowserClient, OpenBrowserError, validateTaskName } from './sdk.mjs';
-import { tools } from './api-contract.mjs';
+import { tools, resolveTool } from './api-contract.mjs';
 import { errorEnvelope } from './error-envelope.mjs';
 
 const {version} = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
@@ -15,17 +15,20 @@ const text = value => ({ type:'text', text:JSON.stringify(value) });
 export function createMcpServer() {
   const server = new Server({ name: 'open-browser', version }, {
     capabilities: { tools: {} }, jsonSchemaValidator: validator,
-    instructions: t("Open Browser controls its own Chromium through a local native CDP service. Use listWorkspaces to resume a task, open for a specific URL, or listOrdinaryTabs and moveTabToWorkspace for an existing desktop page. Use only the returned page handles. Verify uncertain actions before retrying."),
+    instructions: t("Grouped tools take method and params. Use describe:true with method to get its schema without running it. ") + t("Open Browser controls its own Chromium through a local native CDP service. Use workspace with getWorkspace to list tasks or read one by ID. Use open for a URL or workspace with listOrdinaryTabs and moveTabToWorkspace for an existing desktop page. Use only the returned page handles. Verify uncertain actions before retrying."),
   });
   let api;
   server.onclose = () => { api?.close(); api = undefined; };
-  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
+  server.setRequestHandler(ListToolsRequestSchema, () => ({tools}));
   server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }) => {
-    let args;
+    const {name, arguments:input = {}} = params;
+    let method;
     try {
-      const input = params.arguments ?? {};
-      validateTaskName(params.name, input);
-      args = checkAgentRequest(params.name, input);
+      const request = resolveTool(name, input);
+      if (request.schema) return {content:[text(request.schema)]};
+      method = request.method;
+      validateTaskName(method, request.params);
+      checkAgentRequest(method, request.params);
     } catch (error) {
       const detail = errorEnvelope(error, 'invalid_params');
       throw new McpError(ErrorCode.InvalidParams, detail.message, {
@@ -43,13 +46,12 @@ export function createMcpServer() {
           agentName: process.env.OPEN_BROWSER_AGENT_NAME?.trim() || Array.from(clientName).slice(0, 80).join(''),
         });
       }
-      const result = params.name === 'capabilities'
-        ? await api.capabilities({probeBrowser:args.probeBrowser, signal}) : await api.call(params.name, args, {signal});
-      if (params.name === 'observe' && result?.screenshot) {
+      const result = await api.call(name, input, {signal});
+      if (method === 'observe' && result?.screenshot) {
         const {data,mimeType,...frame}=result.screenshot;
         return {content:[text({...result,screenshot:frame}),{type:'image',mimeType,data}]};
       }
-      if (params.name === 'captureVisual') {
+      if (method === 'captureVisual') {
         const { data, mimeType, ...geometry } = result;
         return { content: [{ type: 'image', mimeType, data }, text(geometry)] };
       }

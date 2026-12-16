@@ -23,7 +23,7 @@ test('service exposes bounded redacted native console entries', async t => {
     await new Promise(resolve => server.close(resolve));
   });
   const {workspaceId} = await service.call('createWorkspace', {name:'console diagnostics', allowedOrigins:[origin]}, 'console-test');
-  const page = await service.call('openPage', {workspaceId, url:origin}, 'console-test');
+  const page = await service.call('open', {workspaceId, url:origin}, 'console-test');
   let result;
   for (let attempt = 0; attempt < 40; attempt++) {
     result = await service.call('listConsole', page, 'console-test');
@@ -66,7 +66,7 @@ test('service keeps console entries tied to allowed frame origins and reports un
   const {workspaceId} = await service.call('createWorkspace', {
     name:'console frame policy', allowedOrigins:[origin], networkMode:'browser',
   }, 'console-frame-test');
-  const page = await service.call('openPage', {workspaceId, url:origin}, 'console-frame-test');
+  const page = await service.call('open', {workspaceId, url:origin}, 'console-frame-test');
   let result;
   for (let attempt = 0; attempt < 80; attempt++) {
     result = await service.call('listConsole', page, 'console-frame-test');
@@ -148,7 +148,7 @@ test('two visible background workspaces leave the foreground editor focused', {
   await Promise.all(['A', 'B'].map(async marker => {
     const call = (method, args) => service.call(method, args, marker);
     const { workspaceId } = await call('createWorkspace', { name: '测试任务' });
-    const page = await call('openPage', { workspaceId, url: url + '/' + marker.toLowerCase() });
+    const page = await call('open', { workspaceId, url: url + '/' + marker.toLowerCase() });
     // A late navigation event can invalidate the first read on a new tab.
     // Repeat only the read, as instructed by the stale_observation contract.
     const observe = () => call('observe', page).catch(error => {
@@ -216,7 +216,7 @@ test('service keeps login, ownership, receipts and control generation scoped to 
     assert.fail('operation timed out');
   }
   const { workspaceId } = await call('createWorkspace', { name: '测试任务', allowedOrigins: [origin] });
-  const page = await call('openPage', { workspaceId, url: origin });
+  const page = await call('open', { workspaceId, url: origin });
   const state = await call('observe', page);
   assert.equal(state.elements.find(el => el.role === 'textbox').name, 'Password');
   const password = state.elements.find(el => el.role === 'textbox').ref;
@@ -244,7 +244,7 @@ test('service keeps login, ownership, receipts and control generation scoped to 
     origin, pageId: page.pageId, credentialRef: 'site-password', operationId: 'first',
     documentId: state.documentId, controlGeneration: state.controlGeneration,
   });
-  assert.equal((await call('listWorkspaces', {}))[0].activity.credentialRequest, null);
+  assert.equal((await call('getWorkspace', {}))[0].activity.credentialRequest, null);
   await assert.rejects(call('reattachPage', {...page,waitMs:30}),{code:'credential_required'});
   const resume = call('reattachPage',{...page,waitMs:5000});
   await call('setCredential', { workspaceId, origin, credentialRef: 'other', value: 'unrelated-secret' });
@@ -279,9 +279,9 @@ test('service keeps login, ownership, receipts and control generation scoped to 
   assert.equal(submits, 1);
   await assert.rejects(service.call('observe', page, 'other'), { code: 'workspace_not_found' });
   const second = await call('createWorkspace', { name: '测试任务' });
-  const secondPage = await call('openPage', { workspaceId: second.workspaceId, url: origin + '/account' });
+  const secondPage = await call('open', { workspaceId: second.workspaceId, url: origin + '/account' });
   assert.doesNotMatch((await call('observe', secondPage)).text, /account verified/);
-  await assert.rejects(call('openPage', { workspaceId, url: 'https://example.org/' }), { code: 'origin_denied' });
+  await assert.rejects(call('open', { workspaceId, url: 'https://example.org/' }), { code: 'origin_denied' });
   await call('handOff', page);
   assert.deepEqual(await call('showPage', page), page);
   await assert.rejects(call('observe', page), { code: 'workspace_under_user_control' });
@@ -320,24 +320,24 @@ test('activity exposes queued and running work across clients and survives faile
   const first = await service.call('createWorkspace', { name: '测试任务' }, 'first');
   const second = await service.call('createWorkspace', { name: '测试任务' }, 'second');
   assert.equal(first.activity.phase, 'idle');
-  const opening = service.call('openPage', { workspaceId: first.workspaceId, url: url + '/slow' }, 'first');
+  const opening = service.call('open', { workspaceId: first.workspaceId, url: url + '/slow' }, 'first');
   await started;
-  const waiting = service.call('openPage', { workspaceId: second.workspaceId, url }, 'second');
-  const running = (await service.call('listWorkspaces', {}, 'first'))[0].activity;
+  const waiting = service.call('open', { workspaceId: second.workspaceId, url }, 'second');
+  const running = (await service.call('getWorkspace', {}, 'first'))[0].activity;
   assert.equal(running.phase, 'running');
-  assert.equal(running.current.kind, 'openPage');
+  assert.equal(running.current.kind, 'open');
   assert.equal(running.current.phase, 'running');
   assert.equal(running.current.completedSteps, 0);
-  const queued = (await service.call('listWorkspaces', {}, 'second'))[0].activity;
+  const queued = (await service.call('getWorkspace', {}, 'second'))[0].activity;
   assert.equal(queued.phase, 'queued');
   assert.equal(queued.queued, 1);
   release();
   await Promise.all([opening, waiting]);
-  const finished = (await service.call('listWorkspaces', {}, 'first'))[0].activity;
+  const finished = (await service.call('getWorkspace', {}, 'first'))[0].activity;
   assert.equal(finished.current, null);
   assert.equal(finished.recent.completedSteps, 1);
   assert.equal(finished.recent.phase, 'completed');
-  await assert.rejects(service.call('openPage', { workspaceId: first.workspaceId, url: 'file:///private' }, 'first'), { code: 'invalid_url' });
+  await assert.rejects(service.call('open', { workspaceId: first.workspaceId, url: 'file:///private' }, 'first'), { code: 'invalid_url' });
   const failed = (await service.call('getWorkspace', { workspaceId: first.workspaceId }, 'first')).activity;
   assert.equal(failed.phase, 'failed');
   assert.equal(failed.recent.error, 'invalid_url');
@@ -380,9 +380,9 @@ test('navigation shares one global budget and blocks unapproved redirect and sub
   const workspaces = await Promise.all(Array.from({ length: 4 }, (_, i) =>
     service.call('createWorkspace', { name: '测试任务' }, String(i))));
   await Promise.all(workspaces.map((ws, i) =>
-    service.call('openPage', { workspaceId: ws.workspaceId, url }, String(i))));
+    service.call('open', { workspaceId: ws.workspaceId, url }, String(i))));
   assert.equal(peak, 2);
-  await assert.rejects(service.call('openPage', {
+  await assert.rejects(service.call('open', {
     workspaceId: workspaces[0].workspaceId, url: url + '/redirect',
   }, '0'), { code: 'navigation_failed' });
   assert.equal(externalHits, 0);
@@ -394,11 +394,11 @@ test('navigation shares one global budget and blocks unapproved redirect and sub
     await expiring.call('takeControl', { workspaceId: user.workspaceId }, 'user');
     await expiring.call('createWorkspace', { name: '测试任务' }, 'idle');
     for (let n = 0; n < 70; n++) {
-      if (!(await expiring.call('listWorkspaces', {}, 'idle')).length) break;
+      if (!(await expiring.call('getWorkspace', {}, 'idle')).length) break;
       await sleep(70);
     }
-    assert.deepEqual(await expiring.call('listWorkspaces', {}, 'idle'), []);
-    assert.equal((await expiring.call('listWorkspaces', {}, 'user'))[0].mode, 'human');
+    assert.deepEqual(await expiring.call('getWorkspace', {}, 'idle'), []);
+    assert.equal((await expiring.call('getWorkspace', {}, 'user'))[0].mode, 'human');
   } finally { await expiring.shutdown(); }
 });
 
@@ -419,7 +419,7 @@ test('desktop frames and queued input are scoped to the current document and han
   });
   const call = (method, params) => service.call(method, params, 'desktop');
   const { workspaceId } = await call('createWorkspace', { name: '测试任务' });
-  const handle = await call('openPage', { workspaceId, url: origin + '/?auth=private' });
+  const handle = await call('open', { workspaceId, url: origin + '/?auth=private' });
   const { pages } = await call('getWorkspace', { workspaceId });
   assert.equal(pages[0].title, '测试标签');
   assert.doesNotMatch(JSON.stringify(pages), /auth|private/);
@@ -531,8 +531,8 @@ test('shared Chromium profile keeps workspace targets, origins and lifetimes sep
   assert.equal(a.agentName, '测试 助手');
   assert.equal(b.agentName, 'Agent');
   assert.equal((await call('getWorkspace', a)).agentName, a.agentName);
-  assert.equal((await call('listWorkspaces', {})).find(ws => ws.workspaceId === a.workspaceId).agentName, a.agentName);
-  const [first, second] = await Promise.all([a,b].map(ws => call('openPage',
+  assert.equal((await call('getWorkspace', {})).find(ws => ws.workspaceId === a.workspaceId).agentName, a.agentName);
+  const [first, second] = await Promise.all([a,b].map(ws => call('open',
     { workspaceId: ws.workspaceId, url: origin + '/' + ws.name })));
   assert.equal(await personal.evaluate(() => window.lostFocus), false);
   assert.match((await call('observe', first)).text, /sid=\[redacted\]/);
@@ -542,17 +542,17 @@ test('shared Chromium profile keeps workspace targets, origins and lifetimes sep
   assert.equal(groups.get(page).agentName, a.agentName);
   assert.equal(groups.get(page).pageId, first.pageId);
   const opening = events.filter(view => view.workspaceId === a.workspaceId)
-    .map(view => view.activity.current).filter(job => job?.kind === 'openPage');
+    .map(view => view.activity.current).filter(job => job?.kind === 'open');
   assert.equal(opening[0].state, 'queued');
   assert.ok(opening.some(job => job.state === 'running' && !job.pageId));
   assert.ok(opening.some(job => job.state === 'running' && job.pageId === first.pageId));
   assert.ok(events.some(view => view.workspaceId === a.workspaceId &&
-    view.activity.current?.kind === 'openPage' && view.activity.current.pageId === first.pageId &&
+    view.activity.current?.kind === 'open' && view.activity.current.pageId === first.pageId &&
     view.pages.some(item => item.pageId === first.pageId && item.origin === origin)));
   await page.evaluate(() => localStorage.setItem('shared', 'yes'));
   assert.equal(await personal.evaluate(() => localStorage.getItem('shared')), 'yes');
   assert.equal(groups.has(personal), false);
-  await assert.rejects(call('openPage', { workspaceId: a.workspaceId, url: origin + '/redirect' }),
+  await assert.rejects(call('open', { workspaceId: a.workspaceId, url: origin + '/redirect' }),
     { code: 'navigation_failed' });
   assert.equal(await page.evaluate(url => window.open(url) === null, other + '/workspace-popup'), true);
   await page.evaluate(url => fetch(url).catch(() => {}), other + '/workspace-fetch');
@@ -624,7 +624,7 @@ test('shared Chromium profile keeps workspace targets, origins and lifetimes sep
       await proceed.promise;
     }
   };
-  const openingPage = call('openPage', {workspaceId:b.workspaceId, url:origin + '/pending'});
+  const openingPage = call('open', {workspaceId:b.workspaceId, url:origin + '/pending'});
   const pageId = await Promise.race([registered.promise, openingPage.then(page => page.pageId)]);
   const pending = {workspaceId:b.workspaceId, pageId};
   const transfer = call('takeControl', pending);

@@ -75,7 +75,7 @@ async function ensureService(root, start = startLocalBrowser, initialError) {
     if (launched) await start(root);
     for (;;) {
       try {
-        await api.capabilities({ signal });
+        await api.activity({method:'capabilities'}, {signal});
         return;
       } catch (error) {
         signal.throwIfAborted();
@@ -112,11 +112,12 @@ export async function invoke({ root, args, input = process.stdin, start = startL
   try { errorCode = JSON.parse(args[0] === '--json' ? first.stdout : first.stderr)?.error?.code; }
   catch { return first; }
   if (errorCode === 'RESPONSE_LOST') {
-    const method = args[0] === '--json' ? args[1] : args[0];
-    const { readCapabilities } = await load(root, 'capability-matrix.mjs');
+    const name = args[0] === '--json' ? args[1] : args[0];
+    const {resolveTool, capabilityProfiles} = await load(root, 'api-contract.mjs');
+    const method = name.startsWith('admin.') ? name : resolveTool(name, await params).method;
     // Capturing a frame issues a new one-time ticket. Retry only repeatable reads.
-    if (method === 'captureVisual' || !(readCapabilities.includes(method) ||
-        ['capabilities', 'listWorkspaces', 'listOrdinaryTabs', 'listUploads', 'canvasSnapshot', 'admin.list', 'admin.scheduler'].includes(method))) return first;
+    if (method === 'captureVisual' || !(capabilityProfiles.read.includes(method) ||
+        ['capabilities', 'listOrdinaryTabs', 'listUploads', 'canvasSnapshot', 'admin.list', 'admin.scheduler'].includes(method))) return first;
   } else if (!['SERVICE_UNAVAILABLE', 'not_ready'].includes(errorCode)) return first;
   try { await ensureService(root, start, { code: errorCode }); }
   catch { return first; }
@@ -137,8 +138,8 @@ async function main() {
     if (process.env.OPEN_BROWSER_STATE_DIR)
       process.env.OPEN_BROWSER_STATE_DIR = path.resolve(process.env.OPEN_BROWSER_STATE_DIR);
   }
-  if (args[0] === 'session') await ensureService(root);
-  const { writeResponse } = await import('../../../cli.mjs');
+  const { sessionMain, writeResponse } = await import('../../../cli.mjs');
+  if (args.length === 1 && args[0] === 'session') return sessionMain(() => ensureService(root));
   writeResponse(await invoke({ root, args }));
 }
 

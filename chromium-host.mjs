@@ -244,7 +244,7 @@ export async function chromiumHost(context) {
     },
     async show() { await evaluateWorker(await worker(), () => globalThis.openBrowserShow()); },
     clickBar,
-    start(call, onBar, listForSync = async () => (await call('listWorkspaces')).map(ws => extensionWorkspace(ws))) {
+    start(call, onBar, listForSync = async () => (await call('getWorkspace')).map(ws => extensionWorkspace(ws))) {
       void requests(call);
       void sync(listForSync);
       if (onBar) void watchFrontTab(onBar);

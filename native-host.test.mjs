@@ -1,3 +1,4 @@
+import { toolRequest, capabilityProfiles } from './api-contract.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -13,6 +14,7 @@ const root = fileURLToPath(new URL('.', import.meta.url));
 const skill = path.join(root, 'skills/open-browser/scripts/open-browser');
 
 async function skillRequest(env, method, params = {}) {
+  if (capabilityProfiles.agent.includes(method)) ({method, params}=toolRequest(method,params));
   const child = spawn(skill, [method], { cwd: root, env });
   const exit = once(child, 'close');
   const out = [], err = [];
@@ -51,7 +53,7 @@ test('native host shares Skill workspaces, owns address navigation and cleans up
   skip: process.platform === 'win32' && 'The bundled macOS Skill entry point is a shell script.',
 }, async t => {
   const stateDir = await mkdtemp(path.join(tmpdir(), 'ob-native-'));
-  const env = { ...process.env, OPEN_BROWSER_STATE_DIR: stateDir };
+  const env = { ...process.env, OPEN_BROWSER_USE_SOURCE:'1', OPEN_BROWSER_STATE_DIR: stateDir };
   const site = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end('<!doctype html><title>本地任务</title><main>原生宿主验收</main>' +
@@ -111,16 +113,21 @@ test('native host shares Skill workspaces, owns address navigation and cleans up
 
   const ready = JSON.parse((await frames.next()).value);
   assert.equal(ready.ready, true);
-  assert.deepEqual(await hostCall('listWorkspaces'), []);
+  assert.deepEqual(await hostCall('getWorkspace'), []);
   assert.equal(targetCommands, 0, 'native startup must not open a management tab');
   assert.equal(navigationCommands, 0, 'native startup must not navigate to a management site');
+  const wire = (name, params) => agentSocketRequest(stateDir,name,params);
+  assert.equal((await wire('getWorkspace',{})).status,403);
+  assert.equal((await wire('workspace',{method:'captureVisual',params:{}})).status,400);
+  assert.equal((await wire('workspace',{method:'createWorkspace',describe:true})).body.result.name,'createWorkspace');
+  assert.deepEqual((await wire('workspace',{method:'getWorkspace'})).body.result,[]);
   const workspace = await skillRequest(env, 'createWorkspace', { name: 'Skill 工作区' });
   assert.deepEqual((await hostCall('getWorkspace', workspace)).pages, []);
-  const handle = await skillRequest(env, 'openPage', {
+  const handle = await skillRequest(env, 'open', {
     workspaceId: workspace.workspaceId,
     url: firstOrigin,
   });
-  const [nativeWorkspace] = await hostCall('listWorkspaces');
+  const [nativeWorkspace] = await hostCall('getWorkspace');
   assert.equal(nativeWorkspace.workspaceId, handle.workspaceId);
   assert.equal(nativeWorkspace.mode, 'agent');
   assert.equal(nativeWorkspace.pages[0].pageId, handle.pageId);
@@ -169,7 +176,7 @@ test('native host shares Skill workspaces, owns address navigation and cleans up
     assert.equal(state.canGoForward, canGoForward);
   }
 
-  await assert.rejects(skillRequest(env, 'openPage', { workspaceId: handle.workspaceId, url: newAddress }),
+  await assert.rejects(skillRequest(env, 'open', { workspaceId: handle.workspaceId, url: newAddress }),
     { code: 'origin_denied' });
   assert.equal(secondaryVisits, 0);
   checkLocation(await address(), firstAddress, false, false);
@@ -199,14 +206,14 @@ test('native host shares Skill workspaces, owns address navigation and cleans up
   await hostCall('returnToAgent', { workspaceId: handle.workspaceId });
   assert.match((await skillRequest(env, 'observe', handle)).text, /第二站点已打开/);
   const beforeDenied = secondaryVisits;
-  await assert.rejects(skillRequest(env, 'openPage', { workspaceId: other.workspaceId, url: newAddress }),
+  await assert.rejects(skillRequest(env, 'open', { workspaceId: other.workspaceId, url: newAddress }),
     { code: 'origin_denied' });
   assert.equal(secondaryVisits, beforeDenied);
   await skillRequest(env, 'closeWorkspace', { workspaceId: other.workspaceId });
   await hostCall('closePage', handle);
   assert.deepEqual((await hostCall('getWorkspace', workspace)).pages, []);
   await skillRequest(env, 'closeWorkspace', { workspaceId: handle.workspaceId });
-  assert.deepEqual(await hostCall('listWorkspaces'), []);
+  assert.deepEqual(await hostCall('getWorkspace'), []);
 
   child.stdin.end();
   assert.equal((await exit)[0], 0);

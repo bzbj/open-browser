@@ -1,3 +1,4 @@
+import { resolveTool, toolRequest } from './api-contract.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
@@ -25,7 +26,8 @@ test('Skill retries an undelivered request once and exposes lost replies after s
   const server = createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
-    const { method } = JSON.parse(body);
+    const wire = JSON.parse(body);
+    const {method} = resolveTool(wire.method,wire.params);
     calls.push(method);
     if (method === 'capabilities' && behavior === 'hang') return;
     if (method === 'capabilities' && warming > 0) {
@@ -33,7 +35,7 @@ test('Skill retries an undelivered request once and exposes lost replies after s
       res.writeHead(503).end(JSON.stringify({ error: { code: 'not_ready' } }));
       return;
     }
-    if (method === 'listWorkspaces' && behavior === 'disconnect') {
+    if (method === 'getWorkspace' && behavior === 'disconnect') {
       behavior = 'ready';
       return res.destroy();
     }
@@ -57,9 +59,10 @@ test('Skill retries an undelivered request once and exposes lost replies after s
     server.listen(socketPath);
     await once(server, 'listening');
   };
-  const call = (args, params) => invoke({
-    root: process.cwd(), args, input: JSON.stringify(params), start,
-  });
+  const call = (args, params) => {
+    const wire = toolRequest(args.at(-1),params);
+    return invoke({root:process.cwd(), args:[...args.slice(0,-1),wire.method], input:JSON.stringify(wire.params), start});
+  };
 
   const first = await call(['createWorkspace'], { name: 'First' });
   assert.equal(first.code, 0, first.stderr);
@@ -86,8 +89,8 @@ test('Skill retries an undelivered request once and exposes lost replies after s
 
   behavior = 'disconnect';
   calls.length = 0;
-  assert.equal((await call(['--json', 'listWorkspaces'], {})).code, 0);
-  assert.deepEqual(calls, ['listWorkspaces', 'capabilities', 'listWorkspaces']);
+  assert.equal((await call(['--json', 'getWorkspace'], {})).code, 0);
+  assert.deepEqual(calls, ['getWorkspace', 'capabilities', 'getWorkspace']);
   assert.equal(starts, 1);
 
   // Record each actual Node child, including any CLI used as a readiness probe.
@@ -97,19 +100,22 @@ test('Skill retries an undelivered request once and exposes lost replies after s
   const options = {env:{...process.env, PROCESS_LOG:log, NODE_OPTIONS:`--import=${pathToFileURL(preload).href}`,
     OPEN_BROWSER_AUTOSTART_TIMEOUT_MS:'1000'}};
   const args = ['skills/open-browser/scripts/bootstrap.mjs', process.cwd(), 'session'];
-  const session = () => {
+  const session = (describe = false) => {
     const child = promisify(execFile)(process.execPath, args, options);
-    child.child.stdin.end('{"id":1,"method":"listWorkspaces"}\n');
+    child.child.stdin.end(JSON.stringify({id:1,method:'workspace',params:{method:'getWorkspace',describe}})+'\n');
     return child;
   };
   warming = 2;
   calls.length = 0;
-  assert.deepEqual(JSON.parse((await session()).stdout), {id:1, result:{method:'listWorkspaces'}});
-  assert.deepEqual(calls, ['capabilities','capabilities','capabilities','listWorkspaces']);
+  assert.deepEqual(JSON.parse((await session()).stdout), {id:1, result:{method:'getWorkspace'}});
+  assert.deepEqual(calls, ['capabilities','capabilities','capabilities','getWorkspace']);
   const commands = (await readFile(log,'utf8')).trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(commands.map(cmd => cmd.at(-1)), ['session']);
 
   behavior = 'hang';
+  calls.length = 0;
+  assert.equal(JSON.parse((await session(true)).stdout).result.name,'getWorkspace');
+  assert.deepEqual(calls, [], 'local schema lookup must not start or probe the service');
   await assert.rejects(session(), error => JSON.parse(error.stderr).error.code === 'REQUEST_TIMEOUT');
   behavior = 'ready';
   warming = 1;
@@ -141,9 +147,10 @@ test('launching a Skill in another directory preserves profile, token and Skill 
   const server = createServer(async (req, res) => {
     let body = '';
     for await (const part of req) body += part;
-    const method = JSON.parse(body).method;
+    const wire = JSON.parse(body);
+    const {method} = req.url === '/v1/admin' ? wire : resolveTool(wire.method,wire.params);
     const authorized = (method === 'pair' && req.headers.authorization === 'Bearer admin') ||
-      (method === 'listWorkspaces' && req.headers.authorization === 'Bearer delegated');
+      (method === 'getWorkspace' && req.headers.authorization === 'Bearer delegated');
     if (!authorized) return res.writeHead(403).end(JSON.stringify({error:{code:'forbidden'}}));
     res.end(JSON.stringify({result: method === 'pair' ? {principalId:'fixture',token:'delegated'} : ['fixture']}));
   });
@@ -158,11 +165,11 @@ test('launching a Skill in another directory preserves profile, token and Skill 
   const skill = [path.join(app, 'skills/open-browser/scripts/bootstrap.mjs'), app];
   await launch([...skill, 'admin.pair'], {name:'fixture', tokenFile:'paired.token'});
   assert.equal(await readFile(path.join(app, 'paired.token'), 'utf8'), 'delegated\n');
-  const read = await launch([...skill, 'listWorkspaces'], {}, {OPEN_BROWSER_CLIENT_TOKEN_FILE:'paired.token'});
+  const read = await launch([...skill, 'workspace'], {method:'getWorkspace'}, {OPEN_BROWSER_CLIENT_TOKEN_FILE:'paired.token'});
   assert.deepEqual(JSON.parse(read.stdout), ['fixture']);
   assert.equal(await realpath(path.join(caller, 'custom/open-browser')), await realpath(path.join(app, 'skills/open-browser')));
   assert.ok(await readFile(path.join(caller, 'state/skill-links.json'), 'utf8'));
-  const direct = await launch([path.join(app, 'cli.mjs'),'listWorkspaces'], {}, {
+  const direct = await launch([path.join(app, 'cli.mjs'),'workspace'], {method:'getWorkspace'}, {
     OPEN_BROWSER_STATE_DIR:path.relative(caller, path.join(app, 'state')),
     OPEN_BROWSER_CLIENT_TOKEN_FILE:path.relative(caller, path.join(app, 'paired.token')),
   });

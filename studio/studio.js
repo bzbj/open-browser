@@ -15,7 +15,7 @@ const groups = () => [
 ];
 const phases = messageLabels({ idle: "Waiting for instructions", queued: "Queued", running: "Running", needs_credential: "Waiting for credentials",
   completed: "Completed", failed: "Action failed", cancelled: "Cancelled", outcome_unknown: "Result needs verification" });
-const kinds = messageLabels({ openPage: "Open page", observe: "Observe page", act: "Page action" });
+const kinds = messageLabels({ open: "Open page", observe: "Observe page", act: "Page action" });
 const stepKinds = messageLabels({ click: "Click", fill: "Fill", fillCredential: "Fill credential" });
 const errorText = messageLabels({
   credential_required: "Supply the missing credential.", wrong_password: "The site rejected the username or password. Update it and try again.",
@@ -251,7 +251,7 @@ function setConnected(connected) {
 async function refresh() {
   const sequence = ++state.refreshId;
   const selected = state.workspace;
-  const rows = await call('listWorkspaces');
+  const rows = await call('getWorkspace');
   if (sequence !== state.refreshId) return;
   const w = rows.find(row => row.workspaceId === selected);
   let detail = null;
@@ -289,12 +289,12 @@ function command(id, fn, event = 'click') {
 async function create(name, url) {
   const { workspaceId } = await call('createWorkspace', { name, allowedOrigins: [new URL(url).origin] });
   let page;
-  try { page = await call('openPage', { workspaceId, url }); }
+  try { page = await call('open', { workspaceId, url }); }
   catch (error) {
     await call('closeWorkspace', { workspaceId }).catch(() => {});
     throw error;
   }
-  state.workspaces = await call('listWorkspaces');
+  state.workspaces = await call('getWorkspace');
   choose(workspaceId);
   state.page = page.pageId;
   paint();
@@ -428,7 +428,7 @@ command('close-workspace', async () => {
   log(t("Workspace closed"));
 });
 command('page-form', async () => {
-  const page = await call('openPage', { workspaceId: state.workspace, url: $('address').value });
+  const page = await call('open', { workspaceId: state.workspace, url: $('address').value });
   state.page = page.pageId;
   $('address').value = '';
   clearObservation();

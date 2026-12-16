@@ -2,20 +2,15 @@
 // Browser-extension/worker.js mirrors the generated desktop list because MV3
 // service workers cannot import the Node ESM runtime.
 export const readCapabilities = Object.freeze([
-  'getWorkspace', 'diagnoseOperation', 'getOperation', 'getRecoverySummary',
-  'previewFinish', 'listOperations', 'listEvents', 'exportWorkspaceHistory', 'eventCursor', 'waitForEvent',
+  'getWorkspace', 'getOperation', 'getRecoverySummary',
+  'previewFinish', 'listOperations', 'listEvents', 'exportWorkspaceHistory', 'waitForEvent',
   'listDownloads', 'listConsole', 'listOutputs', 'readOutput', 'observe', 'captureVisual',
 ]);
 
 export const desktopCapabilities = Object.freeze([
   'offerCurrentTab', 'listUploads', 'grantUpload', 'revokeUpload', 'respondDialog',
   'listDownloads', 'listConsole', 'cancelDownload', 'keepDownload', 'visualStatus',
-  'diagnoseOperation', 'listWorkspaces', 'getWorkspace', 'takeControl',
+  'getWorkspace', 'takeControl',
   'returnToAgent', 'resolveCredential', 'grantOrigin', 'finishWorkspace',
-  'listOperations', 'listEvents', 'exportWorkspaceHistory', 'eventCursor', 'listAgentHistory', 'closeWorkspace', 'showPage',
+  'listOperations', 'listEvents', 'exportWorkspaceHistory', 'listAgentHistory', 'closeWorkspace', 'showPage',
 ]);
-
-export const capabilityProfiles = Object.freeze({
-  read: readCapabilities,
-  desktop: desktopCapabilities,
-});

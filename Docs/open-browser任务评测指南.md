@@ -51,7 +51,7 @@ node benchmarks/privacy-audit.mjs
 ## 隐私复核
 
 ```sh
-node cli.mjs capabilities
+echo '{"method":"capabilities"}' | node cli.mjs activity
 node benchmarks/privacy-audit.mjs
 node --test privacy-config.test.mjs observation-boundaries.test.mjs
 ```

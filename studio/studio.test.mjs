@@ -14,13 +14,13 @@ test('studio pairs once; managed demo site requires a real authenticated session
     method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(body),
   });
-  assert.equal((await post('/call', { method: 'listWorkspaces' })).status, 403);
+  assert.equal((await post('/call', { method: 'getWorkspace' })).status, 403);
   assert.equal((await post('/pair', { key: hash.slice(1) }, { Origin: demo.origin })).status, 403);
   const pairing = await post('/pair', { key: hash.slice(1) });
   assert.equal(pairing.status, 200);
   const { access } = await pairing.json();
   assert.equal((await post('/pair', { key: hash.slice(1) })).status, 403);
-  assert.equal((await post('/call', { method: 'listWorkspaces' }, { Authorization: 'Bearer ' + access })).status, 200);
+  assert.equal((await post('/call', { method: 'getWorkspace' }, { Authorization: 'Bearer ' + access })).status, 200);
   assert.equal((await fetch(demo.origin + '/account', { redirect: 'manual' })).status, 303);
   const login = (password, headers = {}) => fetch(studio.demoUrl, {
     method: 'POST', redirect: 'manual', headers: { Origin: demo.origin, ...headers },

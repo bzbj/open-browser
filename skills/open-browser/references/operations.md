@@ -1,5 +1,11 @@
 # 操作与授权
 
+## 调用方式
+
+本机 Chromium 使用原生 CDP。SDK、CLI、MCP 和服务端共享七个入口。`open`、`observe`、`act` 直接收参数。用 `workspace` 管理标签和任务，`page` 读取画布、处理对话框和截图，`files` 处理文件，`activity` 查能力、回执和事件。CLI 会话逐行传 `{"id":1,"method":"workspace","params":{"method":"getWorkspace"}}`。在同一资料和身份下使用 `--schema` 查分组，向组传 `{"method":"getWorkspace","describe":true}` 查参数。
+
+- **使用普通标签**。在桌面资料中调用 `listOrdinaryTabs`，按用户指定的标题和来源匹配。匹配不唯一时先确认目标。用 `createWorkspace` 建立命名空工作区，传 `workspaceId` 和列出的 `tabId` 调用 `moveTabToWorkspace`，使用返回的页面句柄。页面导航后重新列出。手动交接可右键「交给 Agent」，输入名称新建任务或选择已有空任务。用 `getWorkspace` 找新任务，或用已保存的任务游标和 `kind:"page_bound"` 调用 `waitForEvent`。
+
 ## Agent 控制时的输入保护
 
 标签页进入 `agent` 状态后，该页会拦截人工鼠标、触控板和键盘输入。服务在派发 Agent 动作时短暂放行，完成后重新锁定。地址栏、标签栏和工作区控制条仍可使用。用户可通过工具栏接管，macOS 也可点击页面底部的 **人工接管**。手动接管只影响当前页。通过 `getWorkspace` 查看各页的 `mode`，其他由 Agent 控制的标签页可以继续操作。点击 **交回 Agent** 后，用 `reattachPage` 获取新观察再继续。
@@ -44,7 +50,8 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 ### 长页面、弹窗和下载
 
 - 已知目标直接按名称或精确定位条件查找。探索时用 `brief:true`，在前 512 个控件中优先展示有区分度的操作和命名区域，默认返回 12 个控件和 480 字符。查看 `overview.alerts`、`dialogOverflow`、`hasFrames` 及 `areas`（最多 8 组）。数量仅统计扫描范围，`partial:true` 提示扫描或分组达到上限。可翻页，或用 `{"area":"账单","brief":true}` 展开区域。大量不同控件缺少明确分组时，可重新观察并提高 `limit`（最多 180），减少逐页读取。同名区域合并，操作前核实目标唯一。
-- 用相同筛选条件调用 `observeAndAct` 加 `observeAfter:"delta"`，检查提示、前景层及控件变化。导出时可在动作末尾追加 `{"kind":"wait","download":{"state":"kept","filename":"report.csv"},"timeoutMs":5000}`。不知道文件名可省略 filename。用 `receipt.download.outputId` 读取并核对内容，超时先检查下载记录再考虑重试。
+- 用相同筛选条件调用 `act` 加 `observeBefore:true` 加 `observeAfter:"delta"`，检查提示、前景层及控件变化。导出时可在动作末尾追加 `{"kind":"wait","download":{"state":"kept","filename":"report.csv"},"timeoutMs":5000}`。不知道文件名可省略 filename。用 `receipt.download.outputId` 读取并核对内容，超时先检查下载记录再考虑重试。
+- 精简增量会比较最多 8000 字符，返回变化附近的短片段。若 `textPartial:true`，请另行核对目标状态。
 - 按需组合 `overview.expand` 中的选项。例如 `{"name":"导出","expand":["geometry","background"]}` 返回前景匹配控件的位置、中心点命中情况、是否在视口内、是否有可滚动容器，以及最多 1200 字符的只读背景摘要，不含背景操作引用。精简模式下可用 `"options"` 展开下拉框选项。数组中加入 `"screenshot"` 可同时取脱敏截图，MCP 单独返回图片块。遇到 `screenshotError` 可继续使用文字和控件。
 - `observe` 返回 `truncated:true` 和 `nextCursor` 时，把页面句柄与 `cursor:nextCursor` 一起传给下一次 `observe`。知道目标名称时可直接传 `name` 做子串匹配。也可以传 `region:{x,y,width,height}` 按页面视口 CSS 像素选区。每批控件数量可用 `limit` 指定，取值 1 到 180。收到 `stale_cursor` 时重新观察。
 - 收到 `target_obscured` 时先核对遮挡物是否就是目标弹窗。遇到同名按钮时，把定位范围限定到前景弹窗，展开 `geometry` 核对位置。必要时用 `spatial` 在弹窗内滚动并重新截图，画面不再变化就停止滚动。只点击清楚可见且已确认的目标。导出后核对下载事件或 `listDownloads`，单次点击完成不能证明导出成功。收到 `inspect_before_retry` 时先查站点结果。
@@ -56,7 +63,7 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 
 上传前用 `listUploads` 查已有文件。用户可一次选择多个文件或文件夹。在本任务和目标站点内复用 `fileId`，直到撤销或任务结束。单文件至多 8 MiB，最多 128 份、总量 64 MiB。任务文件可直接用 `prepareUpload` 准备，传页面句柄、当前 `origin`、`documentId`、`controlGeneration` 和 `outputId`，或将 `outputId` 替换为生成文件的 `name` 与 base64 `data`（编码前至多 144 KiB）。通过 `act` 发送 `{"kind":"upload","ref":"当前上传控件引用","fileId":"文件 ID"}`。重试前核对站点结果。
 
-点击前以 `eventCursor` 保存工作区 nextCursor，触发后调用 `waitForEvent`，传同一页面句柄、after、kind（popup / download / dialog）、可选 operationId 和 timeoutMs（1–10000）。也可先发起等待再点击。超时返回 event:null，可从原游标继续；收到事件后使用 nextCursor。resourceId 对应子页、下载或对话框 ID。异步下载只能可靠归到页面时，省略 operationId 过滤。只读委托可查看事件，响应对话框和上传仍需控制权。
+点击前以 `listEvents` 加 `cursorOnly:true` 保存工作区 nextCursor，触发后调用 `waitForEvent`，传同一页面句柄、after、kind（popup / download / dialog）、可选 operationId 和 timeoutMs（1–10000）。也可先发起等待再点击。超时返回 event:null，可从原游标继续；收到事件后使用 nextCursor。resourceId 对应子页、下载或对话框 ID。异步下载只能可靠归到页面时，省略 operationId 过滤。只读委托可查看事件，响应对话框和上传仍需控制权。
 
 - 中断后用 `getRecoverySummary` 传工作区 ID。遇到 `handOff` 时停止重试，按工作区调用一次 `handOff`。遇到 `wait_for_agent_control` 时等待用户交回控制权。对 `observe` 标记的页重新观察，`handle_unavailable` 表示旧句柄已失效。对 `verify_site` 先核对网站结果，`already_completed` 表示已记录完成。交付回执的 `keptPageIds` 记录已移交的标签，`deliveries` 列出已确认保留的下载 ID，`outputs` 列出可续读的本地输出 ID。回执与资料分页分别使用 `nextCursor → after` 和 `nextObjectCursor → objectsAfter`。
 
@@ -66,15 +73,15 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 
 例如，在键盘工作流的 steps 里填入 `[{"kind":"press","target":{"role":"button","name":"下一步"},"key":"Enter"},{"kind":"expect","target":{"role":"button","name":"继续"},"timeoutMs":3000}]`。每次按键重新定位目标。条件未满足时，流程停止。结果不明时先检查页面，再决定是否重试。
 
-将 [登录后导出](../workflows/login-export.json) 或 [上传后核对](../workflows/upload-verify.json) 保存为本地模板，按实际站点填写精确的 `origin`、控件角色、名称和成功条件。调用 `runWorkflow` 时传页面句柄、最新 `documentId`、`controlGeneration`、唯一 `operationId`、模板对象 `workflow`，以及本次运行的 `bindings`。例如 `{"attachment":"已授权 fileId"}` 或 `{"password":"已绑定 credentialRef"}`。模板仅保存参数名，每次运行时提供授权引用。服务端逐步重新观察、核对来源和控制权。
+将 [登录后导出](../workflows/login-export.json) 或 [上传后核对](../workflows/upload-verify.json) 保存为本地模板，按实际站点填写精确的 `origin`、控件角色、名称和成功条件。调用 `act` 时传页面句柄、最新 `documentId`、`controlGeneration`、唯一 `operationId`、模板对象 `workflow`，以及本次运行的 `bindings`。例如 `{"attachment":"已授权 fileId"}` 或 `{"password":"已绑定 credentialRef"}`。模板仅保存参数名，每次运行时提供授权引用。服务端逐步重新观察、核对来源和控制权。
 
 用 `getOperation` 查看已完成步数。遇到 `target_ambiguous`、`target_missing` 或 `workflow_origin_changed` 时核对页面和已执行步骤。登录后导出还应读取当前工作区的下载回执，核对交付物。
 
 - 使用 `capabilities` 确认服务提供的方法和限额，`--schema` 输出当前 CLI 的全部方法和参数。遇到不支持的方法时以服务端返回的能力为准。
-- `diagnoseOperation` 接受 `workspaceId` 和 `operationId`，返回已完成步数、是否记录过派发、故障类别和建议处置。桌面工作区面板也可预览并保存同一份脱敏 JSON。结果为 `check_site_result` 时先用页面的业务结果核实是否生效。
+- `getOperation` 在失败时自动返回脱敏的 `diagnostic`，其他状态可加 `diagnostic:true`，包含已完成步数、是否记录过派发、故障类别和建议处置。桌面工作区面板也可预览并保存同一份脱敏 JSON。结果为 `check_site_result` 时先用页面的业务结果核实是否生效。
 
 下载事件为 `origin_denied` 时，在 `getWorkspace.blockedOrigins` 核对实际文件来源。确认后用 `grantOrigin` 授予该来源的 `download` 权限，仅允许接收附件。再次下载前先检查已有文件。单标签授权不支持扩展来源。
 
 当 `observe` 返回 `blockedRequests` 或 `getWorkspace` 返回 `blockedOrigins` 时，先核对来源和资源类型。用户或 Agent 取得当前工作区控制权后，可用 `grantOrigin` 传入最新 `controlGeneration`、完整 `origin` 和 `scope`。`resource` 只放行图片、字体、样式和媒体，`navigation` 才允许文档和脚本等完整站点能力。授权后重新 `observe` 或重新执行原操作。
 
-<!-- source-sha256: 6a94082de64d8661307d580ad7bba77aeafb593693b2297c3f280462f193e8e9 -->
+<!-- source-sha256: 3e113140aff2f182274f958cd1b94f390330cce69cc7a82c05ef64ac98952bfe -->

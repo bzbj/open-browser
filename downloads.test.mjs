@@ -49,8 +49,8 @@ test('two Chromium workspaces download distinct PDFs with the same filename, aut
   const sdk = new OpenBrowserClient();
   const admin = (m,p)=>localRequest(socketPath,adminTokenPath,'/v1/admin',m,p);
   const make = async key=>{
-    const {workspaceId} = await sdk.createWorkspace({name:key,allowedOrigins:[origin]});
-    const page = await sdk.openPage(workspaceId,origin+'/?key='+key);
+    const {workspaceId} = await sdk.workspace({method:'createWorkspace', params:{name:key,allowedOrigins:[origin]}});
+    const page = await sdk.open({workspaceId, url:origin+'/?key='+key});
     const tab = app.sharedContext.pages().find(item=>item.url()===origin+'/?key='+key);
     return {key,workspaceId,page,tab};
   };
@@ -63,7 +63,7 @@ test('two Chromium workspaces download distinct PDFs with the same filename, aut
       operationId:crypto.randomUUID(),actions:[{kind:'click',ref}]});
     while (['queued','running'].includes(receipt.state)) {
       await delay(40);
-      receipt = await sdk.getOperation(task.workspaceId,receipt.operationId);
+      receipt = await sdk.activity({method:'getOperation', params:{workspaceId:task.workspaceId, operationId:receipt.operationId}});
     }
     if (expectCompletion) assert.equal(receipt.state,'completed',name+' '+JSON.stringify(receipt));
     return receipt;
@@ -73,7 +73,7 @@ test('two Chromium workspaces download distinct PDFs with the same filename, aut
     Promise.all([click(a,'Download report'),click(b,'Download report')])
   ]);
   const temporary = await Promise.all(files.map(f=>f.path()));
-  const get = task=>sdk.call('listDownloads',{workspaceId:task.workspaceId});
+  const get = task=>sdk.files({method:'listDownloads', params:{workspaceId:task.workspaceId}});
   async function ready(task) {
     for(let n=0;n<80;n++){const [file]=await get(task);if(file?.state==='kept')return file;await delay(50);}
     assert.fail('file not ready');
@@ -89,19 +89,19 @@ test('two Chromium workspaces download distinct PDFs with the same filename, aut
   assert.deepEqual(await readFile(temporary[0]),reports.get('alpha'));
   assert.deepEqual(await readFile(temporary[1]),reports.get('beta'));
   const entry = (task,id)=>({workspaceId:task.workspaceId,downloadId:id});
-  await assert.rejects(sdk.call('cancelDownload',entry(b,first.downloadId)),{code:'download_not_found'});
+  await assert.rejects(sdk.files({method:'cancelDownload', params:entry(b,first.downloadId)}),{code:'download_not_found'});
   const grantee = await admin('pair',{name:'readonly'});
   const grantToken = path.join(state,'reader.token');await writeFile(grantToken,grantee.token);
   await admin('grant',{principalId:grantee.principalId,workspaceId:a.workspaceId,permission:'read'});
   const viewer = new OpenBrowserClient({tokenPath:grantToken});
-  assert.deepEqual(await viewer.call('listDownloads',{workspaceId:a.workspaceId}),[first]);
-  await assert.rejects(viewer.call('listDownloads',{workspaceId:b.workspaceId}),{code:'workspace_not_found'});
-  await assert.rejects(viewer.call('cancelDownload',entry(a,first.downloadId)),{code:'forbidden'});
+  assert.deepEqual(await viewer.files({method:'listDownloads', params:{workspaceId:a.workspaceId}}),[first]);
+  await assert.rejects(viewer.files({method:'listDownloads', params:{workspaceId:b.workspaceId}}),{code:'workspace_not_found'});
+  await assert.rejects(viewer.files({method:'cancelDownload', params:entry(a,first.downloadId)}),{code:'forbidden'});
   await assert.rejects(localRequest(socketPath,tokenPath,'/v1/call','keepDownload',entry(a,first.downloadId)),{code:'forbidden'});
 
   assert.ok(first.outputId);
-  assert.deepEqual((await sdk.listOutputs(a.workspaceId)).map(o=>o.id),[first.outputId]);
-  assert.deepEqual((await sdk.listOutputs(b.workspaceId)).map(o=>o.id),[second.outputId]);
+  assert.deepEqual((await sdk.files({method:'listOutputs', params:{workspaceId:a.workspaceId}})).map(o=>o.id),[first.outputId]);
+  assert.deepEqual((await sdk.files({method:'listOutputs', params:{workspaceId:b.workspaceId}})).map(o=>o.id),[second.outputId]);
   const ui = await app.sharedContext.newPage();
   await ui.goto('chrome-extension://'+extensionId+'/popup.html');
   // The popup loads workspaces after navigation. Both reports have the same
@@ -117,34 +117,34 @@ test('two Chromium workspaces download distinct PDFs with the same filename, aut
   assert.ok(saved.path.startsWith(path.join(state,'open-browser-deliveries',a.workspaceId,first.downloadId)+path.sep));
   assert.deepEqual(await readFile(saved.path),reports.get('alpha'));
   assert.equal(saved.output.parts[0].mimeType,'application/pdf');
-  const outputs = await sdk.call('listOutputs',{workspaceId:a.workspaceId});
+  const outputs = await sdk.files({method:'listOutputs', params:{workspaceId:a.workspaceId}});
   assert.deepEqual(outputs,[saved.output]);
   const target=await sdk.observe(a.page);
   const prepare={...a.page,origin:new URL(a.tab.url()).origin,documentId:target.documentId,
     controlGeneration:target.controlGeneration,outputId:saved.output.id};
-  await assert.rejects(viewer.prepareUpload(prepare),{code:'forbidden'});
-  await assert.rejects(sdk.prepareUpload({...prepare,outputId:second.outputId}),{code:'output_not_found'});
-  const file=await sdk.prepareUpload(prepare);
+  await assert.rejects(viewer.files({method:'prepareUpload', params:prepare}),{code:'forbidden'});
+  await assert.rejects(sdk.files({method:'prepareUpload', params:{...prepare,outputId:second.outputId}}),{code:'output_not_found'});
+  const file=await sdk.files({method:'prepareUpload', params:prepare});
   assert.equal(file.name,first.filename);
   assert.equal(file.size,reports.get('alpha').length);
-  assert.deepEqual(await sdk.listUploads(a.workspaceId),[file]);
-  assert.deepEqual(await viewer.listOutputs(a.workspaceId),[saved.output]);
-  assert.equal((await viewer.readOutput(a.workspaceId,saved.output.id,{limit:64*1024})).done,true);
-  const firstChunk = await sdk.call('readOutput',{workspaceId:a.workspaceId,outputId:saved.output.id,limit:32});
+  assert.deepEqual(await sdk.files({method:'listUploads', params:{workspaceId:a.workspaceId}}),[file]);
+  assert.deepEqual(await viewer.files({method:'listOutputs', params:{workspaceId:a.workspaceId}}),[saved.output]);
+  assert.equal((await viewer.files({method:'readOutput', params:{workspaceId:a.workspaceId, outputId:saved.output.id, limit:64*1024}})).done,true);
+  const firstChunk = await sdk.files({method:'readOutput', params:{workspaceId:a.workspaceId,outputId:saved.output.id,limit:32}});
   assert.equal(firstChunk.bytes,32);
   assert.equal(firstChunk.done,false);
-  const remainder = await sdk.call('readOutput',{workspaceId:a.workspaceId,outputId:saved.output.id,offset:firstChunk.nextOffset,limit:64*1024});
+  const remainder = await sdk.files({method:'readOutput', params:{workspaceId:a.workspaceId,outputId:saved.output.id,offset:firstChunk.nextOffset,limit:64*1024}});
   assert.equal(Buffer.concat([Buffer.from(firstChunk.data,'base64'),Buffer.from(remainder.data,'base64')]).compare(reports.get('alpha')),0);
   await click(b,'Other origin',false);
   assert.equal(otherRequests,0);
   assert.equal((await get(b)).length,1);
-  assert.ok((await sdk.getWorkspace(b.workspaceId)).blockedOrigins.some(item => item.origin === otherOrigin && item.reason === 'origin_denied'));
-  await assert.rejects(sdk.call('cancelDownload',entry(b,second.downloadId)),{code:'download_already_kept'});
-  assert.equal((await sdk.finishWorkspace(a.workspaceId,[],'finish-a')).state,'completed');
-  assert.deepEqual(await sdk.listOutputs(a.workspaceId),[saved.output]);
-  const afterFinish = await sdk.readOutput(a.workspaceId,saved.output.id,{limit:64*1024});
+  assert.ok((await sdk.workspace({method:'getWorkspace', params:{workspaceId:b.workspaceId}})).blockedOrigins.some(item => item.origin === otherOrigin && item.reason === 'origin_denied'));
+  await assert.rejects(sdk.files({method:'cancelDownload', params:entry(b,second.downloadId)}),{code:'download_already_kept'});
+  assert.equal((await sdk.workspace({method:'finishWorkspace', params:{workspaceId:a.workspaceId, keepPageIds:[], operationId:'finish-a'}})).state,'completed');
+  assert.deepEqual(await sdk.files({method:'listOutputs', params:{workspaceId:a.workspaceId}}),[saved.output]);
+  const afterFinish = await sdk.files({method:'readOutput', params:{workspaceId:a.workspaceId, outputId:saved.output.id, limit:64*1024}});
   assert.equal(Buffer.from(afterFinish.data,'base64').compare(reports.get('alpha')),0);
-  await sdk.closeWorkspace(b.workspaceId);
+  await sdk.workspace({method:'closeWorkspace', params:{workspaceId:b.workspaceId}});
   for (const file of temporary) await assert.rejects(stat(file),{code:'ENOENT'});
   assert.deepEqual(await readFile(saved.path),reports.get('alpha'));
   assert.deepEqual([...downloads.entries()].sort(),[['alpha',1],['beta',1]]);
@@ -165,27 +165,27 @@ test('two Chromium workspaces download distinct PDFs with the same filename, aut
     const failure = artifact.failure();
     const [started] = await get(active);
     assert.equal(started.state,'receiving');
-    assert.equal((await sdk.cancelDownload(active.workspaceId,started.downloadId)).state,'cancelled');
+    assert.equal((await sdk.files({method:'cancelDownload', params:{workspaceId:active.workspaceId, downloadId:started.downloadId}})).state,'cancelled');
     assert.match(await failure,/cancel/i);
     await assert.rejects(app.hostCall('keepDownload',entry(active,started.downloadId)),{code:'download_not_ready'});
     assert.equal((await get(active))[0].state,'cancelled');
   });
   await Promise.all([click(active,'Large export'),cancellation]);
-  await sdk.closeWorkspace(active.workspaceId);
+  await sdk.workspace({method:'closeWorkspace', params:{workspaceId:active.workspaceId}});
 
   const late = await make('late');
   let lateDownloads = 0;
   late.tab.on('download',()=>lateDownloads++);
   // Start the request as the page would after an asynchronous form callback.
   // The fixture withholds attachment headers until after delivery.
-  const before = await sdk.getWorkspace(late.workspaceId);
+  const before = await sdk.workspace({method:'getWorkspace', params:{workspaceId:late.workspaceId}});
   const denied = late.tab.waitForEvent('requestfailed',{predicate:r=>r.url().endsWith('/late'),timeout:8000});
   await late.tab.evaluate(()=>{setTimeout(()=>document.querySelector('[href="/late"]').click(),0);});
   for(let n=0;!lateResponse && n<80;n++) await delay(25);
   assert.ok(lateResponse);
-  const finish = sdk.finishWorkspace(late.workspaceId,[late.page.pageId],'finish-late');
+  const finish = sdk.workspace({method:'finishWorkspace', params:{workspaceId:late.workspaceId, keepPageIds:[late.page.pageId], operationId:'finish-late'}});
   for(let n=0;n<80;n++) {
-    const current = await sdk.getWorkspace(late.workspaceId).catch(()=>null);
+    const current = await sdk.workspace({method:'getWorkspace', params:{workspaceId:late.workspaceId}}).catch(()=>null);
     if (!current || current.controlGeneration !== before.controlGeneration) break;
     await delay(20);
   }

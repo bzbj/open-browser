@@ -36,7 +36,7 @@ test('layered observations separate background context, exact controls, clipping
   const call=(method,params)=>svc.call(method,params,'test');
   for(const kind of ['visible','custom','scroll','fixed','clip']) await t.test(kind,async()=>{
     const {workspaceId}=await call('createWorkspace',{name:kind});
-    const handle=await call('openPage',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/'+kind});
+    const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/'+kind});
     const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
     const view=await call('observe',{...handle,brief:true});
     assert.equal(view.foreground?.name,'Excel');
@@ -58,7 +58,7 @@ test('layered observations separate background context, exact controls, clipping
     assert.equal(button.geometry.scrollable,kind==='scroll');
     const reader=await call('observeReadOnly',{...handle,expand:['background','geometry']});
     assert.equal(reader.elements[0].ref,undefined);
-    const {nextCursor}=await call('eventCursor',{workspaceId});
+    const {nextCursor}=await call('listEvents',{workspaceId,cursorOnly:true});
     const operationId=randomUUID();
     await call('act',{...handle,documentId:expanded.documentId,controlGeneration:expanded.controlGeneration,
       operationId,actions:[{kind:'click',ref:button.ref}]});
@@ -114,7 +114,7 @@ test('brief observation groups landmarks, preserves every control, scopes deltas
       <section aria-label="History">${Array.from({length:150},(_,i)=>'<button>Row '+i+'</button>').join('')}</section>
       <section aria-label="Billing">
         <button onclick="document.querySelector('[role=status]').textContent='Saved'">Apply</button>
-        <button onclick="location.href='/report.csv'">Export</button>
+        <button onclick="setTimeout(()=>location.href='/report.csv',300)">Export</button>
         <button>Ignore</button>
       </section>
       <div role="status">Pending</div><section data-open-browser-private aria-label="Private">
@@ -125,7 +125,7 @@ test('brief observation groups landmarks, preserves every control, scopes deltas
   t.after(async()=>{await svc.shutdown();await browser.close();server.closeAllConnections();server.close();});
   const call=(method,params)=>svc.call(method,params,'owner');
   const {workspaceId}=await call('createWorkspace',{name:'Overview'});
-  const handle=await call('openPage',{workspaceId,url:'http://127.0.0.1:'+server.address().port});
+  const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port});
   const first=await call('observe',{...handle,brief:true});
   assert.deepEqual(first.overview.areas,[{name:'History',controls:150},{name:'Billing',controls:3}]);
   assert.deepEqual(first.overview.alerts,['Pending']);
@@ -135,6 +135,8 @@ test('brief observation groups landmarks, preserves every control, scopes deltas
   const names=[];
   for(let page=first;page;page=page.nextCursor && await call('observe',{...handle,cursor:page.nextCursor})) {
     names.push(...page.elements.map(el=>el.name));
+    if(page===first) await svc.workspaces.get(workspaceId).pages.get(handle.pageId).page.evaluate(()=>
+      document.querySelectorAll('button')[100].focus());
     assert.ok(names.length<=153);
   }
   assert.equal(new Set(names).size,153);
@@ -143,7 +145,7 @@ test('brief observation groups landmarks, preserves every control, scopes deltas
   assert.match(billing.text,/Export/);
   assert.doesNotMatch(billing.text,/Row|Pending/);
   assert.deepEqual(billing.elements.map(el=>el.name),['Apply','Export','Ignore']);
-  const {receipt}=await call('observeAndAct',{...scope,operationId:randomUUID(),observeAfter:'delta',waitMs:4000,
+  const {receipt}=await call('act', {observeBefore:true,...scope,operationId:randomUUID(),observeAfter:'delta',waitMs:4000,
     actions:[{kind:'click',ref:billing.elements[0].ref}]});
   assert.equal(receipt.state,'completed',receipt.error);
   assert.deepEqual(receipt.delta.alerts,['Saved']);
@@ -173,6 +175,28 @@ test('brief observation groups landmarks, preserves every control, scopes deltas
     section=section.nextCursor && await call('observe',{...handle,cursor:section.nextCursor});
   }
   assert.equal(new Set(all).size,523);
+  await tab.page.evaluate(()=>{
+    document.body.insertAdjacentHTML('beforeend',
+      '<aside role="dialog" style="position:fixed;top:0;right:0;background:white"><button>Chat</button></aside>'+
+      '<output>Pending</output>');
+    document.querySelector('[aria-label="Billing"] button').onclick=()=>{
+      document.querySelector('output').textContent='Done';
+    };
+  });
+  const panel=await call('observe',{...handle,brief:true});
+  assert.equal(panel.overview.layer,'page');
+  assert.equal((await call('observe',{...handle,locator:{role:'button',name:'Apply'}})).match.status,'unique');
+  await tab.page.evaluate(()=>document.querySelector('section').remove());
+  await tab.page.evaluate(()=>document.querySelector('output').before('x'.repeat(620)));
+  const short=await call('observe',{...handle,brief:true});
+  assert.doesNotMatch(JSON.stringify(short),/x{500}/);
+  const operationId=randomUUID();
+  await call('act',{...handle,documentId:short.documentId,controlGeneration:short.controlGeneration,operationId,
+    actions:[{kind:'click',ref:short.elements.find(el=>el.name==='Apply').ref}],observeAfter:'delta'});
+  const update=await call('getOperation',{workspaceId,operationId,waitMs:4000});
+  assert.equal(update.delta.textChanged,true);
+  assert.match(update.delta.text,/Done/);
+  assert.ok(update.delta.text.length<=480);
   const download=async(name,timeoutMs)=>{
     const view=await call('observe',{...handle,locator:{role:'button',name}});
     assert.equal(view.match.status,'unique');

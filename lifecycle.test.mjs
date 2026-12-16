@@ -84,14 +84,16 @@ test('Google Search verification pauses only managed work and survives unrelated
   assert.equal(blocked.activity.securityChallenge?.provider,'google');
   const recovery=async()=> (await service.call('getRecoverySummary',{workspaceId:ws.id},'owner')).pages;
   assert.equal(blocked.nextAction,'handOff');
-  assert.equal((await service.call('listWorkspaces',{},'owner'))[0].nextAction,'handOff');
+  assert.equal((await service.call('getWorkspace',{},'owner'))[0].nextAction,'handOff');
   assert.deepEqual((await recovery()).map(p=>[p.next,p.nextAction]),[['handOff','handOff']]);
   assert.equal(blocked.pages[0].readyForAgent,false);
   assert.doesNotMatch(JSON.stringify(blocked),/private-search|private-token/);
   const receipt = {operationId:'submit', state:'outcome_unknown', error:'inspect_before_retry'};
   ws.operations.set(receipt.operationId, {pageId:tab.id, receipt});
   const read = () => service.call('getOperation', {...handle,operationId:receipt.operationId}, 'owner');
-  assert.deepEqual(await read(), {...receipt, needsHumanVerification:true, nextAction:'handOff'});
+  const {diagnostic} = await read();
+  assert.equal(diagnostic.nextAction,'check_site_result');
+  assert.deepEqual(await read(), {...receipt, diagnostic, needsHumanVerification:true, nextAction:'handOff'});
   const other=add(ws,search);
   other.page.commit('https://www.google.com/search?q=another');
   assert.throws(()=>service.requireControl(ws,ws.generation),{code:'human_verification_required'});
@@ -103,7 +105,7 @@ test('Google Search verification pauses only managed work and survives unrelated
   assert.equal(ws.mode,'human');
   tab.page.commit(search);
   assert.equal((await service.returnToAgent(ws)).mode,'agent');
-  assert.deepEqual(await read(), receipt);
+  assert.deepEqual(await read(), {...receipt,diagnostic});
   assert.equal((await state()).nextAction,'reattachPage');
   assert.ok((await recovery()).every(p=>p.next==='observe' && p.nextAction==='reattachPage'));
   for (const url of ['https://www.google.com.example.test/sorry/index', 'https://example.test/sorry/index',
@@ -137,7 +139,7 @@ test('a pending Google verification stops the same client replaying a search in 
   let navigations = 0;
   service.open = async ws => ({workspaceId:ws.id,pageId:String(++navigations)});
   const search = (target=url, owner='owner') => service.call('open',{name:'Search',url:target},owner);
-  const openPage = () => service.call('openPage',{workspaceId,url},'owner');
+  const openPage = () => service.call('open',{workspaceId,url},'owner');
   const blocked = {code:'human_verification_required'};
   await assert.rejects(search(),blocked);
   await assert.rejects(openPage(),blocked);
@@ -150,7 +152,7 @@ test('a pending Google verification stops the same client replaying a search in 
   await assert.rejects(search(addressBar.replace('suggestion','another')),blocked);
   assert.equal(navigations,0);
   assert.equal(service.workspaces.size,2);
-  assert.doesNotMatch(JSON.stringify(await service.call('listWorkspaces',{},'owner')),/private|temporary/);
+  assert.doesNotMatch(JSON.stringify(await service.call('getWorkspace',{},'owner')),/private|temporary/);
   await search(url,'another-owner');
   await search(url+'&start=10');
   await search(url+'&udm=2');
@@ -393,8 +395,8 @@ test('100 real action, timeout, retry and handoff rounds preserve receipts and k
   });
   const call=(m,p,actor='owner')=>service.call(m,p,'owner',actor);
   const ws=await call('createWorkspace',{name:'测试任务',allowedOrigins:[origin]});
-  const work=await call('openPage',{workspaceId:ws.workspaceId,url:origin});
-  const another=await call('openPage',{workspaceId:ws.workspaceId,url:origin});
+  const work=await call('open',{workspaceId:ws.workspaceId,url:origin});
+  const another=await call('open',{workspaceId:ws.workspaceId,url:origin});
   const internal=service.workspaces.get(ws.workspaceId);
   const page=internal.pages.get(work.pageId).page;
   let expected=0, last;
@@ -626,7 +628,7 @@ test('a lost response after a real click stays unknown and redelivery does not r
   });
   const call = (method, params) => service.call(method, params, 'owner');
   const {workspaceId} = await call('createWorkspace',{name:'测试任务'});
-  const page = await call('openPage',{workspaceId,url:'http://127.0.0.1:'+server.address().port});
+  const page = await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port});
   const view = await call('observe',page);
   const workspace = service.workspaces.get(workspaceId);
   const tab = workspace.pages.get(page.pageId);
@@ -730,7 +732,7 @@ test('diagnosis and paged exports preserve owner, workspace, expiry and independ
   }
   store.db.exec("UPDATE events SET expires=0 WHERE operationId='op-3' AND kind='dispatch'");
   for (let i = 0; i < 13; i++)
-    assert.equal(store.diagnose('a','one','op-' + i).dispatchRecorded, i % 2 === 1 && i !== 3);
+    assert.equal(store.receiptDetails('a',{workspaceId:'one',operationId:'op-'+i,diagnostic:true},store.get('a','one','op-'+i).receipt).diagnostic.dispatchRecorded, i % 2 === 1 && i !== 3);
   const all = store.exportHistory('a','one');
   assert.equal(all.operations.length, 13);
   assert.equal(all.events.length, 18);

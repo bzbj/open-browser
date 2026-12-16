@@ -210,7 +210,9 @@ export async function restoreApprovedTabs(engine, registry) {
         origin:row.origin},row.owner,'desktop');
       if ((await identify(match.page, {timeoutMs:wakeIdentifyTimeoutMs}))?.entry !== row.entry || !ws.offer) throw Error('navigation_changed');
       ws.offer.restoredPageId = row.page;
-      await registry.call(engine,row.owner,'adoptCurrentTab',{workspaceId:row.task,adoptionToken:offer.adoptionToken});
+      await registry.call(engine,row.owner,'workspace',{
+        method:'adoptCurrentTab', params:{workspaceId:row.task,adoptionToken:offer.adoptionToken}
+      });
     } catch {
       consume.run(row.task);
       if (ws) await engine.call('closeWorkspace',{workspaceId:row.task},row.owner);

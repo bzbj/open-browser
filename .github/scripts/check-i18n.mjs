@@ -70,10 +70,13 @@ export function checkSource(file, source, catalogue) {
       }
       if (web && node.type === 'AssignmentExpression' && ['textContent','innerText','placeholder','title','ariaLabel'].includes(node.left.property?.name))
         unmarked(literal(node.right), line);
+      if (file === 'api-contract.mjs' && node.type === 'CallExpression' && ['register','group'].includes(node.callee.name)) {
+        const definitions = node.arguments[node.callee.name === 'group' ? 2 : 0];
+        if (definitions.type === 'ObjectExpression')
+          for (const prop of definitions.properties) requireMessage(literal(prop.value.elements[0]), prop.loc.start.line);
+      }
       // These catalogues also contain protocol schema literals or non-text badge styles.
       if (node.type === 'VariableDeclarator' && node.init?.type === 'ObjectExpression') {
-        if (file === 'api-contract.mjs' && node.id.name === 'definitions')
-          for (const prop of node.init.properties) requireMessage(literal(prop.value.elements[0]), prop.loc.start.line);
         if (file === 'browser-extension/tab-action.js' && node.id.name === 'actionStates')
           for (const prop of node.init.properties) for (const index of [0,2]) {
             const value = literal(prop.value.elements[index]);

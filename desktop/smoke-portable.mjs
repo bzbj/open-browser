@@ -1,3 +1,4 @@
+import { toolRequest } from '../api-contract.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -27,6 +28,7 @@ async function shutdown() {
   try { return await stopped; } finally { clearTimeout(timeout); }
 }
 async function cli(method, params = {}) {
+  if (!method.startsWith('admin.')) ({method, params} = toolRequest(method, params));
   const command = spawn(runtime, [path.join(app, 'cli.mjs'), method], { env, cwd: state, stdio: ['pipe', 'pipe', 'inherit'] });
   const exit = once(command, 'close');
   let result = '';
@@ -56,10 +58,10 @@ try {
   assert.equal(connection.browser,'ready');
   assert.equal(connection.externalCUA,'unverified');
   const w = await cli('createWorkspace', { name: 'Portable verification' });
-  const page = await cli('openPage', { workspaceId: w.workspaceId, url: 'http://127.0.0.1:' + site.address().port });
+  const page = await cli('open', { workspaceId: w.workspaceId, url: 'http://127.0.0.1:' + site.address().port });
   assert.match((await cli('observe', page)).text, /Package smoke test/);
   await cli('closeWorkspace', { workspaceId: w.workspaceId });
-  assert.deepEqual(await cli('listWorkspaces'), []);
+  assert.deepEqual(await cli('getWorkspace'), []);
   assert.equal((await shutdown())[0], 0);
   console.log('Packaged runtime, Chromium, extension bridge, local service and CLI passed.');
 } finally {

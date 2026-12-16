@@ -130,7 +130,7 @@ test('two tenants, two Chromium nodes, lease fencing, site-side recovery without
   await assert.rejects(bob('renew',aArgs),{code:'session_not_found'});
   await assert.rejects(api('tenant-a','review',{tenant:'tenant-a',sessionId:sessionA},true), {code:'forbidden'});
   await assert.rejects(alice('renew',{...aArgs,lease:'wrong'}), {code:'invalid_lease'});
-  const open = (client,args,id,url) => client('openPage',{...args,operationId:id,params:{url}});
+  const open = (client,args,id,url) => client('open',{...args,operationId:id,params:{url}});
   await assert.rejects(bob('receipt',{sessionId:sessionA,operationId:'login'}),{code:'session_not_found'});
   await assert.rejects(alice('act',{...aArgs,operationId:'bad',params:{actions:[]}}),{code:'invalid_actions'});
   assert.equal((await alice('receipt',{...aArgs,operationId:'bad'})).state,'failed');

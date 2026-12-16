@@ -98,7 +98,8 @@ test('restoreApprovedTabs bounds identify timeout, wakes deferred match, and res
         return { run: id => { if (sql.includes('WHERE task=?')) consumed.push(id); } };
       },
     },
-    async call(_engine, owner, method, params) {
+    async call(_engine, owner, tool, {method,params}) {
+      assert.equal(tool,'workspace');
       adopted.push({ owner, method, params, restoredPageId: workspaces.get(params.workspaceId)?.offer?.restoredPageId });
     },
   };
@@ -161,14 +162,14 @@ test('Chromium session restore recovers a deep-background approved tab within re
   const cdp = await ctx.newCDPSession(tabs[1]);
   const { targetInfo } = await cdp.send('Target.getTargetInfo');
   await cdp.detach();
-  const ws = await api.createWorkspace({ name: 'Background resume' });
+  const ws = await api.workspace({method:'createWorkspace', params:{ name: 'Background resume' }});
   const bound = await app.hostCall('offerCurrentTab', {
     workspaceId: ws.workspaceId,
     targetId: targetInfo.targetId,
     origin,
     bindOnApproval: true,
   });
-  const before = await api.reattachPage(bound);
+  const before = await api.workspace({method:'reattachPage', params:bound});
   for (let i = 4; i < 8; i++) await tabs[i].bringToFront();
   await app.close();
 
@@ -176,9 +177,9 @@ test('Chromium session restore recovers a deep-background approved tab within re
   app = await startApplication({ mode: 'chromium', headless: true });
   const restartMs = Date.now() - startedAt;
   assert.ok(restartMs < 10_000, `expected restart under 10s readiness budget, got ${restartMs}ms`);
-  const workspaces = await api.listWorkspaces();
+  const workspaces = await api.workspace({method:'getWorkspace'});
   assert.deepEqual(workspaces.map(item => item.workspaceId), [ws.workspaceId]);
-  const fresh = await api.reattachPage(bound);
+  const fresh = await api.workspace({method:'reattachPage', params:bound});
   assert.equal(fresh.pageId, bound.pageId);
   assert.notEqual(fresh.controlGeneration, before.controlGeneration);
   assert.match(fresh.text, /Page \/tab-1/);

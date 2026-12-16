@@ -1,3 +1,4 @@
+import { toolRequest } from './api-contract.mjs';
 import { t as msg } from './i18n.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -20,6 +21,7 @@ test('paired Skill clients deliver the human-edited result once and read redacte
   const baseEnv = {...process.env, OPEN_BROWSER_USE_SOURCE:'1'};
   delete baseEnv.OPEN_BROWSER_CLIENT_TOKEN_FILE;
   async function cli(method, params = {}, client) {
+    if (!method.startsWith('admin.')) ({method, params} = toolRequest(method, params));
     const child = spawn(packaged ? process.execPath : 'skills/open-browser/scripts/open-browser',
       packaged ? [path.join(packaged,'cli.mjs'),method] : [method],{env:{...baseEnv,
       ...(client && {OPEN_BROWSER_CLIENT_TOKEN_FILE:path.join(dir,client)})}});
@@ -60,9 +62,9 @@ test('paired Skill clients deliver the human-edited result once and read redacte
   const a = await pair('alpha'), b = await pair('bravo');
   const work = await cli('createWorkspace',{name:'测试任务',agentName:'delivery'},'alpha');
   const ws = {workspaceId:work.workspaceId};
-  const page = await cli('openPage',{...ws,url},'alpha');
-  await cli('openPage',{...ws,url:url + '/working'},'alpha');
-  assert.deepEqual(await cli('listWorkspaces',{},'bravo'),[]);
+  const page = await cli('open',{...ws,url},'alpha');
+  await cli('open',{...ws,url:url + '/working'},'alpha');
+  assert.deepEqual(await cli('getWorkspace',{},'bravo'),[]);
   await assert.rejects(cli('observe',page,'bravo'),{code:'workspace_not_found'});
   const delegate = {principalId:b.principalId,...ws};
   await cli('admin.grant',{...delegate,permission:'read'});
@@ -117,5 +119,5 @@ test('paired Skill clients deliver the human-edited result once and read redacte
   await cli('admin.clearHistory',ws);
   await assert.rejects(cli('getOperation',{...ws,operationId:'deliver'},'alpha'),{code:'workspace_not_found'});
   await cli('admin.revokeClient',{principalId:a.principalId});
-  await assert.rejects(cli('listWorkspaces',{},'alpha'),{code:'forbidden'});
+  await assert.rejects(cli('getWorkspace',{},'alpha'),{code:'forbidden'});
 });

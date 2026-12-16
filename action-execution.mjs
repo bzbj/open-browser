@@ -243,7 +243,7 @@ function outcomeAfter(before, after, computed) {
     ...Object.fromEntries(observationStateKeys.filter(key => value[key] !== undefined).map(key => [key,value[key]])),
   };
   return { documentId: after.documentId, verifiedAt: new Date().toISOString(),
-    textChanged: delta.textChanged, ...(delta.text && {text:delta.text.slice(0,512)}),
+    textChanged: delta.textChanged, ...(delta.textPartial && {textPartial:true}), ...(delta.text && {text:delta.text.slice(0,512)}),
     ...(delta.alerts && {alerts:delta.alerts}), ...(delta.layer && {layer:delta.layer}),
     ...(delta.changed && {changed:delta.changed.slice(0,64).map(trim)}),
     added:delta.added.slice(0,64).map(trim),

@@ -1,3 +1,4 @@
+import { toolRequest } from '../api-contract.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -11,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 
 async function cli(method, params = {}) {
+  if (!method.startsWith('admin.')) ({method, params} = toolRequest(method, params));
   const windows = process.platform === 'win32';
   const child = spawn(windows ? process.execPath : path.join(root, 'skills/open-browser/scripts/open-browser'),
     windows ? [path.join(root, 'cli.mjs'), method] : [method], { cwd: root });
@@ -30,7 +32,7 @@ async function runCase(name, testCase, service) {
   async function open(url) {
     const { workspaceId } = await cli('createWorkspace', { name, agentName: 'open-browser-test' });
     workspaces.push(workspaceId);
-    const page = await cli('openPage', { workspaceId, url });
+    const page = await cli('open', { workspaceId, url });
     return {
       page,
       observe: () => cli('observe', page),

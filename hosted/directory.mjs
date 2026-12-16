@@ -1,3 +1,4 @@
+import { toolRequest } from '../api-contract.mjs';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -13,7 +14,7 @@ const strings = /^[a-zA-Z0-9_-]{1,80}$/;
 const rejectedBeforeDispatch = new Set(['invalid_params', 'invalid_url', 'invalid_actions', 'stale_control', 'stale_document',
   'origin_denied', 'page_not_found', 'queue_full', 'operation_limit', 'workspace_under_user_control']);
 const sessionKey = (tenant, sessionId) => hash(JSON.stringify([tenant, sessionId]));
-const writeMethods = new Set(['openPage','act','finishWorkspace','closeWorkspace']);
+const writeMethods = new Set(['open','act','finishWorkspace','closeWorkspace']);
 function fail(code) { throw Object.assign(new Error(code), {code}); }
 
 export class Directory {
@@ -55,7 +56,7 @@ export class Directory {
           res.resume();
         });
         req.once('error', reject);
-        req.end(JSON.stringify({ method: 'capabilities', params: {} }));
+        req.end(JSON.stringify({ method: 'activity', params: {method:'capabilities'} }));
       });
       identity = hash(token);
     } catch { identity = null; }
@@ -103,7 +104,7 @@ export class Directory {
     this.change("INSERT INTO sessions(id,public_id,tenant,node,incarnation,create_digest,state) VALUES(?,?,?,?,?,?,'creating')",id,sessionId,tenant,node.id,node.incarnation,digest);
     this.inFlight.add(id);
     try {
-      const ws=await node.api.createWorkspace({allowedOrigins,resourceOrigins,name,agentName});
+      const ws=await node.api.workspace({method:'createWorkspace', params:{allowedOrigins,resourceOrigins,name,agentName}});
       this.change("UPDATE sessions SET workspace=?,state=CASE WHEN state='creating' THEN 'live' ELSE state END WHERE id=?",ws.workspaceId,id);
     } catch (error) {
       if (['invalid_params', 'invalid_url', 'workspace_limit', 'task_name_required'].includes(error.code)) {
@@ -177,8 +178,9 @@ export class Directory {
         ? {...params, pageId: params.pageId || 'invalid', documentId: params.documentId || 'invalid',
           controlGeneration: params.controlGeneration || 'invalid'}
         : params;
-      const result=await node.api.call(method,{...forwarded,workspaceId:row.workspace,
+      const request = toolRequest(method,{...forwarded,workspaceId:row.workspace,
         ...(['act','finishWorkspace'].includes(method) && {operationId})});
+      const result=await node.api.call(request.method, request.params);
       const current=this.row(tenant,row.id);
       if(current.state!=='live') return this.receipt(current,operationId);
       const state=result.state || 'completed';
@@ -216,7 +218,7 @@ export class Directory {
     const node=this.nodes.get(row.node);
     if(row.state==='live' && active.has(op.status) && this.healthy(node)) {
       try {
-        const value=await node.api.getOperation(row.workspace,id);
+        const value=await node.api.activity({method:'getOperation', params:{workspaceId:row.workspace, operationId:id}});
         if(terminal.has(value.state) && this.row(row.tenant,row.id).state==='live')
           this.settle(row,id,op.method,value.state);
         op.status=value.state;
@@ -239,7 +241,7 @@ export class Directory {
       let nodeReceipt;
       if(row.workspace && row.pending && this.healthy(node)) {
         try {
-          const result=await node.api.getOperation(row.workspace,row.pending);
+          const result=await node.api.activity({method:'getOperation', params:{workspaceId:row.workspace, operationId:row.pending}});
           nodeReceipt={state:result.state,completedSteps:result.completedSteps};
         } catch { /* Unavailable receipt leaves the review pending. */ }
       }
@@ -251,7 +253,7 @@ export class Directory {
     // worker has lost the old context; an application-level absence is expected.
     if (!row.workspace && node.incarnation === row.incarnation) fail('restart_node_to_retire_unknown_workspace');
     if(row.workspace) {
-      try { await node.api.closeWorkspace(row.workspace); }
+      try { await node.api.workspace({method:'closeWorkspace', params:{workspaceId:row.workspace}}); }
       catch(error) { if(error.code!=='workspace_not_found') throw error; }
     }
     this.change("UPDATE sessions SET state='archived',lease=NULL,expires=0,decision=? WHERE id=? AND state='review'",decision,row.id);

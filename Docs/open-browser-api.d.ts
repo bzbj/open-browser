@@ -1,4 +1,4 @@
-/** v0.1 SDK and host contracts. All IDs are opaque and scoped by the service. */
+/** SDK and host contracts. All IDs are opaque and scoped by the service. */
 export interface PageHandle {
   workspaceId: string;
   pageId: string;
@@ -17,14 +17,15 @@ export interface WorkspaceInfo {
   scope:'workspace'|'single_tab';
   pageAvailability:'managed'|'closed'|'unregistered'|'sync_pending';
   nextAction:'wait_for_sync'|'reattachPage'|'request_tab_selection'|'wait_for_agent_control'|'handOff';
-  pages: ReadonlyArray<PageHandle & { readyForAgent:boolean; ownership:'user'|'agent'; syncState:'synced'|'not_required'|'sync_pending'; syncRevision:number; lastSyncedAt:number|null; documentId:string; origin: string; title: string; openerPageId?:string; openedByOperationId?:string }>;
+  /** Manual takeover is per tab. Use the page generation for page operations. */
+  pages: ReadonlyArray<PageHandle & { mode:WorkspaceInfo['mode']; controlGeneration:string; unlockPending?:boolean; readyForAgent:boolean; ownership:'user'|'agent'; syncState:'synced'|'not_required'|'sync_pending'; syncRevision:number; lastSyncedAt:number|null; documentId:string; origin: string; title: string; openerPageId?:string; openedByOperationId?:string }>;
   activity: WorkspaceActivity;
   blockedOrigins?: Array<{origin:string; scope:'resource'|'navigation'|'download'; reason:string; resourceType:string}>;
 }
 
 export interface WorkspaceOperation {
   pageId?: string;
-  kind: 'openPage' | 'observe' | 'act' | 'captureVisual' | 'adoptCurrentTab' | 'canvasSnapshot';
+  kind: 'open' | 'observe' | 'act' | 'captureVisual' | 'adoptCurrentTab' | 'canvasSnapshot';
   state: OperationReceipt['state'];
   completedSteps: number;
   totalSteps: number;
@@ -74,6 +75,9 @@ export interface OpenOptions extends CreateWorkspaceOptions {
 }
 
 export interface ObserveOptions {
+  /** Start with up to 12 controls and 480 characters. Pass only the page handle and cursor to continue. */
+  brief?: boolean;
+  area?: string;
   locator?: {role:string; name:string; within?: {role:string;name:string}};
   includeFrames?: boolean;
   frameControls?: boolean;
@@ -82,7 +86,13 @@ export interface ObserveOptions {
   region?: VisualRect;
   cursor?: string;
 }
+export type ObservationExpansion = 'geometry'|'background'|'screenshot'|'options';
+export interface InspectOptions extends ObserveOptions {
+  expand?: ObservationExpansion[];
+}
 export interface ObservedElement {
+  area?: string;
+  geometry?: {bounds:VisualRect; hit:boolean; inViewport:boolean; scrollable:boolean};
   ref?: string;
   role: string;
   name: string;
@@ -128,6 +138,12 @@ interface CanvasAccess {
   visual?:'captureVisual';
 }
 export interface PageObservation extends PageHandle {
+  overview?: {title:string; viewport:{width:number;height:number}; layer:'dialog'|'page';
+    areas?:Array<{name:string;controls:number}>; controls?:number; partial?:boolean; alerts?:string[];
+    expand:ObservationExpansion[]; headings?:string[]; hasFrames?:boolean; dialogOverflow?:boolean};
+  background?: {text:string; truncated:boolean};
+  screenshot?: VisualFrame;
+  screenshotError?: string;
   canvas?:CanvasAccess & {inspect:'canvasSnapshot'};
   /** Unique identifier for this observation payload. */
   observationId: string;
@@ -171,7 +187,7 @@ export type PageAction =
   | {kind:'spatial';frameId:string;action:SpatialAction}
   | { kind:'setChecked'; ref:string; checked:boolean }
   | { kind: 'select'; ref:string; value:string }
-  | ({ kind:'wait'; timeoutMs?:number } & ({text:string}|{url:string}|{element:Pick<ObservedElement,'role'|'name'|'checked'|'pressed'|'expanded'|'selected'>}|{absent:{role:string;name:string}}|{navigation:'commit'}))
+  | ({ kind:'wait'; timeoutMs?:number } & ({text:string}|{url:string}|{element:Pick<ObservedElement,'role'|'name'|'checked'|'pressed'|'expanded'|'selected'>}|{absent:{role:string;name:string}}|{navigation:'commit'}|{download:{state:'kept';filename?:string}}))
   | { kind: 'click'; ref: string }
   | { kind: 'doubleClick'|'hover'; ref: string }
   | { kind: 'press'; ref: string; key: string }
@@ -197,7 +213,9 @@ export interface WorkflowRequest {
   timeoutMs?: number;
 }
 
+export type OperationDiagnostic = {version:1;state:string;phase?:OperationReceipt['phase'];totalSteps?:number;completedSteps:number;dispatchRecorded:boolean;category:string;nextAction:string};
 export interface OperationReceipt {
+  diagnostic?:OperationDiagnostic;
   pageId?:string;
   /** Live verification on this page. The original submission outcome still applies. */
   needsHumanVerification?:true;
@@ -214,12 +232,13 @@ export interface OperationReceipt {
   error?: string;
   obstruction?:{targetBounds:{x:number;y:number;width:number;height:number};element:string;inDialog:boolean;inputGuard:string;cause:'foreground_dialog'|'element_intercepts_pointer'|'unknown';nextAction:'inspect_dialog'|'observe_target';obstructionBounds?:{x:number;y:number;width:number;height:number};dialogBounds?:{x:number;y:number;width:number;height:number}};
   observation?: PageObservation;
-  delta?: {changed?: ObservedElement[]; textChanged:boolean; text?:string; added:Array<{role:string;name:string}>; removed:Array<{role:string;name:string}>};
+  download?: {state:'kept';downloadId:string;outputId:string};
+  delta?: {textPartial?:boolean;alerts?:string[];layer?:'dialog'|'page';changed?: ObservedElement[]; textChanged:boolean; text?:string; added:Array<{role:string;name:string}>; removed:Array<{role:string;name:string}>};
   /** Set when observeAfter could not reuse the pre-action document or cursor scope. */
   scopeStatus?: 'scope_changed';
   scopeChanged?: boolean;
   /** Bounded, redacted post-action result retained for recovery and history. */
-  outcome?: {after: {documentId:string;verifiedAt:string;textChanged?:boolean;text?:string;
+  outcome?: {after: {documentId:string;verifiedAt:string;textPartial?:boolean;alerts?:string[];layer?:'dialog'|'page';textChanged?:boolean;text?:string;
     changed?:ObservedElement[];added:Array<{role:string;name:string}>;removed:Array<{role:string;name:string}>}};
   dialogIds?: string[];
   openedPageIds?: string[];
@@ -229,39 +248,101 @@ export interface OperationReceipt {
   credentialRef?: string;
 }
 
-/** CLI and MCP call this surface through the same SDK. */
-export interface OpenBrowserV1 {
-  capabilities(options?:{signal?:AbortSignal;probeBrowser?:boolean}): Promise<{connection?:{service:'ready';browser:'ready'|'unavailable';engineVersion?:string;externalCUA:'unverified'};version:number;contractVersion?:number;packageVersion?:string;runtime?:'native-cdp'|string;packaged?:boolean;buildProfile?:'stable'|'dev'|string;methods?:readonly string[];limits?:Readonly<Record<string,number>>;privacy?:{
+/** Each entry pairs an operation's input with its result. */
+interface WorkspaceOperations {
+  getWorkspace: [{workspaceId:string;profileId?:string} | Record<string,never>, WorkspaceInfo | WorkspaceInfo[]];
+  createWorkspace: [CreateWorkspaceOptions, WorkspaceInfo];
+  listOrdinaryTabs: [Record<string,never>, Array<{tabId:string; title:string; origin:string}>];
+  moveTabToWorkspace: [{workspaceId:string;tabId:string}, PageHandle];
+  adoptCurrentTab: [{workspaceId:string;adoptionToken:string}, PageHandle];
+  reattachPage: [PageHandle & {waitMs?:number}, PageObservation];
+  grantOrigin: [{workspaceId:string;controlGeneration:string;origin:string;scope:'resource'|'navigation'|'download'}, unknown];
+  handOff: [{workspaceId:string}, WorkspaceInfo];
+  previewFinish: [{workspaceId:string;keepPageIds:string[]}, {previewId:string; keptPageIds:string[]; closedPageIds:string[]}];
+  finishWorkspace: [{workspaceId:string;keepPageIds:string[];operationId:string;previewId?:string}, OperationReceipt];
+  closeWorkspace: [{workspaceId:string}, { workspaceId: string; closed: true }];
+}
+
+interface PageOperations {
+  captureVisual: [PageHandle & {region?:VisualRect;ref?:string;liveCanvas?:boolean}, VisualFrame];
+  canvasSnapshot: [PageHandle, PageHandle & {documentId:string; controlGeneration:string; snapshotVersion:string;
+    adapter:'react-flow'|'chat'|'open-browser-canvas-bridge'|'unsupported'; semanticStatus:'available'|'unsupported';
+    surfaces?:Array<{label:string;bounds:VisualRect}>; reason?:'canvas_without_semantic_adapter'|'no_supported_markup';
+    fallback?:CanvasAccess & {dom:'observe'}; nodes:Array<{id:string; label:string; selected:boolean}>;
+    edges:Array<{id:string; label:string; selected:boolean; source?:string; target?:string}>; messages:Array<{role:string; text:string}>;
+    attachments:Array<{label:string}>; truncated:boolean}];
+  respondDialog: [PageHandle & {controlGeneration:string;dialogId:string;accept:boolean;text?:string}, {dialogId:string;accepted:boolean}];
+}
+
+interface FilesOperations {
+  prepareUpload: [PageHandle & {origin:string;documentId:string;controlGeneration:string} &
+    ({outputId:string}|{name:string;data:string;mimeType?:string}), TaskFile];
+  listUploads: [{workspaceId:string}, TaskFile[]];
+  listDownloads: [{workspaceId:string}, WorkspaceDownload[]];
+  cancelDownload: [{workspaceId:string;downloadId:string}, WorkspaceDownload];
+  listOutputs: [{workspaceId:string}, OutputManifest[]];
+  readOutput: [{workspaceId:string;outputId:string;partName?:string;offset?:number;limit?:number}, OutputChunk];
+}
+
+interface ActivityOperations {
+  capabilities: [{probeBrowser?:boolean}, {connection?:{service:'ready';browser:'ready'|'unavailable';engineVersion?:string;externalCUA:'unverified'};version:number;contractVersion?:number;packageVersion?:string;runtime?:'native-cdp'|string;packaged?:boolean;buildProfile?:'stable'|'dev'|string;methods?:readonly string[];limits?:Readonly<Record<string,number>>;privacy?:{
     profile:'strict'|'compatibility'|string;
     telemetry:'disabled';
     chromiumServices:'reduced'|'compatibility';
     taskNetwork:'explicit-origins';
     diagnostics:'redacted';
     credentials:'memory-scoped';
-  };visual:{enabled:boolean;actions:readonly string[]}}>;
-  /** Task read access includes masked screenshots of managed pages in agent mode. */
-  captureVisual(page:PageHandle,options?:{region?:VisualRect;ref?:string;liveCanvas?:boolean}):Promise<VisualFrame>;
-  createWorkspace(options?: CreateWorkspaceOptions): Promise<WorkspaceInfo>;
-  open(options: OpenOptions): Promise<PageHandle>;
-  /** SDK convenience. Opens one URL and observes it with fresh document metadata. */
-  openAndObserve(options?: OpenOptions, observeOptions?: ObserveOptions): Promise<PageHandle & {observation: PageObservation}>;
-  listWorkspaces(): Promise<WorkspaceInfo[]>;
-  getWorkspace(workspaceId: string): Promise<WorkspaceInfo>;
-  openPage(workspaceId: string, url: string): Promise<PageHandle>;
-  adoptCurrentTab(workspaceId:string, adoptionToken:string):Promise<PageHandle>;
-  reattachPage(page:PageHandle, options?:{waitMs?:number}):Promise<PageObservation>;
-  previewFinish(workspaceId:string, keepPageIds?:string[]):Promise<{previewId:string; keptPageIds:string[]; closedPageIds:string[]}>;
-  canvasSnapshot(page:PageHandle):Promise<PageHandle & {documentId:string; controlGeneration:string; snapshotVersion:string;
-    adapter:'react-flow'|'chat'|'open-browser-canvas-bridge'|'unsupported'; semanticStatus:'available'|'unsupported';
-    surfaces?:Array<{label:string;bounds:VisualRect}>; reason?:'canvas_without_semantic_adapter'|'no_supported_markup';
-    fallback?:CanvasAccess & {dom:'observe'}; nodes:Array<{id:string; label:string; selected:boolean}>;
-    edges:Array<{id:string; label:string; selected:boolean; source?:string; target?:string}>; messages:Array<{role:string; text:string}>;
-    attachments:Array<{label:string}>; truncated:boolean}>;
-  observe(page: PageHandle & ObserveOptions): Promise<PageObservation>;
-  /** SDK convenience. Observes and queues an action batch through one service request. */
-  observeAndAct(page: PageHandle & ObserveOptions, request: {actions: readonly PageAction[];operationId?:string;waitMs?:number;observeAfter?:'full'|'delta';timeoutMs?:number}): Promise<{observation:PageObservation;receipt:OperationReceipt}>;
-  runWorkflow(page:PageHandle,request:WorkflowRequest):Promise<OperationReceipt>;
-  act(page: PageHandle, request: {
+  };visual:{enabled:boolean;actions:readonly string[]}}];
+  getOperation: [{workspaceId:string;operationId:string;waitMs?:number;diagnostic?:boolean}, OperationReceipt];
+  cancelOperation: [{workspaceId:string;operationId:string}, OperationReceipt];
+  listOperations: [{workspaceId:string;after?:number;limit?:number}, {operations:OperationReceipt[];nextCursor:number|null}];
+  waitForEvent: [{workspaceId:string;after:number;kind:'page_bound';timeoutMs?:number} | PageHandle & {after:number;kind:'dialog'|'download'|'popup';operationId?:string;timeoutMs?:number}, {event:null|{sequence:number;kind:string;state:string;pageId:string;resourceId:string;operationId?:string};nextCursor:number}];
+  listEvents: [{workspaceId:string;after?:number;limit?:number;cursorOnly?:never} | {workspaceId:string;cursorOnly:true;after?:never;limit?:never}, {
+    events:Array<{sequence:number;kind:string;state:string;actorId?:string;operationId?:string;completedSteps?:number;pixelWidth?:number;pixelHeight?:number}>;
+    nextCursor:number;
+  }];
+  listConsole: [PageHandle & {after?:number;limit?:number}, {workspaceId:string;pageId:string;documentId:string;entries:readonly ConsoleEntry[];nextCursor:number|null}];
+  getRecoverySummary: [{workspaceId:string;after?:number;objectsAfter?:number;limit?:number}, {
+    workspaceId:string; mode:WorkspaceInfo['mode']|'unavailable'; closeReason?:'explicit_close'|'idle_timeout'|'finished'|'service_shutdown'|'open_failed'|'unknown'; pages:Array<{pageId:string;origin?:string;next:'observe'|'handle_unavailable'|'handOff'|'wait_for_agent_control'; lastDisposition?:'released'|'closed'; pageAvailability:'managed'|'restorable'|'unregistered'|'closed'; nextAction:WorkspaceInfo['nextAction']}>;
+    deliveries:Array<{downloadId:string}>; outputs:Array<{outputId:string}>; operations:Array<OperationReceipt & {next:'verify_site'|'poll'|'already_completed'|'inspect_receipt'}>;
+    nextCursor:number|null; nextObjectCursor:number|null;
+  }];
+  exportWorkspaceHistory: [{workspaceId:string;operationsAfter?:number;eventsAfter?:number;limit?:number;maxItems?:number}, {
+    schemaVersion:1; workspaceId:string; exportedAt:string; retention:{retentionDays:number};
+    range:{operationsAfter:number;eventsAfter:number;limit:number;maxItems:number};
+    operations:Array<Pick<OperationReceipt,'operationId'|'pageId'|'state'|'phase'|'totalSteps'|'stepKind'|'completedSteps'|'error'|'fillOutcome'|'navigation'|'keptPageIds'|'closedPageIds'> & {outcome?: {after: Pick<NonNullable<OperationReceipt['outcome']>['after'],'documentId'|'verifiedAt'|'textChanged'|'changed'|'added'|'removed'>}}>;
+    events:Array<{sequence:number;kind:string;state:string;actorId?:string;operationId?:string;completedSteps?:number;pixelWidth?:number;pixelHeight?:number;pageId?:string;resourceId?:string}>;
+    nextOperationsCursor:number|null; nextEventsCursor:number|null; truncated:boolean;
+  }];
+}
+
+interface CallOptions { signal?: AbortSignal }
+export interface ToolSchema { name:string; description:string; inputSchema:Record<string,unknown> }
+type RequestFor<T> = {
+  [K in keyof T]: T[K] extends [infer Input, unknown]
+    ? { method:K; describe?:false } & ({} extends Input ? { params?:Input } : { params:Input })
+    : never
+}[keyof T];
+interface Group<T> {
+  (input:{method:keyof T; describe:true}, options?:CallOptions): Promise<ToolSchema>;
+  <R extends RequestFor<T> & {method:keyof T}>(input:R, options?:CallOptions):
+    Promise<R extends {method:'getWorkspace'} ? (R extends {params:{workspaceId:string}} ? WorkspaceInfo : WorkspaceInfo[])
+      : R extends {method:'listEvents';params:{cursorOnly:true}} ? {nextCursor:number}
+      : T[R['method']] extends [unknown,infer Result] ? Result : never>;
+}
+
+/** The SDK, CLI, MCP and local service share these seven tools. */
+export interface OpenBrowserV1 {
+  open(input: (OpenOptions & {workspaceId?:never}) | {workspaceId:string;url:string;name?:never}, options?: CallOptions): Promise<PageHandle>;
+  observe(input: PageHandle & InspectOptions, options?: CallOptions): Promise<PageObservation>;
+  act(input: PageHandle & ObserveOptions & {
+    operationId:string; actions:readonly PageAction[]; observeBefore:true; waitMs?:number;
+    documentId?:never; controlGeneration?:never; workflow?:never; observeAfter?:'full'|'delta'; timeoutMs?:number;
+  }, options?:CallOptions): Promise<{observation:PageObservation;receipt:OperationReceipt}>;
+  act(input: PageHandle & WorkflowRequest & {actions?:never;observeBefore?:never}, options?:CallOptions): Promise<OperationReceipt>;
+  act(input: PageHandle & {
+    observeBefore?:never;
+    workflow?:never;
     operationId: string;
     documentId: string;
     controlGeneration: string;
@@ -269,49 +350,11 @@ export interface OpenBrowserV1 {
     observeAfter?: 'full'|'delta';
     /** Wall-clock budget shared by queueing and execution, up to 60 seconds. */
     timeoutMs?: number;
-  }): Promise<OperationReceipt>;
-  /** SDK convenience. Observes immediately before acting and generates an operation ID when omitted. */
-  actAfterObserve(page: PageHandle, request: {actions: readonly PageAction[];operationId?:string;waitMs?:number;observeAfter?:'full'|'delta';timeoutMs?:number}): Promise<{observation:PageObservation;receipt:OperationReceipt}>;
-  diagnoseOperation(workspaceId:string,operationId:string):Promise<{version:1;state:string;phase?:OperationReceipt['phase'];totalSteps?:number;completedSteps:number;dispatchRecorded:boolean;category:string;nextAction:string}>;
-  getOperation(workspaceId: string, operationId: string, options?:{waitMs?:number}): Promise<OperationReceipt>;
-  finishWorkspace(workspaceId:string, keepPageIds:string[], operationId:string, previewId?:string): Promise<OperationReceipt>;
-  /** SDK convenience. Generates a fresh idempotency key for finishing a workspace. */
-  finish(workspaceId:string, keepPageIds?:string[]): Promise<OperationReceipt>;
-  respondDialog(page:PageHandle, response:{controlGeneration:string;dialogId:string;accept:boolean;text?:string}):Promise<{dialogId:string;accepted:boolean}>;
-  prepareUpload(params:PageHandle & {origin:string;documentId:string;controlGeneration:string} &
-    ({outputId:string}|{name:string;data:string;mimeType?:string})):Promise<TaskFile>;
-  listUploads(workspaceId:string):Promise<TaskFile[]>;
-  listDownloads(workspaceId:string): Promise<WorkspaceDownload[]>;
-  listConsole(page:PageHandle, options?:{after?:number;limit?:number}): Promise<{workspaceId:string;pageId:string;documentId:string;entries:readonly ConsoleEntry[];nextCursor:number|null}>;
-  listOutputs(workspaceId:string): Promise<OutputManifest[]>;
-  readOutput(workspaceId:string, outputId:string, options?:{partName?:string;offset?:number;limit?:number}): Promise<OutputChunk>;
-  cancelDownload(workspaceId:string,downloadId:string): Promise<WorkspaceDownload>;
-  getRecoverySummary(workspaceId:string, options?:{after?:number;objectsAfter?:number;limit?:number}): Promise<{
-    workspaceId:string; mode:WorkspaceInfo['mode']|'unavailable'; closeReason?:'explicit_close'|'idle_timeout'|'finished'|'service_shutdown'|'open_failed'|'unknown'; pages:Array<{pageId:string;origin?:string;next:'observe'|'handle_unavailable'|'handOff'|'wait_for_agent_control'; lastDisposition?:'released'|'closed'; pageAvailability:'managed'|'restorable'|'unregistered'|'closed'; nextAction:WorkspaceInfo['nextAction']}>;
-    deliveries:Array<{downloadId:string}>; outputs:Array<{outputId:string}>; operations:Array<OperationReceipt & {next:'verify_site'|'poll'|'already_completed'|'inspect_receipt'}>;
-    nextCursor:number|null; nextObjectCursor:number|null;
-  }>;
-  listOperations(workspaceId:string, options?:{after?:number;limit?:number}): Promise<{operations:OperationReceipt[];nextCursor:number|null}>;
-  exportWorkspaceHistory(workspaceId:string, options?:{operationsAfter?:number;eventsAfter?:number;limit?:number;maxItems?:number}): Promise<{
-    schemaVersion:1; workspaceId:string; exportedAt:string; retention:{retentionDays:number};
-    range:{operationsAfter:number;eventsAfter:number;limit:number;maxItems:number};
-    operations:Array<Pick<OperationReceipt,'operationId'|'pageId'|'state'|'phase'|'totalSteps'|'stepKind'|'completedSteps'|'error'|'fillOutcome'|'navigation'|'keptPageIds'|'closedPageIds'> & {outcome?: {after: Pick<NonNullable<OperationReceipt['outcome']>['after'],'documentId'|'verifiedAt'|'textChanged'|'changed'|'added'|'removed'>}}>;
-    events:Array<{sequence:number;kind:string;state:string;actorId?:string;operationId?:string;completedSteps?:number;pixelWidth?:number;pixelHeight?:number;pageId?:string;resourceId?:string}>;
-    nextOperationsCursor:number|null; nextEventsCursor:number|null; truncated:boolean;
-  }>;
-  eventCursor(workspaceId:string):Promise<{nextCursor:number}>;
-  waitForEvent(page:{workspaceId:string}, options:{after:number;kind:'page_bound';timeoutMs?:number}):
-    Promise<{event:null|{sequence:number;kind:string;state:string;pageId:string;resourceId:string};nextCursor:number}>;
-  waitForEvent(page:PageHandle, options:{after:number;kind:'dialog'|'download'|'popup';operationId?:string;timeoutMs?:number}):
-    Promise<{event:null|{sequence:number;kind:string;state:string;pageId:string;resourceId:string;operationId?:string};nextCursor:number}>;
-  listEvents(workspaceId:string, options?:{after?:number;limit?:number}): Promise<{
-    events:Array<{sequence:number;kind:string;state:string;actorId?:string;operationId?:string;completedSteps?:number;pixelWidth?:number;pixelHeight?:number}>;
-    nextCursor:number;
-  }>;
-  cancelOperation(workspaceId: string, operationId: string): Promise<OperationReceipt>;
-  /** Optional transfer of control. Automatic login does not require handoff. */
-  handOff(workspaceId: string): Promise<WorkspaceInfo>;
-  closeWorkspace(workspaceId: string): Promise<{ workspaceId: string; closed: true }>;
+  }, options?: CallOptions): Promise<OperationReceipt>;
+  workspace: Group<WorkspaceOperations>;
+  page: Group<PageOperations>;
+  files: Group<FilesOperations>;
+  activity: Group<ActivityOperations>;
 }
 
 /** Trusted host requests use the service's flat params objects. */

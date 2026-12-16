@@ -31,6 +31,7 @@ export function durableOutcome(outcome) {
       ...(Array.isArray(after.alerts) && {alerts:after.alerts.slice(0,3).map(boundedText)}),
       ...(boundedText(after.documentId) && {documentId: boundedText(after.documentId)}),
       ...(boundedText(after.verifiedAt) && {verifiedAt: boundedText(after.verifiedAt)}),
+      ...(after.textPartial===true && {textPartial:true}),
       ...(typeof after.textChanged === 'boolean' && {textChanged: after.textChanged}),
       ...(boundedText(after.text) && {text: boundedText(after.text)}),
       ...(Array.isArray(after.changed) && {changed: after.changed.map(outcomeElement).filter(Boolean).slice(0, 64)}),
@@ -283,15 +284,12 @@ export class ReceiptStore {
 
   }
 
-  events(owner, workspace, after = 0, limit = 50) {
+  events(owner, workspace, after = 0, limit = 50, cursorOnly = false) {
     validatePage(workspace, after, limit);
+    if (cursorOnly) return {nextCursor:this.db.prepare('SELECT COALESCE(MAX(sequence),0) AS cursor FROM events WHERE owner=? AND workspace=?')
+      .get(owner,workspace).cursor};
     const rows = this.feed.all(owner, workspace, after, Date.now(), limit);
     return {events:rows.map(eventView), nextCursor:rows.at(-1)?.sequence ?? after};
-  }
-
-  cursor(owner,workspace) {
-    return {nextCursor:this.db.prepare('SELECT COALESCE(MAX(sequence),0) AS cursor FROM events WHERE owner=? AND workspace=?')
-      .get(owner,workspace).cursor};
   }
 
   waitForEvent(owner,{workspaceId,pageId,operationId,kind,after,timeoutMs=5000}) {
@@ -331,11 +329,10 @@ export class ReceiptStore {
     });
   }
 
-  diagnose(owner, workspace, operationId) {
-    const record = this.get(owner, workspace, operationId);
-    if (!record) throw Object.assign(new Error('operation_not_found'), {code:'operation_not_found'});
-    const dispatched = this.dispatched.get(owner, workspace, operationId, Date.now());
-    return operationDiagnostic(record.receipt, Boolean(dispatched));
+  receiptDetails(owner, {workspaceId, operationId, diagnostic}, receipt) {
+    if (!diagnostic && !['failed','cancelled','outcome_unknown'].includes(receipt.state)) return receipt;
+    const dispatched = this.dispatched.get(owner, workspaceId, operationId, Date.now());
+    return {...receipt, diagnostic:operationDiagnostic(receipt, Boolean(dispatched))};
   }
 
   clear(workspace) {

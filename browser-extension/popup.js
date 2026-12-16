@@ -192,7 +192,7 @@ async function sync() {
       }
     }
     if (!contextTab && !standalone) {
-      const list = await call('listWorkspaces');
+      const list = await call('getWorkspace');
       const target = (await chrome.debugger.getTargets()).find(t => t.type === 'page' && t.tabId === popupTabId);
       const origin = URL.parse(target?.url);
       if (serial !== revision) return;
@@ -229,7 +229,7 @@ async function sync() {
       return;
     }
     el('adoption').hidden = true;
-    const list = contextTab ? (selected ? [await call('getWorkspace', {workspaceId: selected })] : []) : await call('listWorkspaces');
+    const list = contextTab ? (selected ? [await call('getWorkspace', {workspaceId: selected })] : []) : await call('getWorkspace');
     if (serial !== revision) return;
     if (contextTab && !list.some(w => w.workspaceId === selected)) { render(null); return; }
     if (!list.some(w => w.workspaceId === selected)) {

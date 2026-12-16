@@ -66,17 +66,16 @@ try {
       await service.hostCall('setCredential',{workspaceId:page.workspaceId,origin,credentialRef:'session-pass',value:'test-password'});
       const request=params(page,view,exportTemplate.steps,{password:'session-pass'});
       if(baseline) {
-        await assert.rejects(cli('runWorkflow',request),/UNKNOWN_METHOD/);
         const submit=view.elements.find(e=>e.name==='Sign in');
         await session.act(view,[{kind:'fillCredential',ref:view.elements.find(e=>e.name==='Password').ref,credentialRef:'session-pass'},
           {kind:'click',ref:submit.ref},{kind:'wait',element:{role:'link',name:'Export report'}}]);
         const fresh=await session.observe();
         await session.act(fresh,[{kind:'click',ref:fresh.elements.find(e=>e.name==='Export report').ref}]);
       } else {
-        const r=await finish(cli,page,request.operationId,await cli('runWorkflow',request));
+        const r=await finish(cli,page,request.operationId,await cli('act',request));
         assert.equal(r.state,'completed',r.error);
         assert.equal(r.completedSteps,4);
-        assert.equal((await cli('runWorkflow',request)).state,'completed');
+        assert.equal((await cli('act',request)).state,'completed');
       }
       assert.equal(exportsCount-start,1);
       const files=await cli('listDownloads',{workspaceId:page.workspaceId});
@@ -90,11 +89,10 @@ try {
         controlGeneration:view.controlGeneration,name:'fixture.txt',data:Buffer.from(fileContents).toString('base64')});
       const request=params(page,view,uploadTemplate.steps,{attachment:grant.fileId});
       if(baseline) {
-        await assert.rejects(cli('runWorkflow',request),/UNKNOWN_METHOD/);
         await session.act(view,[{kind:'upload',ref:view.elements.find(e=>e.name==='Upload attachment').ref,fileId:grant.fileId},
           {kind:'wait',element:{role:'checkbox',name:'Verified',checked:true}}]);
       } else {
-        const result=await finish(cli,page,request.operationId,await cli('runWorkflow',request));
+        const result=await finish(cli,page,request.operationId,await cli('act',request));
         assert.equal(result.state,'completed',result.error);
         assert.equal(result.completedSteps,2);
       }
@@ -107,24 +105,24 @@ try {
       for(const [route,code] of [['/ambiguous','target_ambiguous'],['/changed','target_missing']]) {
         const s=await open(origin+route);
         const request=params(s.page,await s.observe(),[{kind:'click',target:bind('Save')}]);
-        const receipt=await finish(cli,s.page,request.operationId,await cli('runWorkflow',request));
+        const receipt=await finish(cli,s.page,request.operationId,await cli('act',request));
         assert.equal(receipt.error,code);assert.equal(receipt.completedSteps,0);
       }
       const secondOrigin='http://localhost:'+server.address().port;
       const extra=await cli('createWorkspace',{name:'Workflow origins',agentName:'workflow-eval',allowedOrigins:[origin,secondOrigin]});
       try {
-        const page=await cli('openPage',{workspaceId:extra.workspaceId,url:origin+'/redirect'});
+        const page=await cli('open',{workspaceId:extra.workspaceId,url:origin+'/redirect'});
         const req=params(page,await cli('observe',page),[
           {kind:'click',target:{role:'link',name:'Switch'}},
           {kind:'click',target:bind('Archive')}]);
-        const result=await finish(cli,page,req.operationId,await cli('runWorkflow',req));
+        const result=await finish(cli,page,req.operationId,await cli('act',req));
         assert.equal(result.error,'workflow_origin_changed');
         assert.equal(result.completedSteps,1);
       } finally {await cli('closeWorkspace',{workspaceId:extra.workspaceId});}
       const s=await open(origin+'/handoff'),view=await s.observe();
       const request=params(s.page,view,[{kind:'click',target:bind('Start')},
         {kind:'expect',target:bind('Ready'),timeoutMs:5000},{kind:'click',target:bind('Save')}]);
-      await cli('runWorkflow',request);
+      await cli('act',request);
       let receipt;
       for(let i=0;i<60;i++){
         receipt=await cli('getOperation',{workspaceId:s.page.workspaceId,operationId:request.operationId});

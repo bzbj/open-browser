@@ -34,20 +34,20 @@ test('studio tracks external work, groups by state and keeps the chosen workspac
     const groupRow = (group, id) => ui.getByRole('group', { name: group, exact: true })
       .locator('[data-workspace-id="' + id + '"]');
 
-    const a = await api.createWorkspace({ name: '有待补充的任务' });
-    const first = await api.openPage(a.workspaceId, app.studio.demoUrl);
+    const a = await api.workspace({method:'createWorkspace', params:{ name: '有待补充的任务' }});
+    const first = await api.open({workspaceId:a.workspaceId, url:app.studio.demoUrl});
     await groupRow(msg("Idle"), a.workspaceId).click();
     await ui.locator('#pages').selectOption(first.pageId);
-    const secondA = await api.openPage(a.workspaceId, app.studio.demoUrl);
+    const secondA = await api.open({workspaceId:a.workspaceId, url:app.studio.demoUrl});
     await ui.locator('#pages option[value="' + secondA.pageId + '"]').waitFor({ state: 'attached' });
     assert.equal(await ui.locator('#pages').inputValue(), first.pageId);
 
     site.listen(0, '127.0.0.1');
     await once(site, 'listening');
-    const b = await api.createWorkspace({ name: '并发任务' });
+    const b = await api.workspace({method:'createWorkspace', params:{ name: '并发任务' }});
     const url = 'http://127.0.0.1:' + site.address().port;
-    const firstB = await api.openPage(b.workspaceId, url);
-    opening = api.openPage(b.workspaceId, url + '/second');
+    const firstB = await api.open({workspaceId:b.workspaceId, url});
+    opening = api.open({workspaceId:b.workspaceId, url:url + '/second'});
     await Promise.race([entered.promise, opening]);
     await ui.bringToFront();
     await groupRow(msg("Agent running"), b.workspaceId).waitFor();
@@ -60,16 +60,14 @@ test('studio tracks external work, groups by state and keeps the chosen workspac
     const before = await api.observe(first);
     const field = before.elements.find(el => el.name === msg("Password"));
     assert.ok(field);
-    const { operationId } = await api.act(first, {
-      operationId: 'missing-local-password', documentId: before.documentId,
+    const { operationId } = await api.act({operationId: 'missing-local-password', documentId: before.documentId,
       controlGeneration: before.controlGeneration,
-      actions: [{ kind: 'fillCredential', ref: field.ref, credentialRef: 'account.password' }],
-    });
+      actions: [{ kind: 'fillCredential', ref: field.ref, credentialRef: 'account.password' }], ...first});
     await groupRow(msg("Needs attention"), a.workspaceId).waitFor();
     await ui.locator('#credential-view').waitFor();
     assert.match(await ui.locator('#credential-ref').innerText(), /account\.password/);
     assert.match(await ui.locator('#credential-origin').innerText(), /127\.0\.0\.1/);
-    assert.equal((await api.getOperation(a.workspaceId, operationId)).error, 'credential_required');
+    assert.equal((await api.activity({method:'getOperation', params:{workspaceId:a.workspaceId, operationId}})).error, 'credential_required');
     await groupRow(msg("Idle"), b.workspaceId).click();
     assert.equal(await ui.locator('#credential-view').isVisible(), false);
     await groupRow(msg("Needs attention"), a.workspaceId).click();
@@ -78,7 +76,7 @@ test('studio tracks external work, groups by state and keeps the chosen workspac
     await groupRow(msg("Idle"), a.workspaceId).waitFor();
     assert.equal(await ui.locator('#credential-view').isVisible(), false);
 
-    await api.handOff(a.workspaceId);
+    await api.workspace({method:'handOff', params:{workspaceId:a.workspaceId}});
     await ui.bringToFront();
     await groupRow(msg("Take over"), a.workspaceId).waitFor();
     await assert.rejects(api.observe(first));
@@ -89,7 +87,7 @@ test('studio tracks external work, groups by state and keeps the chosen workspac
     assert.equal(after.pageId, before.pageId);
     assert.notEqual(after.controlGeneration, before.controlGeneration);
     assert.equal(await ui.locator('#workspace-name').innerText(), a.name);
-    await api.closeWorkspace(b.workspaceId);
+    await api.workspace({method:'closeWorkspace', params:{workspaceId:b.workspaceId}});
     await groupRow(msg("Idle"), b.workspaceId).waitFor({ state: 'detached' });
     assert.equal(await ui.locator('#workspace-name').innerText(), a.name);
   } finally {

@@ -60,7 +60,7 @@ node --test service.integration.test.mjs
 - 浏览器使用 open-browser 自有资料，与个人 Chrome 隔离。同一份桌面资料下，普通标签和工作区可以共享同站 Cookie。需要分开两个账号时，用 `OPEN_BROWSER_PROFILE` 分别启动两份资料。
 - 默认 `strict` 配置限制 Chromium 的后台服务。受管页默认以首次打开的站点为访问范围，也可以用 `allowedOrigins` 指定站点，用 `resourceOrigins` 单独授权图片、字体等资源。普通标签使用 Chromium 自身的网络设置。
 - 站点凭据按工作区和来源保存在服务内存中。观察结果会遮盖已绑定的凭据和常见令牌格式。网页正文仍可能包含业务信息，外部 Agent 是否把观察结果发送给模型由其客户端决定。
-- 默认配置不启用产品遥测、广告脚本或远程账号服务。可用 `node cli.mjs capabilities` 查看实际配置，用 `node benchmarks/privacy-audit.mjs` 在本机复核回环任务的连接。Chromium 自身可能在启动阶段访问内置服务，详见[隐私与开源审计](Docs/open-browser隐私与开源审计.md)。
+- 默认配置不启用产品遥测、广告脚本或远程账号服务。可用 `echo '{"method":"capabilities"}' | node cli.mjs activity` 查看实际配置，用 `node benchmarks/privacy-audit.mjs` 在本机复核回环任务的连接。Chromium 自身可能在启动阶段访问内置服务，详见[隐私与开源审计](Docs/open-browser隐私与开源审计.md)。
 
 ## SDK、CLI 与 MCP
 
@@ -75,7 +75,7 @@ Agent 使用 [open-browser Skill](skills/open-browser/SKILL.md) 时，通过 `sk
 
 需要 URL 形式 MCP 配置时，可运行 `open-browser-mcp-http`。它只监听本机回环地址 `/mcp`，默认读取当前 profile 的 token 作为 Bearer 认证，端口可用 `OPEN_BROWSER_MCP_HTTP_PORT` 设置。
 
-先打开应用或执行 `npm start`。在项目根目录运行 `node cli.mjs createWorkspace` 创建工作区，运行 `node cli.mjs listWorkspaces` 查看结果。带参数的命令通过标准输入传入 JSON。`node cli.mjs --help` 列出全部方法。
+先启动应用或执行 `npm start`。用 `node cli.mjs --schema` 查看七个入口，用 `echo '{"method":"getWorkspace"}' | node cli.mjs workspace` 列出工作区。
 
 只打开一个明确网址时，Agent 可以用一次 `open` 调用创建工作区并打开页面。该快捷入口使用 Chromium 的正常页面网络，避免跨域 CSS、脚本、字体和图片造成页面失真。Agent 观察和操作仍绑定到目标工作区与来源。需要严格来源隔离时，使用 `createWorkspace`。
 
@@ -83,7 +83,7 @@ Agent 使用 [open-browser Skill](skills/open-browser/SKILL.md) 时，通过 `sk
 printf '%s\n' '{"url":"https://example.org","name":"网页检查"}' | node cli.mjs open
 ```
 
-SDK 还提供 `openAndObserve(options)`、`observeAndAct(page, { actions })`、`actAfterObserve(page, { actions })` 和 `finish(workspaceId, keepPageIds)`。观察和动作可以通过一次服务请求完成，同时仍使用最新文档 ID、控制代次、工作区权限和幂等操作回执。
+接口版本 3 统一为 7 个入口、32 项操作。SDK、CLI、MCP 和本地服务需一起升级。`open` 传 `name` 新建任务，传 `workspaceId` 在已有任务开页。`workspace` 的 `getWorkspace` 不传 ID 时列出工作区，传 ID 时查详情。`act` 接受已观察的动作、`observeBefore:true` 先观察再执行，或带来源限制的 `workflow`。重试沿用原 `operationId`。`activity` 的 `getOperation` 在失败时附带诊断，`listEvents` 加 `cursorOnly:true` 可单独读取游标。
 
 连续任务可以运行 `open-browser session`，按行发送带 `id`、`method` 和 `params` 的 JSON。该模式复用一个 Node 客户端和本地连接，减少每个动作的进程启动成本。
 
@@ -93,15 +93,20 @@ SDK 还提供 `openAndObserve(options)`、`observeAndAct(page, { actions })`、`
 node --input-type=module <<'JS'
 import { OpenBrowserClient } from './sdk.mjs';
 const api = new OpenBrowserClient();
-const { workspaceId } = await api.createWorkspace({ name: 'SDK 试用' });
+const { workspaceId } = await api.workspace({method:'createWorkspace', params:{name: 'SDK 试用'}});
 try {
-  const page = await api.openPage(workspaceId, 'https://example.org');
+  const page = await api.open({workspaceId, url:'https://example.org'});
   console.log((await api.observe(page)).text);
 } finally {
-  await api.closeWorkspace(workspaceId);
+  await api.workspace({method:'closeWorkspace', params:{workspaceId}});
+  api.close();
 }
 JS
 ```
+
+目标明确时可按 `name` 或 `locator` 直接查找。探索时用 `api.observe({...page, brief:true})` 获取优先控件、提示和命名区域。传入 `area` 可展开该区域。Agent 可直接选控件、用 `nextCursor` 翻页，或按 `overview.expand` 展开细节。遇到弹窗，可传 `expand:["geometry","background"]` 查看控件位置和只读背景。截图按需获取。
+
+七个入口都接受相同格式的 JSON 对象。直接调用 `open`、`observe`、`act`。其余操作通过 `workspace`、`page`、`files` 或 `activity` 调用。向 `files` 传 `{"method":"listDownloads","params":{"workspaceId":"…"}}` 查询下载，传 `{"method":"listDownloads","describe":true}` 只查参数。CLI 会话示例为 `{"id":1,"method":"workspace","params":{"method":"getWorkspace"}}`。
 
 MCP 客户端使用 stdio。下面的示例假设已把应用移到 `/Applications`。直接运行 `dist` 内的应用时，将两处路径替换为应用包的绝对路径。
 
@@ -140,7 +145,7 @@ OPEN_BROWSER_PROFILE=personal node service.mjs --chromium
 
 ```sh
 printf '%s\n' '{"name":"检查助手","tokenFile":"/tmp/open-browser-reviewer.token"}' | node cli.mjs admin.pair
-OPEN_BROWSER_CLIENT_TOKEN_FILE=/tmp/open-browser-reviewer.token node cli.mjs listWorkspaces
+echo '{"method":"getWorkspace"}' | OPEN_BROWSER_CLIENT_TOKEN_FILE=/tmp/open-browser-reviewer.token node cli.mjs workspace
 printf '%s\n' '{"principalId":"客户端ID","workspaceId":"工作区ID","permission":"read"}' | node cli.mjs admin.grant
 printf '%s\n' '{"principalId":"客户端ID","workspaceId":"工作区ID"}' | node cli.mjs admin.revoke
 ```
@@ -155,7 +160,7 @@ Agent 控制期间从获准站点发起的下载会自动交付给任务，有�
 
 ### 视觉操作、负载与协作
 
-本机管理员可以运行 `node cli.mjs admin.scheduler` 查看进程内执行槽、待处理数、累计等待及执行时间。每个工作区最多容纳 128 个在途请求，每个服务合计 512 个，等待执行槽的工作区轮流获得机会。同页动作按请求顺序执行。默认并发为 4；部署者可在启动服务前设置 `OPEN_BROWSER_LOW_MEMORY_MIB`。系统可用内存低于该值时减半并发，超过 1.5 倍时恢复，设为 0 使用固定并发。浏览器使用项目专属的资料。恢复浏览会话不会将其他普通标签页授权给 Agent。
+本机管理员可以运行 `node cli.mjs admin.scheduler` 查看进程内执行槽、待处理数、累计等待及执行时间。每个工作区最多容纳 128 个在途请求，每个服务合计 512 个，等待执行槽的工作区轮流获得机会。同页动作按请求顺序执行。默认并发为 4；部署者可在启动服务前设置 `OPEN_BROWSER_LOW_MEMORY_MIB`。系统可用内存低于该值时减半并发，超过 1.5 倍时恢复，设为 0 使用固定并发。浏览器使用项目专属的资料。恢复后的普通网页仍可被同一资料中的 Agent 发现和移入任务。
 
 视觉截图与空间动作的 CLI 用法见 [open-browser Skill](skills/open-browser/SKILL.md)。双节点部署、租户密钥和派发结果待核实的处理见[托管服务说明](hosted/README.md)。桌面隐私与性能实测见[评测指南](Docs/open-browser任务评测指南.md)。
 

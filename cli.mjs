@@ -6,7 +6,8 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { readBodyText } from './request-body.mjs';
 import { socketPath, adminTokenPath } from './paths.mjs';
-import { localRequest, agentMethods, OpenBrowserClient, OpenBrowserError } from './sdk.mjs';
+import { localRequest, agentMethods, tools, OpenBrowserClient, OpenBrowserError } from './sdk.mjs';
+import { resolveTool } from './api-contract.mjs';
 import { errorEnvelope, parameterDetails } from './error-envelope.mjs';
 
 function usage() {
@@ -20,16 +21,16 @@ ${t("Available methods: {0}", commands)}
 ${t("Quick start")}
   echo '{"url":"https://example.org","name":"${task}"}' | open-browser open
   echo '{"workspaceId":"WORKSPACE_ID","pageId":"PAGE_ID"}' | open-browser observe
-  echo '{"workspaceId":"WORKSPACE_ID","operationId":"finish-UNIQUE-ID","keepPageIds":[]}' | open-browser finishWorkspace
+  echo '{"method":"finishWorkspace","params":{"workspaceId":"WORKSPACE_ID","operationId":"finish-UNIQUE-ID","keepPageIds":[]}}' | open-browser workspace
 
   open-browser --json <method>   # ${t("Print {result} or {error} to stdout and exit nonzero on failure.")}
   open-browser session           # ${t("Read one JSON request per line until stdin closes.")}
-  open-browser --schema          # ${t("Show method names and parameter schemas.")}
+  open-browser --schema [method] # ${t("Show method names and parameter schemas.")}
   open-browser skill             # ${t("Show the skill guide for this package.")}
 
-  echo '{"name":"${task}","agentName":"${t("Research assistant")}"}' | node cli.mjs createWorkspace
-  node cli.mjs listWorkspaces
-  echo '{"workspaceId":"WORKSPACE_ID","url":"https://example.org"}' | node cli.mjs openPage
+  echo '{"method":"createWorkspace","params":{"name":"${task}","agentName":"${t("Research assistant")}"}}' | node cli.mjs workspace
+  echo '{"method":"getWorkspace"}' | node cli.mjs workspace
+  echo '{"workspaceId":"WORKSPACE_ID","url":"https://example.org"}' | node cli.mjs open
 
 ${t("Errors include code, message, optional details and nextAction. Parameter details contain a safe path, reason and minimal example. After a timeout, query getOperation with the original operationId.")}
 ${t("Local admin commands: {0}", 'admin.pair, admin.list, admin.grant, admin.revoke, admin.revokeClient, admin.clearHistory, admin.scheduler, admin.setPixelPermission')}
@@ -53,13 +54,13 @@ export async function readParams(input = process.stdin) {
     parameterDetails('$', 'must contain one JSON object')); }
 }
 
-async function sessionMain() {
+export async function sessionMain(prepare) {
   const api = new OpenBrowserClient({ fallbackName: 'CLI session' });
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   try {
     for await (const line of input) {
       let id = null;
-      let response;
+      let response, starting = false;
       try {
         let frame;
         try { frame = JSON.parse(line); }
@@ -71,9 +72,17 @@ async function sessionMain() {
           throw new OpenBrowserError('INVALID_PARAMS', t("A session request needs an id, a method and a params object."),
             parameterDetails('$', 'requires id, method and params fields'));
         }
+        // Schema requests are local, even at the start of a detached session.
+        if (prepare && !resolveTool(frame.method, frame.params).schema) {
+          starting = true;
+          await prepare();
+          prepare = undefined;
+          starting = false;
+        }
         const result = await api.call(frame.method, frame.params ?? {});
         response = { id, result: result ?? null };
       } catch (error) {
+        if (starting) throw error;
         response = {id, error: errorDetail(error)};
       }
       if (!process.stdout.write(JSON.stringify(response) + '\n')) await once(process.stdout, 'drain');
@@ -102,8 +111,9 @@ async function execute(args, paramsForRequest) {
     return '';
   }
   if (method === '--schema') {
-    const { tools } = await import('./api-contract.mjs');
-    return JSON.stringify(tools, null, 2) + '\n';
+    if (extra.length>1 || (extra.length && !agentMethods.includes(extra[0])))
+      throw new OpenBrowserError('UNKNOWN_METHOD',t("Unknown agent API method."));
+    return JSON.stringify(extra.length ? tools.find(tool=>tool.name===extra[0]) : tools, null, 2) + '\n';
   }
   if (method === 'skill') {
     if (extra.length) throw new OpenBrowserError('INVALID_PARAMS', t("skill takes no additional arguments."),
@@ -142,7 +152,7 @@ async function execute(args, paramsForRequest) {
     parameterDetails('$.method', 'must name a supported API method'));
   const params = await paramsForRequest();
   const api = new OpenBrowserClient({ fallbackName: 'CLI' });
-  try { return json(method === 'capabilities' ? await api.capabilities({probeBrowser:params.probeBrowser===true}) : await api.call(method, params)); }
+  try { return json(await api.call(method, params)); }
   finally { api.close(); }
 }
 

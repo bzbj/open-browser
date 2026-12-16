@@ -49,7 +49,7 @@ test('workspace observation and scoped network permissions in Chromium', async t
   const call = (method, params) => service.call(method, params, 'fixture');
   const ws = await call('createWorkspace', { name: '测试任务', allowedOrigins: [root, frame] });
   await allowFixtureLoopback(service.workspaces.get(ws.workspaceId).context, root);
-  const handle = await call('openPage', { workspaceId: ws.workspaceId, url: root });
+  const handle = await call('open', { workspaceId: ws.workspaceId, url: root });
   // openPage waits for the main document commit. Exercise frame privacy
   // only after the visible child has actually finished navigating.
   const livePage = service.workspaces.get(ws.workspaceId).pages.get(handle.pageId).page;
@@ -94,14 +94,14 @@ test('workspace observation and scoped network permissions in Chromium', async t
   await t.test('resource-only grant loads CSS and keeps script, document and credential scopes closed', async () => {
     const context = service.workspaces.get(ws.workspaceId).context;
     await context.addCookies([{url:assets,name:'existing_session',value:'private'}]);
-    const h = await call('openPage', {workspaceId: ws.workspaceId, url: root + '/fresh'});
+    const h = await call('open', {workspaceId: ws.workspaceId, url: root + '/fresh'});
     const view = await call('observe', h);
     assert.ok(requests.includes('/style.css'));
     assert.ok(passiveHeaders.every(h => !h.cookie && !h.authorization && !h.referer));
     assert.ok(!(await context.cookies(assets)).some(c => c.name === 'asset_tracking'));
     assert.ok(!requests.includes('/run.js') && !requests.includes('/denied-frame'));
     assert.ok(view.blockedRequests.some(r => r.resourceType === 'script'));
-    await assert.rejects(call('openPage', {workspaceId: ws.workspaceId, url: assets}), {code: 'origin_denied'});
+    await assert.rejects(call('open', {workspaceId: ws.workspaceId, url: assets}), {code: 'origin_denied'});
     await assert.rejects(call('setCredential', {workspaceId: ws.workspaceId, origin: assets,
       credentialRef: 'x', value: 'test'}), {code: 'origin_denied'});
   });
@@ -109,7 +109,7 @@ test('workspace observation and scoped network permissions in Chromium', async t
     const other = await call('createWorkspace', { name: '测试任务', allowedOrigins: [root], resourceOrigins: [assets]});
     await allowFixtureLoopback(service.workspaces.get(other.workspaceId).context, root);
     const seen = requests.length;
-    await call('openPage', {workspaceId: other.workspaceId, url: root});
+    await call('open', {workspaceId: other.workspaceId, url: root});
     // openPage resolves on commit. The parser may not have requested CSS yet.
     for (let i = 0; i < 100 && !requests.slice(seen).includes('/style.css'); i++) await delay(20);
     assert.ok(requests.slice(seen).includes('/style.css'));
@@ -189,7 +189,7 @@ test('workspace observation and scoped network permissions in Chromium', async t
   await t.test('navigation approval is specific to the blocked destination', async () => {
     const w = await workspace();
     await grant(assets,'navigation',w.controlGeneration);
-    const opened = await call('openPage',{workspaceId:ws.workspaceId,url:assets});
+    const opened = await call('open',{workspaceId:ws.workspaceId,url:assets});
     assert.ok(opened.pageId);
   });
 });
@@ -225,7 +225,7 @@ test('native labels expose actionable visible targets and keep private names and
   });
   const call=(method,params)=>service.call(method,params,'owner');
   const {workspaceId}=await call('createWorkspace',{name:'测试任务',allowedOrigins:[origin]});
-  const page=await call('openPage',{workspaceId,url:origin});
+  const page=await call('open',{workspaceId,url:origin});
   const owner=await call('observe',page), reader=await call('observeReadOnly',page);
   for(const view of [owner,reader]) {
     assert.deepEqual(view.elements.map(({role,name})=>[role,name]),[
@@ -259,7 +259,7 @@ test('semantic pointer actions preserve real event order and state', async t => 
   });
   const call = (method, params) => service.call(method, params, 'pointer-test');
   const workspace = await call('createWorkspace', { name: '测试任务', allowedOrigins:[origin]});
-  const page = await call('openPage', {workspaceId:workspace.workspaceId, url:origin});
+  const page = await call('open', {workspaceId:workspace.workspaceId, url:origin});
   const view = await call('observe', page);
   const ref = name => view.elements.find(element => element.name === name).ref;
   async function act(action) {
@@ -283,7 +283,7 @@ test('semantic pointer actions preserve real event order and state', async t => 
   assert.equal(await site.locator('#scroll').evaluate(node => node.scrollTop > 0), true);
 });
 
-test('observeAndAct keeps the requested observation scope for action deltas', async t => {
+test('act with observeBefore keeps the requested observation scope for action deltas', async t => {
   const siblings = Array.from({length:50}, (_, index) => `<button>Sibling ${index + 1}</button>`).join('');
   const server = createServer((_req, res) => res.writeHead(200, {'content-type':'text/html'}).end(
     '<button id="apply" aria-pressed="false" onclick="this.setAttribute(\'aria-pressed\',\'true\')">Apply</button>' + siblings));
@@ -296,9 +296,9 @@ test('observeAndAct keeps the requested observation scope for action deltas', as
   });
   const call = (method, params) => service.call(method, params, 'scope-test');
   const workspace = await call('createWorkspace', {name:'Scoped delta', allowedOrigins:[origin]});
-  const page = await call('openPage', {workspaceId:workspace.workspaceId, url:origin});
+  const page = await call('open', {workspaceId:workspace.workspaceId, url:origin});
   const before = await call('observe', {...page, name:'Apply'});
-  const result = await call('observeAndAct', {
+  const result = await call('act', {observeBefore:true,
     ...page, name:'Apply', operationId:randomUUID(),
     actions:[{kind:'click', ref:before.elements[0].ref}], observeAfter:'delta', waitMs:3000,
   });
@@ -327,7 +327,7 @@ test('observation exposes and operates common ARIA controls', async t => {
   });
   const call = (method, params) => service.call(method, params, 'aria-test');
   const workspace = await call('createWorkspace', {name:'ARIA controls', allowedOrigins:[origin]});
-  const page = await call('openPage', {workspaceId:workspace.workspaceId, url:origin});
+  const page = await call('open', {workspaceId:workspace.workspaceId, url:origin});
   async function act(view, action) {
     const operationId = randomUUID();
     await call('act', {...page, documentId:view.documentId, controlGeneration:view.controlGeneration,
@@ -371,7 +371,7 @@ test('reobserving reordered identical buttons preserves their targets and retire
   });
   const call = (method, params) => service.call(method, params, 'owner');
   const {workspaceId} = await call('createWorkspace', { name: '测试任务' });
-  const page = await call('openPage', {workspaceId, url:'http://127.0.0.1:' + server.address().port});
+  const page = await call('open', {workspaceId, url:'http://127.0.0.1:' + server.address().port});
   const original = await call('observe', page);
   const site = service.workspaces.get(workspaceId).pages.get(page.pageId).page;
   await site.evaluate(() => {
@@ -395,7 +395,7 @@ test('reobserving reordered identical buttons preserves their targets and retire
   assert.equal(await site.locator('output').textContent(), 'second');
 });
 
-test('observeAndAct reports scope_changed when navigation invalidates the delta scope', async t => {
+test('act with observeBefore reports scope_changed when navigation invalidates the delta scope', async t => {
   const server = createServer((req, res) => {
     res.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
     if (req.url === '/next') return res.end('<main>Destination page</main><button>Done</button>');
@@ -413,11 +413,11 @@ test('observeAndAct reports scope_changed when navigation invalidates the delta 
   });
   const call = (method, params) => service.call(method, params, 'owner');
   const {workspaceId} = await call('createWorkspace', {name: 'Scope change test', allowedOrigins: [origin]});
-  const page = await call('openPage', {workspaceId, url: origin + '/'});
+  const page = await call('open', {workspaceId, url: origin + '/'});
   const initial = await call('observe', page);
   const link = initial.elements.find(el => el.name === 'Continue');
   assert.ok(link?.ref);
-  const result = await call('observeAndAct', {
+  const result = await call('act', {observeBefore:true,
     ...page, operationId: 'navigate-scope', waitMs: 5000, observeAfter: 'delta',
     actions: [{kind: 'click', ref: link.ref}],
   });
@@ -450,11 +450,11 @@ test('a targeted Enter stops if the page redirects focus and never activates the
   const view = await call('observe',page);
   const press = name => ({kind:'press',key:'Enter',ref:view.elements.find(e => e.name === name).ref});
   const request = {...page,operationId:randomUUID(),waitMs:5000,actions:[press('First'),press('Last')]};
-  const {receipt} = await call('observeAndAct',request);
+  const {receipt} = await call('act',{...request,observeBefore:true});
   assert.deepEqual((await call('observe',page)).elements.map(e=>e.name), ['First','Other','Last']);
   assert.notEqual(receipt.state,'completed');
   assert.equal(receipt.completedSteps,0);
-  assert.equal((await call('observeAndAct',request)).receipt.state, receipt.state);
+  assert.equal((await call('act',{...request,observeBefore:true})).receipt.state, receipt.state);
 });
 
 test('keyboard workflows check the page after each action and stop on an unmet condition', async t => {
@@ -476,7 +476,7 @@ test('keyboard workflows check the page after each action and stop on an unmet c
   const target = name => ({role:'button',name});
   const press = name => ({kind:'press',key:'Enter',target:target(name)});
   const expect = name => ({kind:'expect',target:target(name),timeoutMs:100});
-  const run = steps => call('runWorkflow',{...page,documentId,controlGeneration,operationId:randomUUID(),
+  const run = steps => call('act',{...page,documentId,controlGeneration,operationId:randomUUID(),
     workflow:{version:1,origin,steps}});
   await assert.rejects(run([{...press('One'),key:''}]),{code:'invalid_workflow'});
   const observe = t.mock.method(service, 'observe');

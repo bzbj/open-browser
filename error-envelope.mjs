@@ -15,7 +15,8 @@ function exampleValue(schema, depth = 0) {
   if (Array.isArray(schema.anyOf) && schema.anyOf.length) return exampleValue(schema.anyOf[0], depth + 1);
   if (schema.type === 'object') {
     const result = {};
-    for (const key of schema.required ?? []) {
+    const variant = schema.allOf?.[0]?.oneOf?.[0] ?? schema.else;
+    for (const key of [...(schema.required ?? []), ...(variant?.required ?? [])]) {
       const value = exampleValue(schema.properties?.[key], depth + 1);
       if (value !== undefined) result[key] = value;
     }

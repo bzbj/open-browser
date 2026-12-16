@@ -1,18 +1,19 @@
+import { resolveTool, capabilityProfiles } from './api-contract.mjs';
 import { checkAgentRequest } from './contract-validation.mjs';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { readCapabilities } from './capability-matrix.mjs';
 import { workspaceView } from './workspace-state.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
-const readMethods = new Set(readCapabilities);
+const readMethods = new Set(capabilityProfiles.read);
 function fail(code) { throw Object.assign(new Error(code), { code }); }
 
 function validateRequest(method, params) {
   // Let the engine classify an empty action batch as invalid_actions. All
   // non-empty requests continue through the strict JSON schema.
-  if (method === 'act' && Array.isArray(params?.actions) && !params.actions.length) return params;
+  if (method === 'act' && Array.isArray(params?.actions) && !params.actions.length &&
+      !('workflow' in params || 'observeBefore' in params || 'bindings' in params)) return params;
   return checkAgentRequest(method, params);
 }
 
@@ -55,10 +56,15 @@ export class AccessRegistry {
     if (client === this.owner(task)) return 'owner';
     return typeof task === 'string' && this.db.prepare('SELECT permission FROM grants WHERE client=? AND task=?').get(client,task)?.permission;
   }
-  async call(engine, client, method, params) {
-    if (['capabilities','listOrdinaryTabs','listWorkspaces','createWorkspace','open'].includes(method)) params = validateRequest(method,params);
+  async call(engine, client, tool, input) {
+    const {method, params:args, schema} = resolveTool(tool,input);
+    if (schema) return schema;
+    const creating = method === 'createWorkspace' || (method === 'open' && args.workspaceId === undefined);
+    const listing = method === 'getWorkspace' && args.workspaceId === undefined;
+    const params = creating || listing || method === 'capabilities' || method === 'listOrdinaryTabs'
+      ? validateRequest(method,args) : args;
     if (method === 'capabilities' || method === 'listOrdinaryTabs') return engine.call(method,params,client);
-    if (method === 'createWorkspace' || method === 'open') {
+    if (creating) {
       const info = await engine.call(method, params, client);
       if (client !== 'local' && !this.db.prepare('SELECT id FROM clients WHERE id=?').get(client)) {
         await engine.call('closeWorkspace', {workspaceId:info.workspaceId}, client);
@@ -71,7 +77,7 @@ export class AccessRegistry {
         .run(info.workspaceId, client, workspace.name, workspace.agentName, now, now);
       return info;
     }
-    if (method === 'listWorkspaces') {
+    if (listing) {
       const list = await engine.call(method, {}, client);
       const owned = new Set(list.map(workspace => workspace.workspaceId));
       for (const {task} of this.db.prepare('SELECT task FROM grants WHERE client=?').all(client)) {

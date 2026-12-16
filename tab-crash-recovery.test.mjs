@@ -18,7 +18,7 @@ if (process.env.SETUP === '1') {
   const ctx = app.sharedContext, origin = process.env.TEST_ORIGIN;
   const neighbor = await ctx.newPage();
   await neighbor.goto(origin + '/login');
-  const neighborTask = await api.createWorkspace({name:'Same URL neighbor'});
+  const neighborTask = await api.workspace({method:'createWorkspace', params:{name:'Same URL neighbor'}});
   const neighborSession = await ctx.newCDPSession(neighbor);
   const neighborTarget = await neighborSession.send('Target.getTargetInfo');
   await neighborSession.detach();
@@ -29,31 +29,30 @@ if (process.env.SETUP === '1') {
   const session = await ctx.newCDPSession(tab);
   const {targetInfo} = await session.send('Target.getTargetInfo');
   await session.detach();
-  const {workspaceId} = await api.createWorkspace({name:'Crash recovery'});
+  const {workspaceId} = await api.workspace({method:'createWorkspace', params:{name:'Crash recovery'}});
   const handle = await app.hostCall('offerCurrentTab',{workspaceId,origin,targetId:targetInfo.targetId,
     bindOnApproval:true});
-  const observation = await api.reattachPage(handle);
+  const observation = await api.workspace({method:'reattachPage', params:handle});
   process.send({handle,neighborHandle,neighborKey:await neighbor.evaluate(() => navigation.currentEntry.key),
     documentId:observation.documentId,generation:observation.controlGeneration,
     key:await tab.evaluate(() => navigation.currentEntry.key)});
 } else {
-  const tasks = await api.listWorkspaces();
+  const tasks = await api.workspace({method:'getWorkspace'});
   const data = {};
   const neighbor = tasks.find(task => task.name === 'Same URL neighbor');
-  if (neighbor) data.neighbor = await api.reattachPage({
+  if (neighbor) data.neighbor = await api.workspace({method:'reattachPage', params:{
     workspaceId:neighbor.workspaceId,pageId:neighbor.pages[0].pageId,
-  });
+  }});
   const ws = tasks.find(task => task.name === 'Crash recovery');
   if (ws) {
     const page = ws.pages[0];
-    const observation = await api.reattachPage({workspaceId:ws.workspaceId,pageId:page.pageId});
+    const observation = await api.workspace({method:'reattachPage', params:{workspaceId:ws.workspaceId,pageId:page.pageId}});
     data.observation = observation;
-    const saved = await api.observeAndAct({workspaceId:ws.workspaceId,pageId:page.pageId},{
-      operationId:'after-restart',waitMs:3000,observeAfter:'full',
+    const saved = await api.act({observeBefore:true, workspaceId:ws.workspaceId,pageId:page.pageId, operationId:'after-restart',waitMs:3000,observeAfter:'full',
       actions:[{kind:'click',ref:observation.elements.find(el=>el.name==='Save').ref}]});
     data.state = saved.receipt.state;
-    data.saved = (await api.reattachPage({workspaceId:ws.workspaceId,pageId:page.pageId})).text;
-    await api.handOff(ws.workspaceId);
+    data.saved = (await api.workspace({method:'reattachPage', params:{workspaceId:ws.workspaceId,pageId:page.pageId}})).text;
+    await api.workspace({method:'handOff', params:{workspaceId:ws.workspaceId}});
   }
   process.send({tasks,...data});
 }

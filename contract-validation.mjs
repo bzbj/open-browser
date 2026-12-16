@@ -1,10 +1,10 @@
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
-import { tools } from './api-contract.mjs';
+import { operations } from './api-contract.mjs';
 import { schemaErrorDetails } from './error-envelope.mjs';
 
 const validators = new Map();
 export const validator = new AjvJsonSchemaValidator();
-const schemas = new Map(tools.map(tool => [tool.name,tool.inputSchema]));
+const schemas = new Map(operations.map(tool => [tool.name,tool.inputSchema]));
 // Older callers spread a returned page or workspace handle into a subsequent request.
 // Strip only the known read-only handle fields before checking that request.
 const viewFields = new Set(['agentName','name','mode','pages','controlGeneration','activity','blockedOrigins','pageId','origin','title','profile','profileId','profileAlias',

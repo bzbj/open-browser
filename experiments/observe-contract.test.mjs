@@ -56,8 +56,8 @@ test('read-only observation contract across supported transports', async t => {
         await writeFile(readerKey, paired.token, { mode: 0o600, flag: 'wx' });
         const reader = new OpenBrowserClient({ socketPath, tokenPath: readerKey });
         const owner = new OpenBrowserClient({ socketPath, tokenPath });
-        const { workspaceId } = await owner.createWorkspace({ name: '测试任务', allowedOrigins: [allowed.origin] });
-        const handle = await owner.openPage(workspaceId, allowed.origin + '/');
+        const { workspaceId } = await owner.workspace({method:'createWorkspace', params:{ name: '测试任务', allowedOrigins: [allowed.origin] }});
+        const handle = await owner.open({workspaceId, url:allowed.origin + '/'});
         const authoritative = await owner.observe(handle);
         await assert.rejects(reader.observe(handle), { code: 'workspace_not_found' });
         await admin('grant', { workspaceId, principalId: paired.principalId, permission: 'read' });
@@ -69,17 +69,17 @@ test('read-only observation contract across supported transports', async t => {
         const framed = await reader.observe({ ...handle, includeFrames: true });
         assert.deepEqual(framed.frames.map(({origin, text}) => ({origin, text})),
           [{ origin: allowed.origin, text: 'visible-frame-marker' }]);
-        await assert.rejects(owner.openPage(workspaceId, forbidden.origin), { code: 'origin_denied' });
+        await assert.rejects(owner.open({workspaceId, url:forbidden.origin}), { code: 'origin_denied' });
         const operation = { documentId: authoritative.documentId, controlGeneration: authoritative.controlGeneration,
           operationId: 'save-' + mode, actions: [{ kind: 'click', ref: authoritative.elements[0].ref }] };
-        await assert.rejects(reader.act(handle, operation), { code: 'forbidden' });
-        await assert.rejects(reader.handOff(workspaceId), { code: 'forbidden' });
-        await assert.rejects(reader.closeWorkspace(workspaceId), { code: 'forbidden' });
+        await assert.rejects(reader.act({...operation, ...handle}), { code: 'forbidden' });
+        await assert.rejects(reader.workspace({method:'handOff', params:{workspaceId}}), { code: 'forbidden' });
+        await assert.rejects(reader.workspace({method:'closeWorkspace', params:{workspaceId}}), { code: 'forbidden' });
         // The reader's observations must leave the owner's element references usable.
-        await owner.act(handle, operation);
+        await owner.act({...operation, ...handle});
         await owner.observe(handle);
-        assert.equal((await owner.getOperation(workspaceId, operation.operationId)).state, 'completed');
-        await owner.handOff(workspaceId);
+        assert.equal((await owner.activity({method:'getOperation', params:{workspaceId, operationId:operation.operationId}})).state, 'completed');
+        await owner.workspace({method:'handOff', params:{workspaceId}});
         await assert.rejects(reader.observe(handle), { code: 'workspace_under_user_control' });
         await admin('revoke', { workspaceId, principalId: paired.principalId });
         await assert.rejects(reader.observe(handle), { code: 'workspace_not_found' });
@@ -109,7 +109,7 @@ test('discard a completed observer reply if its target changed in flight', async
       const call = (method, params) => engine.call(method, params, 'owner');
       try {
         const { workspaceId } = await call('createWorkspace', { name: '测试任务', allowedOrigins: [local.origin] });
-        const handle = await call('openPage', { workspaceId, url: local.origin });
+        const handle = await call('open', { workspaceId, url: local.origin });
         const tab = engine.workspaces.get(workspaceId).pages.get(handle.pageId);
         const pending = call('observeReadOnly', handle);
         await started.promise;

@@ -19,7 +19,7 @@ async function setup(t,origin,allowedOrigins=[origin]) {
   const call=(method,params,actor='owner')=>engine.call(method,params,'owner',actor);
   const {workspaceId}=await call('createWorkspace',{name:'测试任务',allowedOrigins});
   if (allowedOrigins.length > 1) await allowFixtureLoopback(engine.workspaces.get(workspaceId).context,origin);
-  const handle=await call('openPage',{workspaceId,url:origin});
+  const handle=await call('open',{workspaceId,url:origin});
   const ws=engine.workspaces.get(workspaceId),page=ws.pages.get(handle.pageId).page;
   const observe=(options={},actor='owner',readOnly=false)=>call(readOnly?'observeReadOnly':'observe',{...handle,...options},actor);
   const act=async(view,action,actor='owner')=>{
@@ -203,12 +203,12 @@ test('combobox choices honor private option and group markers even on large list
   assert.doesNotMatch(JSON.stringify(result), /Hidden|Internal|internal/);
 });
 
-test('observeAndAct compares the requested cursor page even when a second observation is queued', async t => {
+test('act with observeBefore compares the requested cursor page even when a second observation is queued', async t => {
   const origin = await site(t, () => '<button>Alpha</button><button>Beta</button>');
   const {handle, call, observe} = await setup(t, origin);
   const first = await observe({limit:1});
   const [result] = await Promise.all([
-    call('observeAndAct', {...handle, cursor:first.nextCursor, operationId:randomUUID(), waitMs:3000,
+    call('act', {observeBefore:true,...handle, cursor:first.nextCursor, operationId:randomUUID(), waitMs:3000,
       actions:[{kind:'wait', element:{role:'button', name:'Beta'}}], observeAfter:'delta'}),
     observe({name:'Alpha'}),
   ]);
