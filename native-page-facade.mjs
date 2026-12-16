@@ -419,19 +419,21 @@ export class NativePageFacade extends EventEmitter {
     if (this.isClosed()) return;
     this.closed = true;
     for (const binding of this._bindings.values()) await binding.dispose().catch(() => {});
-    this.nativePage.off?.('cdpEvent', this._onCdpEvent);
     if (this._fetchEnabled) await this.nativePage.send('Fetch.disable').catch(() => {});
-    this._routes = [];
-    await this.nativePage.close();
-    this.emit('close');
+    try { await this.nativePage.close(); }
+    finally { this.notifyClosed(); }
   }
 
-  async nativeSnapshot(options) { return this.nativePage.snapshot(options); }
-  async nativeClick(ref, options) { return this.nativePage.click(ref, options); }
-  async nativeFill(ref, value) { return this.nativePage.fill(ref, value); }
-  async nativePress(ref, key) { return this.nativePage.press(ref, key); }
-  async nativeHover(ref) { return this.nativePage.hover(ref); }
-  async nativeScroll(ref, deltaX, deltaY) { return this.nativePage.scroll(ref, deltaX, deltaY); }
+  // Closing a context can bypass Target.targetDestroyed. Release page listeners
+  // once whether the signal comes from the target, the context or close().
+  notifyClosed() {
+    if (!this._onCdpEvent) return;
+    this.closed = true;
+    this.nativePage.off?.('cdpEvent', this._onCdpEvent);
+    this._onCdpEvent = null;
+    this._routes = [];
+    this.emit('close');
+  }
 
   async #waitForUrl(expected, previousUrl = undefined) {
     const deadline = Date.now() + (this.defaultTimeout || 10_000);

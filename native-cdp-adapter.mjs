@@ -15,10 +15,8 @@ function commandLineDirectory(argumentsList) {
   return value?.slice('--user-data-dir='.length);
 }
 
-// Snapshot order determines which duplicate receives each ref. Reverse once
-// so all consumers can pop the first remaining match in constant time.
 const controlKey = item => `${item.role}\u0000${item.name}`;
-const controls = nodes => nodes.filter(node => node.backendDOMNodeId && node.role).reverse();
+const controls = nodes => nodes.filter(node => node.backendDOMNodeId && node.role);
 
 // Runs only in the driver's isolated world. Re-read the page on every call.
 // Weak references let detached elements be collected between observations.
@@ -409,14 +407,6 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
     fileChooser,
     popupBridge,
     popupTracking,
-    async pageFacade(tab) {
-      if (!tab?.targetId) throw Object.assign(new Error('Page target is unavailable'), {code: 'native_target_unavailable'});
-      return createNativePageFacade(await targets.attach(tab.targetId));
-    },
-    async pageForTab(tab) {
-      if (!tab?.targetId) throw Object.assign(new Error('Page target is unavailable'), {code: 'native_target_unavailable'});
-      return targets.attach(tab.targetId);
-    },
     async attachDialogs(tab, onDialog) {
       // Subscribe on the same target session used by native actions. Chromium
       // can deliver javascriptDialogOpening to only one attached session while
@@ -1048,53 +1038,6 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       tab.nativePage = page;
       tab.nativeDocumentGeneration = page.documentGeneration;
       return {...summary, elements};
-    },
-    async bindRefs(tab, elements) {
-      if (!tab?.targetId) throw Object.assign(new Error('Page target is unavailable'), {code: 'native_target_unavailable'});
-      const page = await targets.attach(tab.targetId);
-      const snapshot = await page.snapshot({interestingOnly: true});
-      const candidates = Map.groupBy(controls(snapshot.nodes), controlKey);
-      const refs = new Map();
-      for (const element of elements || []) {
-        const match = candidates.get(controlKey(element))?.pop();
-        if (match) refs.set(element.ref, match.backendDOMNodeId);
-      }
-      tab.nativeRefs = refs;
-      tab.nativePage = page;
-      tab.nativeDocumentGeneration = page.documentGeneration;
-      return refs;
-    },
-    async fill(tab, ref, value) {
-      const page = tab.nativePage || await targets.attach(tab.targetId);
-      return page.fill(ref, value);
-    },
-    async click(tab, ref, options) {
-      const page = tab.nativePage || await targets.attach(tab.targetId);
-      return page.click(ref, options);
-    },
-    async doubleClick(tab, ref) {
-      const page = tab.nativePage || await targets.attach(tab.targetId);
-      return page.click(ref, {clickCount: 2});
-    },
-    async hover(tab, ref) {
-      const page = tab.nativePage || await targets.attach(tab.targetId);
-      return page.hover(ref);
-    },
-    async press(tab, ref, key) {
-      const page = tab.nativePage || await targets.attach(tab.targetId);
-      return page.press(ref, key, keyboardTarget(tab, page, ref));
-    },
-    async scroll(tab, ref, deltaX, deltaY) {
-      const page = tab.nativePage || await targets.attach(tab.targetId);
-      return page.scroll(ref, deltaX, deltaY);
-    },
-    async selectOption(tab, ref, value) {
-      const page = tab.nativePage || await targets.attach(tab.targetId);
-      return page.selectOption(ref, value);
-    },
-    async setChecked(tab, ref, checked) {
-      const page = tab.nativePage || await targets.attach(tab.targetId);
-      return page.setChecked(ref, checked);
     },
     async close() {
       await Promise.all([...downloadTrackers].map(tracker => tracker.close().catch(() => {})));

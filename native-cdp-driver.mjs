@@ -588,10 +588,6 @@ export class NativeCdpPage extends EventEmitter {
     throw Object.assign(new Error('Text was not found before the timeout'), {code: 'wait_timeout'});
   }
 
-  async nodeValue(backendNodeId, functionDeclaration) {
-    return this.#callNode(backendNodeId, functionDeclaration, undefined, {userGesture: false});
-  }
-
   async drag(sourceNodeId, destinationNodeId, {signal} = {}) {
     await this.send('DOM.scrollIntoViewIfNeeded', {backendNodeId: Number(sourceNodeId)}).catch(() => {});
     await this.send('DOM.scrollIntoViewIfNeeded', {backendNodeId: Number(destinationNodeId)}).catch(() => {});

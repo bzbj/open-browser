@@ -64,8 +64,16 @@ test('newPage waits for the first navigation listeners even when the target was 
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(returned,false);
   ready.resolve();
-  assert.equal(await created,context.pages()[0]);
+  const page=await created;
+  assert.equal(page,context.pages()[0]);
+  let closed=0;
+  page.on('close',()=>closed++);
+  assert.equal(native.listenerCount('cdpEvent'),1);
   await context.close();
+  connection.emit('event',{method:'Target.targetDestroyed',params:{targetId:targetInfo.targetId}});
+  await page.close();
+  assert.equal(closed,1);
+  assert.equal(native.listenerCount('cdpEvent'),0);
 });
 
 test('temporary CDP sessions detach without closing the page session', async () => {

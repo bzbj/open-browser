@@ -237,6 +237,7 @@ export class NativeBrowserContext extends EventEmitter {
     if (existing && !existing.isClosed()) return existing;
     const promise = (async () => {
       const native = await this.host.targets.attach(targetId);
+      if (this._closed) throw Object.assign(new Error('context_closed'),{code:'context_closed'});
       if (targetInfo) native.targetInfo = mergeTargetInfo(native.targetInfo, targetInfo);
       const page = createNativePageFacade(native, this);
       page.setDefaultTimeout(this.defaultTimeout);
@@ -259,6 +260,7 @@ export class NativeBrowserContext extends EventEmitter {
         // restored tab does not answer Page.enable immediately.
         if (!deferDomainInit) {
           this._pages.delete(targetId);
+          page.notifyClosed();
           throw error;
         }
       }
@@ -341,9 +343,8 @@ export class NativeBrowserContext extends EventEmitter {
     if (method === 'Target.targetDestroyed' && params.targetId) {
       const page = this._pages.get(params.targetId);
       if (page) {
-        page.closed = true;
         this._pages.delete(params.targetId);
-        page.emit('close');
+        page.notifyClosed();
       }
       this._workers.delete(params.targetId);
       return;
@@ -505,7 +506,7 @@ export class NativeBrowserContext extends EventEmitter {
     if (this._closed) return;
     this._closed = true;
     this.host.connection.off('event', this._onEvent);
-    for (const page of this._pages.values()) page.closed = true;
+    for (const page of this._pages.values()) page.notifyClosed();
     this._pages.clear();
     this._workers.clear();
     if (!this.isDefault) await this.host.disposeBrowserContext(this.browserContextId).catch(() => {});
