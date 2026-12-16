@@ -7,6 +7,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromiumHost } from './chromium-host.mjs';
 import { launchChromiumShell } from './chromium-shell.mjs';
+import { workerUrl } from './native-browser-config.mjs';
 
 test('the focused native tab must have its own host registration', async t => {
   const profileDir = await mkdtemp(path.join(tmpdir(), 'open-browser-front-tab-'));
@@ -16,7 +17,23 @@ test('the focused native tab must have its own host registration', async t => {
     finally { await rm(profileDir, { recursive: true, force: true }); }
   });
   context = await launchChromiumShell({ profileDir, headless: true });
-  const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
+  // Chromium can start unrelated workers before the workspace extension is ready.
+  const native = Object.assign(new EventEmitter(), {send:async () => {}, detach:async () => {}});
+  const previousGuard = process.env.OPEN_BROWSER_INPUT_GUARD;
+  let host;
+  try {
+    process.env.OPEN_BROWSER_INPUT_GUARD = 'native';
+    host = await chromiumHost({
+      serviceWorkers: () => context.serviceWorkers(),
+      waitForEvent: (...args) => context.waitForEvent(...args),
+      newCDPSession: async () => native,
+    });
+  } finally {
+    if (previousGuard === undefined) delete process.env.OPEN_BROWSER_INPUT_GUARD;
+    else process.env.OPEN_BROWSER_INPUT_GUARD = previousGuard;
+  }
+  const worker = context.serviceWorkers().find(item => item.url() === workerUrl);
+  assert.ok(worker, 'the workspace extension must be registered');
   const front = () => worker.evaluate(() => globalThis.openBrowserFrontTab());
   const ordinary = await context.newPage();
   await ordinary.bringToFront();
@@ -44,16 +61,6 @@ test('the focused native tab must have its own host registration', async t => {
   assert.equal((await front()).inputBlocked, undefined);
   // The native CDP notification arrives in the host process. The hint belongs
   // to the extension worker, which must resolve the managed page independently.
-  const native = Object.assign(new EventEmitter(), {send:async () => {}, detach:async () => {}});
-  const previousGuard = process.env.OPEN_BROWSER_INPUT_GUARD;
-  let host;
-  try {
-    process.env.OPEN_BROWSER_INPUT_GUARD = 'native';
-    host = await chromiumHost({serviceWorkers:() => [worker], newCDPSession:async () => native});
-  } finally {
-    if (previousGuard === undefined) delete process.env.OPEN_BROWSER_INPUT_GUARD;
-    else process.env.OPEN_BROWSER_INPUT_GUARD = previousGuard;
-  }
   const tab = {id:record.pageId, page:managed};
   await host.setInputGuard(tab, true);
   try {
