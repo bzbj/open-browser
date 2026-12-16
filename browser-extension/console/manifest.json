@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "open-browser Console",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwZTg/OM8Dsmjqjp14cpu1ZCaVL5/MllsgGmXLNMJOHhTO/3OhG38JZm8L4pkPPMtKrUifwo/NGJ8hdwiCkFy5Xyt7LolaFFxghOX+Izg/FutV8v3GdZnsLDQtCPewNE00AbyQgt6Lp/LU8ixVYgy/KIVXP0YNSyn4JdxblzVrVZO8Dhko5E9jPRDO4bNYYQjcWe5Z4a/PpDvod0yHdqfh/meMKRDBHS6TPIf9ItLcBvZywNsZlX22OkjJ9pVct8sSTimqqcmN8+qEs3KLMkVUakTqwyCWbGa7/vMGuf+fNenJRV5j8jcHA9y1oDVriC0yOu8ZJ1rfsInT5kzd53RgQIDAQAB",
   "chrome_url_overrides": {
     "newtab": "index.html"
