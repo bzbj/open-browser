@@ -44,7 +44,13 @@ test('trusted extension sync preserves owner order, activity and page identity w
 
 test('an existing profile replaces its cached listWorkspaces worker on first launch', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'open-browser-upgrade-'));
-  t.after(() => rm(dir, {recursive:true, force:true}));
+  let current, host;
+  t.after(async () => {
+    // Windows keeps profile files locked until the browser process exits.
+    host?.stop();
+    await current?.close();
+    await rm(dir, {recursive:true, force:true, maxRetries:6, retryDelay:200});
+  });
   const extensions = path.join(dir, 'extension');
   const profile = path.join(dir, 'profile');
   const source = new URL('./browser-extension/', import.meta.url);
@@ -61,8 +67,13 @@ test('an existing profile replaces its cached listWorkspaces worker on first lau
   async function start() {
     const browser = await launchNativeBrowser({executablePath, userDataDir:profile, headless:true,
       args:['--load-extension=' + extensions + ',' + path.join(extensions, 'console')]});
-    const {context} = await createNativeBrowserSurface(browser);
-    return {context, close: async () => { await context.close(); await browser.close(); }};
+    try {
+      const {context} = await createNativeBrowserSurface(browser);
+      return {context, close: async () => { await context.close(); await browser.close(); }};
+    } catch (error) {
+      await browser.close();
+      throw error;
+    }
   }
   const old = await start();
   try {
@@ -72,10 +83,8 @@ test('an existing profile replaces its cached listWorkspaces worker on first lau
   } finally { await old.close(); }
 
   await cp(source, extensions, {recursive:true});
-  const current = await start();
-  t.after(current.close);
-  const host = await chromiumHost(current.context);
-  t.after(() => host.stop());
+  current = await start();
+  host = await chromiumHost(current.context);
   host.start(async method => method === 'listAgentHistory'
     ? [{workspaceId:'past', name:'Saved run', state:'completed'}] : []);
   const page = await current.context.newPage();
@@ -118,11 +127,11 @@ test('Chromium new-tab cockpit shows running agents and history only', async () 
     newtab = await context.newPage();
     await newtab.goto('chrome-extension://' + extensionId + '/newtab.html#standalone');
     await newtab.locator('#status').waitFor();
-    assert.equal(await newtab.evaluate(() => document.getElementById('app-version')?.textContent),
-      'v' + JSON.parse(await readFile(new URL('./package.json', import.meta.url))).version);
     await newtab.locator('#empty').waitFor();
     await newtab.getByText(msg('No agents are running.'), {exact:true}).waitFor();
     await newtab.getByText('历史 Agent · 已完成任务').waitFor();
+    assert.equal(await newtab.evaluate(() => document.getElementById('app-version')?.textContent),
+      'v' + JSON.parse(await readFile(new URL('./package.json', import.meta.url))).version);
     await newtab.getByRole('button', { name: msg("View activity") }).last().click();
     await newtab.getByText([msg('Operation'), msg('Completed')].join(' · ') + msg(' · Steps: {0}', 2) + ' · history-').waitFor();
     assert.match(await newtab.locator('#agent-prompt').inputValue(), /open-browser skill/i);
