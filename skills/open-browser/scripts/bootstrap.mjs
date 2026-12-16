@@ -116,7 +116,7 @@ export async function invoke({ root, args, input = process.stdin, start = startL
     const { readCapabilities } = await load(root, 'capability-matrix.mjs');
     // Capturing a frame issues a new one-time ticket. Retry only repeatable reads.
     if (method === 'captureVisual' || !(readCapabilities.includes(method) ||
-        ['capabilities', 'listWorkspaces', 'listUploads', 'canvasSnapshot', 'admin.list', 'admin.scheduler'].includes(method))) return first;
+        ['capabilities', 'listWorkspaces', 'listOrdinaryTabs', 'listUploads', 'canvasSnapshot', 'admin.list', 'admin.scheduler'].includes(method))) return first;
   } else if (!['SERVICE_UNAVAILABLE', 'not_ready'].includes(errorCode)) return first;
   try { await ensureService(root, start, { code: errorCode }); }
   catch { return first; }

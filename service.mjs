@@ -214,6 +214,20 @@ export async function startApplication({ headless = false, mode = 'service', onS
       switch (method) {
         case 'listWorkspaces': return call(method, params);
         case 'offerCurrentTab': {
+          if (params.workspaceId === undefined && params.bindOnApproval === true && typeof params.name === 'string') {
+            const {workspaceId} = await call('createWorkspace', {name:params.name.trim()});
+            try {
+              return await hostCall(method, {...params, workspaceId});
+            } catch (error) {
+              // Only remove the unused task created by this request.
+              const ws = engine.workspaces.get(workspaceId);
+              if (ws && !ws.everRegistered && !ws.pending && !ws.finishing) {
+                await call('closeWorkspace', {workspaceId});
+                await registry.admin(engine,'clearHistory',{workspaceId});
+              }
+              throw error;
+            }
+          }
           if (registry.hasDelegates(params.workspaceId)) throw Object.assign(new Error(), {code:'adoption_requires_private_workspace'});
           const offer = await call(method, params);
           if (params.bindOnApproval !== true) return offer;

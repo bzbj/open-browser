@@ -15,7 +15,7 @@ const text = value => ({ type:'text', text:JSON.stringify(value) });
 export function createMcpServer() {
   const server = new Server({ name: 'open-browser', version }, {
     capabilities: { tools: {} }, jsonSchemaValidator: validator,
-    instructions: t("Open Browser controls its own Chromium through a local native CDP service. Use listWorkspaces to resume a task, open for a specific URL, or createWorkspace for a user-approved tab. Use only the returned page handles. Verify uncertain actions before retrying."),
+    instructions: t("Open Browser controls its own Chromium through a local native CDP service. Use listWorkspaces to resume a task, open for a specific URL, or listOrdinaryTabs and moveTabToWorkspace for an existing desktop page. Use only the returned page handles. Verify uncertain actions before retrying."),
   });
   let api;
   server.onclose = () => { api?.close(); api = undefined; };

@@ -55,12 +55,20 @@ function clearToken() {
   el('adopt-result').hidden = true;
 }
 el('adopt-task').onchange = () => { clearToken(); el('adopt-manual').disabled = !el('adopt-task').value; };
-function authorizeTab(workspaceId, bindOnApproval) {
+el('new-task').onsubmit = event => {
+  event.preventDefault();
+  const input = el('new-task-name');
+  const name = input.value.trim();
+  if (name) return authorizeTab(undefined, true, name);
+  input.value = '';
+  input.reportValidity();
+};
+function authorizeTab(workspaceId, bindOnApproval, name) {
   return perform(async () => {
     clearToken();
     const {id:targetId, origin} = ordinaryTarget;
     const reply = await call('offerCurrentTab',{workspaceId, tabId:popupTabId,
-      targetId, origin, bindOnApproval});
+      targetId, origin, bindOnApproval, name});
     if (bindOnApproval && reply.pageId) {
       notify(t("This tab is now assigned to the selected task."));
       return;
@@ -183,21 +191,23 @@ async function sync() {
         clearToken();
       }
     }
-    el('adoption').hidden = true;
     if (!contextTab && !standalone) {
       const list = await call('listWorkspaces');
       const target = (await chrome.debugger.getTargets()).find(t => t.type === 'page' && t.tabId === popupTabId);
       const origin = URL.parse(target?.url);
       if (serial !== revision) return;
       render(null);
-      if (!origin || !['http:', 'https:'].includes(origin.protocol)) return;
+      if (!origin || !['http:', 'https:'].includes(origin.protocol)) {
+        el('adoption').hidden = true;
+        return;
+      }
       if (ordinaryTarget?.id !== target.id || ordinaryTarget?.origin !== origin.origin) clearToken();
       ordinaryTarget = {id:target.id, origin:origin.origin};
       const tasks = list.filter(w => w.pageAvailability === 'unregistered' && w.mode === 'agent');
       el('adoption').hidden = false;
       el('empty').hidden = true;
       el('status').textContent = t("Ordinary tab");
-      el('adopt-site').textContent = origin.origin + (tasks.length ? '' : t(" · Ask the agent to create a named workspace first"));
+      el('adopt-site').textContent = origin.origin;
       const actions = el('assign-tasks');
       const signature = JSON.stringify([ordinaryTarget,tasks.map(w=>[w.workspaceId,workspaceTitle(w)])]);
       if (actions.dataset.signature !== signature) {
@@ -218,6 +228,7 @@ async function sync() {
       el('adopt-manual').disabled = !chooser.value;
       return;
     }
+    el('adoption').hidden = true;
     const list = contextTab ? (selected ? [await call('getWorkspace', {workspaceId: selected })] : []) : await call('listWorkspaces');
     if (serial !== revision) return;
     if (contextTab && !list.some(w => w.workspaceId === selected)) { render(null); return; }

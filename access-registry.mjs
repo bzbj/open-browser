@@ -56,8 +56,8 @@ export class AccessRegistry {
     return typeof task === 'string' && this.db.prepare('SELECT permission FROM grants WHERE client=? AND task=?').get(client,task)?.permission;
   }
   async call(engine, client, method, params) {
-    if (['capabilities','listWorkspaces','createWorkspace','open'].includes(method)) params = validateRequest(method,params);
-    if (method === 'capabilities') return engine.call(method,params,client);
+    if (['capabilities','listOrdinaryTabs','listWorkspaces','createWorkspace','open'].includes(method)) params = validateRequest(method,params);
+    if (method === 'capabilities' || method === 'listOrdinaryTabs') return engine.call(method,params,client);
     if (method === 'createWorkspace' || method === 'open') {
       const info = await engine.call(method, params, client);
       if (client !== 'local' && !this.db.prepare('SELECT id FROM clients WHERE id=?').get(client)) {
@@ -87,7 +87,7 @@ export class AccessRegistry {
       if (client === 'local' && !this.owner(task)) return engine.call(method,validateRequest(method,params),client);
       fail('workspace_not_found');
     }
-    if (method === 'adoptCurrentTab' && (permission !== 'owner' || this.hasDelegates(task))) fail('forbidden');
+    if (['adoptCurrentTab','moveTabToWorkspace'].includes(method) && (permission !== 'owner' || this.hasDelegates(task))) fail('forbidden');
     if (permission === 'read' && !readMethods.has(method)) fail('forbidden');
     const scopedMethod = permission === 'read' && method === 'observe' ? 'observeReadOnly' : method;
     const result = await engine.call(scopedMethod,validateRequest(method,params),this.owner(task),client);
@@ -139,7 +139,8 @@ export class AccessRegistry {
     } else {
       const owner = this.owner(workspaceId);
       if (!owner || owner === principalId) fail('invalid_workspace');
-      if (method === 'grant' && engine.workspaces.get(workspaceId)?.singleTab) fail('single_tab_scope');
+      const active = engine.workspaces.get(workspaceId);
+      if (method === 'grant' && (active?.singleTab || active?.claimingTab)) fail('single_tab_scope');
       const prev = this.permission(principalId,workspaceId);
       if (method === 'grant' && ['read','control'].includes(permission))
         this.db.prepare('INSERT OR REPLACE INTO grants VALUES(?,?,?)').run(principalId,workspaceId,permission);

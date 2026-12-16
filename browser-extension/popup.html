@@ -14,6 +14,11 @@
 <p data-i18n id="empty" hidden>No active tasks. Open a new tab to see the Agent Console.</p>
 <section id="adoption" hidden>
 <p id="adopt-site"></p>
+<form id="new-task">
+<label data-i18n for="new-task-name">New workspace name</label>
+<input id="new-task-name" required maxlength="120" autocomplete="off">
+<button data-i18n type="submit">Create workspace and assign tab</button>
+</form>
 <div id="assign-tasks"></div>
 <details id="backup"><summary data-i18n>Generate backup authorization code</summary>
 <label data-i18n for="adopt-task">Agent task to authorize</label><select id="adopt-task"></select>

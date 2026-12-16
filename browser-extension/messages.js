@@ -2,6 +2,8 @@
 
 // English message IDs are the fallback text. Only project-owned copy is translated.
 globalThis.openBrowserChinese = Object.freeze({
+  "New workspace name": "新工作区名称",
+  "Create workspace and assign tab": "创建工作区并交给 Agent",
   "Language": "语言",
   "Follow system": "跟随系统",
   "Language is set by OPEN_BROWSER_LOCALE.": "界面语言由 OPEN_BROWSER_LOCALE 设置。",
@@ -58,9 +60,7 @@ globalThis.openBrowserChinese = Object.freeze({
   "Retry takeover": "重试人工接管",
   "Return to agent": "交回 Agent",
   "Take over this tab": "接管此页",
-  "Take over workspace": "接管工作区",
   "Ordinary tab": "普通标签页",
-  " · Ask the agent to create a named workspace first": " · 请让 Agent 先创建一个命名工作区",
   "The task ended or the service restarted.": "原任务已结束或服务已重启",
   "Reopen the extension on the tab you want to authorize.": "请在需要授权的标签页重新打开扩展。",
   "Connection failed": "连接失败",

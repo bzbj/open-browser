@@ -1,9 +1,67 @@
 import { randomBytes } from 'node:crypto';
 import { fail, googleVerificationOrigin, webOrigin } from './workspace-state.mjs';
 import { refreshTitle } from './desktop-page.mjs';
+import { redactSensitiveText } from './privacy-config.mjs';
 
-// Only the packaged extension supplies a target ID. Agent clients receive an
-// expiring capability scoped to one workspace and never enumerate ordinary tabs.
+// Resolve handles against live page objects, never a URL or a tab index.
+// Re-check ownership after every asynchronous lookup. Claiming the page
+// through adoptTab registers it synchronously before the first await.
+function ordinaryPages(service) {
+  const pages = new Set(service.sharedContext?.pages() ?? []);
+  for (const ws of service.workspaces.values()) {
+    if (ws.offer) pages.delete(ws.offer.page);
+    for (const tab of ws.pages.values()) pages.delete(tab.page);
+  }
+  return pages;
+}
+
+function sameDocument(page, record) {
+  return !page.isClosed() && record.url === page.url() &&
+    record.generation === page.nativePage.documentGeneration;
+}
+
+export async function listOrdinaryTabs(service) {
+  const handles = service.ordinaryTabs ??= new WeakMap();
+  const snapshot = [...ordinaryPages(service)];
+  const infos = await Promise.all(snapshot.map(page => page.refreshInfo().catch(() => null)));
+  const available = ordinaryPages(service);
+  const result = [];
+  for (const [i, page] of snapshot.entries()) {
+    if (!available.has(page) || page.isClosed()) continue;
+    const native = page.nativePage, info = infos[i];
+    const url = URL.parse(page.url());
+    if (info?.url !== page.url() || info?.type !== 'page' || info.subtype || !url || !['http:', 'https:'].includes(url.protocol) ||
+        url.username || url.password) continue;
+    let record = handles.get(page);
+    if (!record || !sameDocument(page, record)) {
+      record = {id:randomBytes(16).toString('hex'), url:page.url(), generation:native.documentGeneration};
+      handles.set(page,record);
+    }
+    result.push({tabId:record.id, origin:url.origin, title:redactSensitiveText(info.title || '').slice(0,240)});
+  }
+  return result;
+}
+
+export async function moveTab(service, ws, tabId) {
+  if (service.actors.getStore() !== ws.owner) fail('forbidden');
+  if (!tabId || typeof tabId !== 'string') fail('invalid_params');
+  const page = [...ordinaryPages(service)].find(p => service.ordinaryTabs?.get(p)?.id === tabId);
+  if (!page) fail('adoption_page_changed');
+  const record = service.ordinaryTabs.get(page);
+  if (ws.claimingTab || ws.pending || ws.everRegistered || ws.offer || ws.mode !== 'agent')
+    fail('adoption_requires_empty_workspace');
+  ws.claimingTab = true;
+  let info;
+  try { info = await page.refreshInfo().catch(() => null); }
+  finally { ws.claimingTab = false; }
+  if (!info || service.ordinaryTabs.get(page) !== record || !ordinaryPages(service).has(page) ||
+      !sameDocument(page,record)) fail('adoption_page_changed');
+  if (service.workspaces.get(ws.id) !== ws || ws.finishing) fail('workspace_not_found');
+  if (ws.offer) fail('adoption_requires_empty_workspace');
+  return adoptTab(service, ws, {}, {page, origin:webOrigin(info.url), targetId:info.targetId});
+}
+
+// The extension also supports explicit user assignment and a backup code.
 export async function offerTab(service, ws, {targetId, origin}) {
   if (!service.sharedContext || service.actors.getStore() !== 'desktop') fail('forbidden');
   if (ws.everRegistered || ws.pending || ws.mode !== 'agent') fail('adoption_requires_empty_workspace');
@@ -48,11 +106,13 @@ export async function offerTab(service, ws, {targetId, origin}) {
   fail('adoption_page_changed');
 }
 
-export async function adoptTab(service, ws, params) {
+export async function adoptTab(service, ws, params, selected) {
   if (service.actors.getStore() !== ws.owner) fail('forbidden');
-  const offer = ws.offer;
-  if (!offer || offer.token !== params.adoptionToken || Date.now() >= offer.expiresAt) fail('adoption_expired');
-  offer.revoke();
+  const offer = selected ?? ws.offer;
+  if (!selected) {
+    if (!offer || offer.token !== params.adoptionToken || Date.now() >= offer.expiresAt) fail('adoption_expired');
+    offer.revoke();
+  }
   if (ws.pending || ws.everRegistered || ws.mode !== 'agent') fail('adoption_requires_empty_workspace');
   if (offer.page.isClosed() || URL.parse(offer.page.url())?.origin !== offer.origin) fail('adoption_page_changed');
   if (googleVerificationOrigin(offer.page.url())) fail('human_verification_required');

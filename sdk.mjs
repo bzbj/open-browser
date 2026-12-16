@@ -133,6 +133,8 @@ export class OpenBrowserClient {
   createWorkspace(params = {}) { return this.call('createWorkspace', params); }
   open(params = {}) { return this.call('open', params); }
   grantOrigin(params) { return this.call('grantOrigin', params); }
+  listOrdinaryTabs() { return this.call('listOrdinaryTabs'); }
+  moveTabToWorkspace(workspaceId, tabId) { return this.call('moveTabToWorkspace', {workspaceId, tabId}); }
   listWorkspaces() { return this.call('listWorkspaces'); }
   getWorkspace(workspaceId) { return this.call('getWorkspace', { workspaceId }); }
   openPage(workspaceId, url) { return this.call('openPage', { workspaceId, url }); }

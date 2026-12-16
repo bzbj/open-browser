@@ -1,5 +1,5 @@
 import { ensurePageControl, hasPageTakeover, pageControl, workspaceControl } from './page-control.mjs';
-import { adoptTab, offerTab } from './tab-adoption.mjs';
+import { adoptTab, offerTab, listOrdinaryTabs, moveTab } from './tab-adoption.mjs';
 import { close as closeWorkspace, finish, finishDigest, previewFinish, handOff, returnToAgent } from './workspace-lifecycle.mjs';
 import { perform } from './action-execution.mjs';
 import { ServiceError, googleVerificationOrigin, allowedPageOrigin, clearFrameRefs, clearRefs, fail, managedPageNextAction, publicError, redact, requirePageOrigin, stringParam, webOrigin, workspaceView } from './workspace-state.mjs';
@@ -228,6 +228,7 @@ export class BrowserService {
     }
     if (method === 'createWorkspace') return this.create(params, clientId);
     if (method === 'open') return this.openWorkspace(params, clientId);
+    if (method === 'listOrdinaryTabs') return listOrdinaryTabs(this);
     if (method === 'listWorkspaces')
       return [...this.workspaces.values()].filter(ws => ws.owner === clientId).map(ws => workspaceView(ws));
     if (method === 'eventCursor') return this.store.cursor(clientId,params.workspaceId);
@@ -295,6 +296,7 @@ export class BrowserService {
     if (!statusQueries.has(method)) ws.lastActiveAt = Date.now();
     switch (method) {
       case 'getWorkspace': return workspaceView(ws, true);
+      case 'moveTabToWorkspace': return moveTab(this, ws, params.tabId);
       case 'offerCurrentTab': return offerTab(this, ws, params);
       case 'adoptCurrentTab': return adoptTab(this, ws, params);
       case 'canvasSnapshot': return this.enqueue(ws, async () => {
@@ -655,6 +657,7 @@ export class BrowserService {
   }
 
   register(ws, page, pageId = randomUUID()) {
+    this.ordinaryTabs?.delete(page);
     ws.everRegistered = true;
     const existing = [...ws.pages.values()].find(tab => tab.page === page);
     if (existing) return existing;

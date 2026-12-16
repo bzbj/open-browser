@@ -258,7 +258,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     const target = (await chrome.debugger.getTargets()).find(t => t.type === 'page' && t.tabId === tabId);
     if (!target || target.id !== targetId || new URL(target.url).origin !== origin)
       throw Error('adoption_page_changed');
-    return hostRequest('offerCurrentTab', {workspaceId, targetId, origin, bindOnApproval:message.params.bindOnApproval === true});
+    return hostRequest('offerCurrentTab', {workspaceId, name:message.params.name, targetId, origin, bindOnApproval:message.params.bindOnApproval === true});
   };
   dispatch().then(result => respond({ result }), error => respond({ error: error.message }));
   return true;
