@@ -1,3 +1,4 @@
+import { ensurePageControl, hasPageTakeover, pageControl, workspaceControl } from './page-control.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { discardDialog } from './page-dialogs.mjs';
 import { releaseInput } from './desktop-page.mjs';
@@ -15,14 +16,23 @@ export function previewFinish(service, ws, keepPageIds) {
   const keptPageIds = [], closedPageIds = [];
   for (const tab of ws.pages.values())
     (keepPageIds.includes(tab.id) || !tab.createdByAgent ? keptPageIds : closedPageIds).push(tab.id);
-  const previewId = createHash('sha256').update(JSON.stringify([ws.id, ws.generation, digest, keptPageIds, closedPageIds])).digest('hex');
+  const previewId = createHash('sha256').update(JSON.stringify([ws.id, ws.generation, digest, keptPageIds, closedPageIds,
+    Array.from(ws.pages.values(), tab => pageControl(ws, tab).generation)])).digest('hex');
   return {previewId, keptPageIds, closedPageIds};
 }
 
-function stopOperations(ws, controlTransferred = false) {
+function stopOperations(ws, controlTransferred = false, target) {
   if (!controlTransferred) ws.uploads?.clear();
-  ws.control.abort();
+  if (target) target.controlState.control.abort();
+  else {
+    ws.control.abort();
+    for (const tab of ws.pages.values()) {
+      tab.controlState?.control.abort();
+      delete tab.controlState;
+    }
+  }
   for (const job of ws.jobs) {
+    if (target && job.pageId !== target.id) continue;
     if (controlTransferred) job.controlTransferred = true;
     job.cancel = true;
     job.controller?.abort();
@@ -37,10 +47,11 @@ export async function finish(service, ws, {operationId, keepPageIds, controlGene
     if (past.digest !== digest) fail('operation_id_conflict');
     return ws.finishing?.operationId === operationId ? ws.finishing.promise : past.receipt;
   }
-  if (controlGeneration !== undefined && controlGeneration !== ws.generation) fail('stale_control');
+  if (controlGeneration !== undefined && controlGeneration !== workspaceControl(ws).generation) fail('stale_control');
   if (ws.finishing) fail('workspace_finishing');
   if (previewId !== undefined && (ws.pending || ws.inputPending || ws.popupTasks.size ||
       previewFinish(service, ws, keepPageIds).previewId !== previewId)) fail('finish_preview_changed');
+  if (hasPageTakeover(ws) && !trusted) fail('workspace_under_user_control');
   if (!trusted || ws.mode !== 'human') service.requireControl(ws, ws.generation);
   for (const id of keepPageIds) service.tab(ws, id);
   ws.offer?.revoke();
@@ -118,54 +129,67 @@ export async function finish(service, ws, {operationId, keepPageIds, controlGene
   return pending.promise;
 }
 
-export async function handOff(service, ws, pageId, focus = true, expectedGeneration) {
-  if (expectedGeneration !== undefined && expectedGeneration !== ws.generation) fail('stale_control');
-  if (ws.returning) fail('control_transition');
-  ws.verificationReturn = null;
-  const hasDialog = () => [...ws.pages.values()].some(page => page.dialog);
-  if (ws.handoff) return hasDialog() ? workspaceView(ws) : ws.handoff;
-  if (ws.mode === 'human') return workspaceView(ws);
+function transitionView(ws, target) {
+  const view = workspaceView(ws);
+  if (!target) return view;
+  const {mode, generation, unlockPending} = pageControl(ws, target);
+  return {...view, pageId:target.id, mode, controlGeneration:generation, ...(unlockPending && {unlockPending})};
+}
+
+export async function handOff(service, ws, pageId, focus = true, expectedGeneration, target) {
+  const current = target ? pageControl(ws, target) : workspaceControl(ws);
+  if (expectedGeneration !== undefined && expectedGeneration !== current.generation) fail('stale_control');
+  const state = ensurePageControl(ws, target);
+  const pages = () => target ? [target] : [...ws.pages.values()];
+  if (state.returning) fail('control_transition');
+  if (!target || ws.verificationReturn?.tab === target) ws.verificationReturn = null;
+  const hasDialog = () => pages().some(page => page.dialog);
+  if (state.handoff) return hasDialog() ? transitionView(ws, target) : state.handoff;
+  if (state.mode === 'human') return transitionView(ws, target);
   const tab = pageId ? service.tab(ws, pageId) :
     [...ws.pages.values()].find(t => t.verification) ?? [...ws.pages.values()].at(-1);
-  ws.mode = 'transferring';
-  service.store.event(ws.owner, ws.id, 'control', ws.mode);
-  ws.credentialRequests.clear();
-  ws.generation = randomUUID();
-  stopOperations(ws, true);
+  state.mode = 'transferring';
+  service.store.event(ws.owner, ws.id, 'control', state.mode, null, null, target && {pageId:target.id});
+  if (target) ws.credentialRequests.delete(target.id);
+  else ws.credentialRequests.clear();
+  state.generation = randomUUID();
+  stopOperations(ws, true, target);
   service.notify(ws);
-  ws.handoff = (async () => {
-    await Promise.allSettled([ws.tail,...ws.popupTasks]);
-    await Promise.all([...ws.pages.values()].map(tab=>service.visual?.release?.(tab)));
-    for (const candidate of ws.pages.values()) clearRefs(candidate);
+  state.handoff = (async () => {
+    await Promise.allSettled(target ? [target.opening, ws.lanes.get(target.id), ...(target.popupTasks ?? [])] :
+      [ws.tail, ...ws.popupTasks]);
+    await Promise.all(pages().map(tab=>service.visual?.release?.(tab)));
+    for (const candidate of pages()) clearRefs(candidate);
     try {
-      await setWorkspaceGuard(service, ws, false);
+      await setWorkspaceGuard(service, ws, false, target);
     } catch (error) {
-      ws.unlockPending = true;
+      state.unlockPending = true;
       service.notify(ws);
       throw error;
     }
-    ws.unlockPending = false;
-    if (ws.mode !== 'transferring') fail('workspace_closed');
-    ws.mode = 'human';
-    service.store.event(ws.owner, ws.id, 'control', ws.mode);
+    state.unlockPending = false;
+    if (state.mode !== 'transferring' || pageControl(ws, target) !== state) fail('workspace_closed');
+    if (target && ws.pages.get(target.id) !== target) fail('page_not_found');
+    state.mode = 'human';
+    service.store.event(ws.owner, ws.id, 'control', state.mode, null, null, target && {pageId:target.id});
     service.notify(ws);
     if (focus && tab && !tab.dialog && !tab.page.isClosed())
       await tab.page.bringToFront().catch(() => {});
-    await refreshControlGroups(service, ws);
-    return workspaceView(ws);
-  })().finally(() => { ws.handoff = null; });
+    await refreshControlGroups(service, ws, target);
+    return transitionView(ws, target);
+  })().finally(() => { state.handoff = null; });
   // A native dialog suspends the dispatched action. Let the desktop answer it
   // while ownership is transferring, then finish draining before enabling input.
   if (hasDialog()) {
-    ws.handoff.catch(() => {});
-    return workspaceView(ws);
+    state.handoff.catch(() => {});
+    return transitionView(ws, target);
   }
-  return ws.handoff;
+  return state.handoff;
 }
 
-async function setWorkspaceGuard(service, ws, enabled) {
+async function setWorkspaceGuard(service, ws, enabled, target) {
   if (!service.setInputGuard) return;
-  const results = await Promise.allSettled([...ws.pages.values()].map(async tab => {
+  const results = await Promise.allSettled((target ? [target] : [...ws.pages.values()]).map(async tab => {
     try { await service.setInputGuard(ws, tab, enabled); }
     catch (error) { if (!tab.page.isClosed()) throw error; }
   }));
@@ -173,64 +197,67 @@ async function setWorkspaceGuard(service, ws, enabled) {
   if (failed) throw failed.reason;
 }
 
-async function refreshControlGroups(service, ws) {
+async function refreshControlGroups(service, ws, target) {
   if (!service.groupTab) return;
-  await Promise.allSettled([...ws.pages.values()].filter(tab => !tab.dialog && !tab.page.isClosed())
+  await Promise.allSettled((target ? [target] : [...ws.pages.values()]).filter(tab => !tab.dialog && !tab.page.isClosed())
     .map(async tab => service.syncTab(ws, tab)));
 }
 
-export async function returnToAgent(service, ws, expectedGeneration) {
-  if (expectedGeneration !== undefined && expectedGeneration !== ws.generation) fail('stale_control');
-  if (ws.returning) return ws.returning;
-  if (ws.handoff && ws.mode === 'transferring') {
-    if ([...ws.pages.values()].some(tab => tab.dialog)) fail('control_transition');
-    await ws.handoff;
-    if (expectedGeneration !== undefined && expectedGeneration !== ws.generation) fail('stale_control');
-    if (ws.returning) return ws.returning;
+export async function returnToAgent(service, ws, expectedGeneration, target) {
+  const state = pageControl(ws, target);
+  const pages = () => target ? [target] : [...ws.pages.values()];
+  if (expectedGeneration !== undefined && expectedGeneration !== state.generation) fail('stale_control');
+  if (state.returning) return state.returning;
+  if (state.handoff && state.mode === 'transferring') {
+    if (pages().some(tab => tab.dialog)) fail('control_transition');
+    await state.handoff;
+    if (expectedGeneration !== undefined && expectedGeneration !== state.generation) fail('stale_control');
+    if (state.returning) return state.returning;
   }
-  if (ws.mode !== 'human') fail('not_in_human_control');
-  const waitingForGoogle = () => [...ws.pages.values()].some(tab => tab.verification?.provider === 'google');
+  if (state.mode !== 'human') fail('not_in_human_control');
+  const waitingForGoogle = () => pages().some(tab => tab.verification?.provider === 'google');
   if (waitingForGoogle()) fail('human_verification_required');
-  ws.verificationReturn = null;
-  ws.mode = 'transferring';
-  service.store.event(ws.owner, ws.id, 'control', ws.mode);
-  ws.generation = randomUUID();
+  if (!target || ws.verificationReturn?.tab === target) ws.verificationReturn = null;
+  state.mode = 'transferring';
+  service.store.event(ws.owner, ws.id, 'control', state.mode, null, null, target && {pageId:target.id});
+  state.generation = randomUUID();
   service.notify(ws);
-  ws.returning = (async () => {
+  state.returning = (async () => {
     try {
       await ws.inputTail;
-      await Promise.all([...ws.pages.values()].map(releaseInput));
-      ws.guardLost = false;
-      await setWorkspaceGuard(service, ws, true);
+      await Promise.all(pages().map(releaseInput));
+      if (!target) ws.guardLost = false;
+      await setWorkspaceGuard(service, ws, true, target);
       if (waitingForGoogle()) fail('human_verification_required');
       if (ws.guardLost) fail('input_guard_unavailable');
     } catch (error) {
-      try { await setWorkspaceGuard(service, ws, false); }
+      try { await setWorkspaceGuard(service, ws, false, target); }
       catch (rollbackError) {
-        ws.unlockPending = true;
+        state.unlockPending = true;
         service.notify(ws);
         throw rollbackError;
       }
-      if (ws.mode === 'transferring') {
-        ws.mode = 'human';
-        service.store.event(ws.owner, ws.id, 'control', ws.mode);
+      if (state.mode === 'transferring') {
+        state.mode = 'human';
+        service.store.event(ws.owner, ws.id, 'control', state.mode, null, null, target && {pageId:target.id});
         service.notify(ws);
       }
       throw error;
     }
-    if (ws.mode !== 'transferring') fail('workspace_closed');
+    if (state.mode !== 'transferring' || pageControl(ws, target) !== state) fail('workspace_closed');
+    if (target && ws.pages.get(target.id) !== target) fail('page_not_found');
     // Returning control acknowledges that the user handled the visible site
     // verification. A later navigation or response can raise it again.
-    for (const tab of ws.pages.values()) tab.verification = null;
-    ws.securityChallenge = null;
-    ws.control = new AbortController();
-    ws.mode = 'agent';
-    service.store.event(ws.owner, ws.id, 'control', ws.mode);
+    for (const tab of pages()) tab.verification = null;
+    ws.securityChallenge = [...ws.pages.values()].find(t => t.verification)?.verification ?? null;
+    state.control = new AbortController();
+    state.mode = 'agent';
+    service.store.event(ws.owner, ws.id, 'control', state.mode, null, null, target && {pageId:target.id});
     service.notify(ws);
-    await refreshControlGroups(service, ws);
-    return workspaceView(ws);
-  })().finally(() => { ws.returning = null; });
-  return ws.returning;
+    await refreshControlGroups(service, ws, target);
+    return transitionView(ws, target);
+  })().finally(() => { state.returning = null; });
+  return state.returning;
 }
 
 export async function close(service, ws, reason = 'explicit_close') {

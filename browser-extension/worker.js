@@ -48,7 +48,7 @@ async function groupPage(state) {
     groupId = await chrome.tabs.group({ tabIds: tab.id, createProperties: { windowId: tab.windowId } });
     await chrome.storage.session.set({ [key]: groupId });
   }
-  await updateGroup(groupId, group, state);
+  await updateGroup(groupId, group, {...state, mode:state.groupMode ?? state.mode});
   await registerAction(tab.id, state);
   await chrome.storage.session.set({ ['page:' + workspaceId + ':' + state.pageId]: { tabId: tab.id } });
   return { groupId, tabId: tab.id };

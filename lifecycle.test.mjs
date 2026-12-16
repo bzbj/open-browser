@@ -706,8 +706,13 @@ test('only a temporary verification handoff resumes on a successful, idle result
     await control(reason==='manual'?'takeControl':'handOff');
     idle=reason!=='active';
     await commit(reason==='unrelated'?'/account':'/search?q=test',reason==='error'?403:200);
-    assert.equal(ws.mode,'human',reason);
+    const view = await control('getWorkspace');
+    assert.equal(view.pages[0].mode,'human',reason);
+    assert.equal(view.mode,'human',reason);
+    assert.equal(ws.mode,reason==='manual'?'agent':'human',reason);
+    await assert.rejects(service.call('observe',{workspaceId,pageId:tab.id},'owner'),{code:'workspace_under_user_control'});
     await control('returnToAgent');
+    assert.equal((await control('getWorkspace')).pages[0].mode,'agent',reason);
   }
   tab.unregister();
 });
@@ -735,4 +740,56 @@ test('diagnosis and paged exports preserve owner, workspace, expiry and independ
     for (const key of ['operations','events']) assert.deepEqual([...first[key],...rest[key]],all[key]);
     assert.equal(rest.truncated,false);
   }
+});
+
+test('manual takeover isolates page queues, input guards and control generations', {timeout:5000}, async t => {
+  const guards = [];
+  const service = new BrowserService({newBrowserCDPSession:async()=>({detach:async()=>{}})}, {
+    sharedContext:{}, concurrency:1, setInputGuard:async (tab, enabled) => guards.push([tab.id, enabled]),
+  });
+  const blocker = Promise.withResolvers();
+  t.after(async () => { blocker.resolve(); await service.shutdown(); });
+  const call = (method, params) => service.call(method, params, 'owner');
+  const {workspaceId} = await call('createWorkspace', {name:'Two tabs',allowedOrigins:['https://example.org']});
+  const ws = service.workspaces.get(workspaceId);
+  const add = pageId => {
+    const page = Object.assign(new EventEmitter(), {url:()=>'https://example.org/', title:async()=>'',
+      isClosed:()=>false, bringToFront:async()=>{}, close:async()=>{}});
+    service.register(ws,page,pageId);
+    return {workspaceId, pageId};
+  };
+  const a = add('a');
+  // Legacy clients may omit the page only when the target is unambiguous.
+  const first = await call('takeControl', {workspaceId});
+  assert.equal(first.mode,'human');
+  const b = add('b');
+  await assert.rejects(call('takeControl',{workspaceId}), {code:'page_not_found'});
+  const view = () => call('getWorkspace',{workspaceId});
+  const modes = async () => (await view()).pages.map(p => p.mode);
+  assert.deepEqual(await modes(),['human','agent']);
+  const bGeneration = (await view()).pages[1].controlGeneration;
+  await call('returnToAgent',{...a, controlGeneration:first.controlGeneration});
+  const running = service.enqueue(ws, () => blocker.promise, {kind:'observe',pageId:'b'});
+  await tick();
+  const queued = service.enqueue(ws, () => assert.fail('queued input escaped takeover'), {kind:'observe',pageId:'a'});
+  const cancelled = assert.rejects(queued,{code:'operation_cancelled'});
+  await tick();
+  const humanA = await call('takeControl',a);
+  await cancelled;
+  assert.deepEqual(await modes(),['human','agent']);
+  assert.equal((await view()).pages[1].controlGeneration,bGeneration);
+  assert.deepEqual(guards,[['a',false],['a',true],['a',false]]);
+  await assert.rejects(call('closeWorkspace',{workspaceId}), {code:'workspace_under_user_control'});
+  blocker.resolve('completed');
+  assert.equal(await running,'completed');
+  const humanB = await call('takeControl',b);
+  assert.deepEqual(await modes(),['human','human']);
+  await assert.rejects(call('returnToAgent',{workspaceId}), {code:'page_not_found'});
+  await assert.rejects(call('returnToAgent',{...b,controlGeneration:humanA.controlGeneration}),{code:'stale_control'});
+  await call('returnToAgent',{...a,controlGeneration:humanA.controlGeneration});
+  assert.deepEqual(await modes(),['agent','human']);
+  assert.equal((await view()).pages[1].controlGeneration,humanB.controlGeneration);
+  await call('returnToAgent',{...b,controlGeneration:humanB.controlGeneration});
+  assert.deepEqual(await modes(),['agent','agent']);
+  assert.deepEqual(guards.slice(3),[['b',false],['a',true],['b',true]]);
 });

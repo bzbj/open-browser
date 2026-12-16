@@ -573,7 +573,16 @@ test('shared Chromium profile keeps workspace targets, origins and lifetimes sep
   assert.ok(events.some(view => view.workspaceId === a.workspaceId &&
     view.activity.current?.kind === 'act' && view.activity.current.completedSteps === 1));
   await assert.rejects(call('takeControl', { ...first, controlGeneration: 'old' }), { code: 'stale_control' });
+  const sibling = (await call('getWorkspace', first)).pages.find(p => p.pageId !== first.pageId);
+  const before = await call('observe', sibling);
   const human = await call('takeControl', { ...first, controlGeneration: a.controlGeneration });
+  await assert.rejects(call('observe', first), {code:'workspace_under_user_control'});
+  await assert.rejects(call('listConsole', first), {code:'workspace_under_user_control'});
+  assert.equal((await call('observe', sibling)).controlGeneration, before.controlGeneration);
+  const mixed = await call('getWorkspace', first);
+  assert.equal(mixed.pages.find(p => p.pageId === first.pageId).mode, 'human');
+  assert.equal(mixed.pages.find(p => p.pageId === sibling.pageId).mode, 'agent');
+  await assert.rejects(call('returnToAgent', sibling), {code:'not_in_human_control'});
   assert.equal(groups.get(page).mode, 'human');
   assert.equal(groups.get(page).agentName, a.agentName);
   await assert.rejects(call('returnToAgent', { ...first, controlGeneration: a.controlGeneration }), { code: 'stale_control' });
@@ -596,11 +605,34 @@ test('shared Chromium profile keeps workspace targets, origins and lifetimes sep
     { code: 'origin_denied' });
   }
   await call('closeWorkspace', first);
-  const modes = events.filter(view => view.workspaceId === a.workspaceId).map(view => view.mode);
+  const modes = events.filter(view => view.workspaceId === a.workspaceId)
+    .map(view => view.pages.find(p => p.pageId === first.pageId)?.mode ?? view.mode);
   assert.ok(modes.includes('transferring') && modes.includes('human'));
   assert.equal(modes.at(-1), 'closed');
   assert.equal(page.isClosed(), true);
   assert.equal(personal.isClosed(), false);
   assert.equal(popup.isClosed(), false);
   assert.match((await call('observe', second)).text, /sid=\[redacted\]/);
+
+  // Registration exposes the new tab to the toolbar before its first navigation.
+  const registered = Promise.withResolvers(), proceed = Promise.withResolvers();
+  const group = service.groupTab;
+  service.groupTab = async (...args) => {
+    await group(...args);
+    if (args[3] === 'agent') {
+      registered.resolve(args[5]);
+      await proceed.promise;
+    }
+  };
+  const openingPage = call('openPage', {workspaceId:b.workspaceId, url:origin + '/pending'});
+  const pageId = await Promise.race([registered.promise, openingPage.then(page => page.pageId)]);
+  const pending = {workspaceId:b.workspaceId, pageId};
+  const transfer = call('takeControl', pending);
+  await sleep(0);
+  const during = await call('getWorkspace', second);
+  proceed.resolve();
+  await Promise.all([openingPage, transfer]);
+  assert.equal(during.pages.find(p => p.pageId === pageId).mode, 'transferring');
+  await assert.rejects(call('observe', pending), {code:'workspace_under_user_control'});
+  await call('observe', second);
 });

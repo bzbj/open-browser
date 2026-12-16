@@ -33,7 +33,7 @@ async function performNativeBasicAction(service, ws, tab, action, op, documentId
   const refActor = tab.nativeRefActors?.get(action.ref) ?? tab.nativeFrameRefActors?.get(action.ref);
   if (refActor !== undefined && refActor !== actor) fail('stale_ref');
   if (!nativeRef || !(action.kind === 'upload' || ['click', 'doubleClick', 'hover', 'press', 'scroll', 'drag', 'fill', 'fillCredential', 'select', 'setChecked'].includes(action.kind))) return false;
-  service.requireControl(ws, controlGeneration);
+  service.requireControl(ws, controlGeneration, tab);
   requirePageOrigin(ws, tab);
   if (tab.documentId !== documentId) fail('stale_document');
   if (action.kind === 'upload') {
@@ -105,7 +105,7 @@ async function performNativeBasicAction(service, ws, tab, action, op, documentId
     if (op.cancel) fail('operation_cancelled');
     if (!state?.code || state.code !== 'target_not_actionable') break;
     ensureBudget(op);
-    service.requireControl(ws, controlGeneration);
+    service.requireControl(ws, controlGeneration, tab);
     if (tab.documentId !== documentId) fail('stale_document');
     const remaining = actionabilityDeadline - Date.now();
     if (remaining <= 0) fail('target_not_actionable');
@@ -177,7 +177,7 @@ async function performNativeWait(service, ws, tab, action, op, documentId, contr
   while (true) {
     if (op.cancel) fail('operation_cancelled');
     ensureBudget(op);
-    service.requireControl(ws, controlGeneration);
+    service.requireControl(ws, controlGeneration, tab);
     requirePageOrigin(ws, tab);
     if (!allowDocumentChange && tab.documentId !== documentId) fail('stale_document');
     const stepTimeoutMs = Math.max(1, Math.min(deadline - Date.now(), op.deadline === undefined ? Infinity : op.deadline - Date.now()));
@@ -197,7 +197,7 @@ async function performNativeWait(service, ws, tab, action, op, documentId, contr
 function beforeDispatch(service, ws, tab, op, documentId, generation) {
   if (op.cancel) fail('operation_cancelled');
   ensureBudget(op);
-  service.requireControl(ws, generation);
+  service.requireControl(ws, generation, tab);
   requirePageOrigin(ws, tab);
   if (tab.documentId !== documentId) fail('stale_document');
   op.receipt.phase = 'dispatching';
@@ -246,7 +246,7 @@ export async function perform(service, ws, tab, { documentId, controlGeneration,
     receipt.stepKind = action.kind;
     service.notify(ws);
     if (op.cancel) { receipt.state = 'cancelled'; receipt.phase = 'cancelled'; return; }
-    service.requireControl(ws, controlGeneration);
+    service.requireControl(ws, controlGeneration, tab);
     const origin = requirePageOrigin(ws, tab);
     // A read-only completion condition may follow a navigation caused by this batch.
     const followNavigation = action.kind === 'wait' && (receipt.completedSteps > 0 || action.navigation);
@@ -300,7 +300,7 @@ export async function perform(service, ws, tab, { documentId, controlGeneration,
     receipt.phase = 'verifying';
     const cursorInvalidated = Boolean(observationOptions?.cursor && before?.documentId !== tab.documentId);
     try {
-      service.requireControl(ws, controlGeneration);
+      service.requireControl(ws, controlGeneration, tab);
       let after;
       let scopeChanged = cursorInvalidated;
       try {

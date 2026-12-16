@@ -1,3 +1,4 @@
+import { pageControl } from './page-control.mjs';
 import {createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 
@@ -78,7 +79,7 @@ export class TabRecovery {
       this.entries.set(ws,state);
     }
     const [tab] = ws.pages.values();
-    const eligible = ws.mode === 'agent' && !ws.finishing && !ws.securityChallenge && !ws.guardLost &&
+    const eligible = pageControl(ws, tab).mode === 'agent' && !ws.finishing && !ws.securityChallenge && !ws.guardLost &&
       tab && !tab.dialog && !tab.needsSubmissionReview && !tab.page.isClosed() &&
       ws.origins.has(URL.parse(tab.page.url())?.origin) && ![...ws.jobs].some(job => job.kind === 'act');
     if (state.saved && (!eligible || state.documentId !== tab.documentId)) {

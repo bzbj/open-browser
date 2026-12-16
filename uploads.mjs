@@ -1,3 +1,4 @@
+import { pageControl } from './page-control.mjs';
 import {randomUUID} from 'node:crypto';
 
 const maxFileBytes = 8 * 1024 * 1024;
@@ -27,7 +28,7 @@ export class UploadGrants {
   }
   grant(ws,tab,params) {
     const {name,mimeType='',data,origin,documentId,controlGeneration} = params;
-    if (ws.mode !== 'agent' || ws.generation !== controlGeneration || tab.documentId !== documentId)
+    if (pageControl(ws, tab).mode !== 'agent' || pageControl(ws, tab).generation !== controlGeneration || tab.documentId !== documentId)
       fail('stale_control');
     if (!ws.origins.has(origin) || URL.parse(tab.page.url())?.origin !== origin) fail('origin_denied');
     if (typeof data !== 'string' || data.length > 4*Math.ceil(maxFileBytes/3) ||
@@ -44,7 +45,7 @@ export class UploadGrants {
   get(ws,tab,id) {
     const entry=this.entries.get(id);
     if (!entry || !ws.origins.has(entry.info.origin) ||
-        entry.info.origin!==URL.parse(tab.page.url())?.origin || ws.mode!=='agent') fail('file_grant_invalid');
+        entry.info.origin!==URL.parse(tab.page.url())?.origin || pageControl(ws, tab).mode!=='agent') fail('file_grant_invalid');
     return entry;
   }
 }

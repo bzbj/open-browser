@@ -1,9 +1,10 @@
+import { pageControl } from './page-control.mjs';
 // Native desktop surface. Its pixel stream and input are private host calls.
 function reject(code) { throw Object.assign(new Error(code), { code }); }
 
 function checkPage(ws, tab, documentId, generation) {
   if (ws.pages.get(tab.id) !== tab || tab.page.isClosed()) reject('page_not_found');
-  if (ws.generation !== generation || !['agent', 'human'].includes(ws.mode)) reject('stale_control');
+  if (pageControl(ws, tab).generation !== generation || !['agent', 'human'].includes(pageControl(ws, tab).mode)) reject('stale_control');
   if (tab.documentId !== documentId) reject('stale_observation');
   if (!ws.origins.has(URL.parse(tab.page.url())?.origin)) reject('origin_denied');
 }
@@ -208,10 +209,10 @@ export async function releaseInput(tab) {
   tab.heldButtons.clear();
 }
 
-export function enqueueHuman(ws, generation, work) {
+export function enqueueHuman(ws, tab, generation, work) {
   const check = () => {
-    if (ws.mode !== 'human') reject('not_in_human_control');
-    if (ws.generation !== generation) reject('stale_control');
+    if (pageControl(ws, tab).mode !== 'human') reject('not_in_human_control');
+    if (pageControl(ws, tab).generation !== generation) reject('stale_control');
   };
   check();
   if (ws.inputPending >= 128) reject('queue_full');
@@ -226,7 +227,7 @@ export function enqueueHuman(ws, generation, work) {
 
 export function pageInput(ws, tab, { documentId, controlGeneration, event }) {
   validateEvent(event);
-  return enqueueHuman(ws, controlGeneration, async checkOwner => {
+  return enqueueHuman(ws, tab, controlGeneration, async checkOwner => {
     const check = () => {
       checkOwner();
       checkPage(ws, tab, documentId, controlGeneration);
@@ -243,7 +244,7 @@ export class DesktopFrames {
 
   async capture(ws, tab, { width, height }) {
     const { page, documentId } = tab;
-    const controlGeneration = ws.generation;
+    const controlGeneration = pageControl(ws, tab).generation;
     const check = () => checkPage(ws, tab, documentId, controlGeneration);
     check();
     const current = page.viewportSize() || await this.nativeViewport(tab);

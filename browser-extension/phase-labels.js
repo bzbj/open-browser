@@ -26,7 +26,7 @@ const extensionErrors = messageLabels({
   host_timeout: "Open Browser received the request but the service timed out. Check the app and try again.",
   queue_full: "The service is busy. Try again shortly.",
   stale_control: "Control has changed. Refresh the workspace and try again.",
-  workspace_under_user_control: "The user controls this workspace. Return control to the agent first.",
+  workspace_under_user_control: "The user controls this tab. Return control to the agent first.",
   stale_document: "The page binding has changed. Reopen the extension on the target tab.",
   origin_denied: "The site is outside this task’s allowed origins.",
   adoption_page_changed: "The current tab cannot be assigned to this workspace.",

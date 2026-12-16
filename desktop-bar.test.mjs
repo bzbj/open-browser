@@ -100,15 +100,19 @@ test('desktop bar follows the foreground tab and validates clicks against the cu
       assert.equal(current.controlGeneration, agent.controlGeneration);
     }
   }
+  const background = await api.openPage(workspaceId, 'http://127.0.0.1:' + site.address().port + '/background');
+  const before = await api.observe(background);
   from = frames.length;
   click(agent);
   const taken = await active('human', from);
   assert.notEqual(taken.controlGeneration, agent.controlGeneration);
   await assert.rejects(api.observe(page), { code: 'workspace_under_user_control' });
+  assert.equal((await api.observe(background)).controlGeneration, before.controlGeneration);
   from = frames.length;
   click(taken);
   const returned = await active('agent', from);
   from = frames.length;
+  assert.equal((await api.observe(background)).controlGeneration, before.controlGeneration);
   click(returned, { action: 'delivery' });
   await waitFrame('hidden bar after returning to the ordinary tab', ordinary, from);
   // The native bar is hidden as soon as the kept tab leaves the task group.

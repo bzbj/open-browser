@@ -1,3 +1,4 @@
+import { ensurePageControl, hasPageTakeover, pageControl, workspaceControl } from './page-control.mjs';
 import { adoptTab, offerTab } from './tab-adoption.mjs';
 import { close as closeWorkspace, finish, finishDigest, previewFinish, handOff, returnToAgent } from './workspace-lifecycle.mjs';
 import { perform } from './action-execution.mjs';
@@ -159,7 +160,7 @@ export class BrowserService {
       for (const ws of this.workspaces.values()) {
         // An assigned user tab stays attached until the tab or task is closed.
         if (ws.singleTab && ws.pages.size) continue;
-        if (ws.mode === 'agent' && !ws.pending && !ws.finishing && ws.lastActiveAt <= cutoff &&
+        if (ws.mode === 'agent' && !hasPageTakeover(ws) && !ws.pending && !ws.finishing && ws.lastActiveAt <= cutoff &&
             !ws.credentialRequests.size && ![...ws.pages.values()].some(tab =>
               tab.needsSubmissionReview || (this.sharedContext && tab.verification?.provider === 'google')))
           void closeWorkspace(this, ws, 'idle_timeout').catch(() => {});
@@ -188,7 +189,7 @@ export class BrowserService {
     const bounds = center ? Promise.resolve(center) : this.nativeAdapter.targetBounds(tab, ref);
     void bounds.then(box => {
       if (!box || tab.latestTarget !== ticket || ws.pages.get(tab.id) !== tab || tab.page.isClosed() ||
-          ws.mode !== 'agent' || ws.generation !== controlGeneration || tab.documentId !== documentId ||
+          pageControl(ws, tab).mode !== 'agent' || pageControl(ws, tab).generation !== controlGeneration || tab.documentId !== documentId ||
           allowedPageOrigin(ws, tab) !== origin) return;
       const target = {workspaceId:ws.id, pageId:tab.id, documentId, controlGeneration,
         x:box.x, y:box.y, origin};
@@ -249,7 +250,7 @@ export class BrowserService {
       const closeReason = !ws ? this.store.closeReason(clientId, params.workspaceId) : undefined;
       const pages = records.filter(row => row.kind === 'page').map(({id, disposition, origin}) => {
         const managed = ws?.pages.has(id);
-        const nextAction = managed ? managedPageNextAction(ws) : 'request_tab_selection';
+        const nextAction = managed ? managedPageNextAction(ws, ws.pages.get(id)) : 'request_tab_selection';
         return {pageId:id, ...(origin && {origin}), ...(disposition && {lastDisposition:disposition}),
           next:!managed ? 'handle_unavailable' : nextAction === 'reattachPage' ? 'observe' : nextAction,
           pageAvailability:ws ? (managed ? 'managed' : 'closed') : disposition === 'closed' ? 'closed' : 'unregistered',
@@ -257,7 +258,7 @@ export class BrowserService {
         };
       });
       return {
-        workspaceId:params.workspaceId, mode:ws?.mode ?? 'unavailable', pages,
+        workspaceId:params.workspaceId, mode:ws ? workspaceControl(ws).mode : 'unavailable', pages,
         ...(!ws && {closeReason}),
         deliveries:records.filter(row => row.kind === 'download').map(row => ({downloadId:row.id})),
         outputs:records.filter(row => row.kind === 'output').map(row => ({outputId:row.id})),
@@ -298,14 +299,14 @@ export class BrowserService {
       case 'adoptCurrentTab': return adoptTab(this, ws, params);
       case 'canvasSnapshot': return this.enqueue(ws, async () => {
         const tab = this.tab(ws, params.pageId);
-        const origin = requirePageOrigin(ws, tab), documentId = tab.documentId, controlGeneration = ws.generation;
+        const origin = requirePageOrigin(ws, tab), documentId = tab.documentId, controlGeneration = pageControl(ws, tab).generation;
         const nativeBridge = this.nativeAdapter?.canvasSnapshot
           ? await this.nativeAdapter.canvasSnapshot(tab, [origin]).catch(error => {
             if (!['native_cdp_unavailable','native_target_unavailable','target_closed','target_unavailable','cdp_error','evaluation_failed'].includes(error.code)) throw error;
             return null;
           }) : null;
         const data = nativeBridge;
-        this.requireControl(ws, controlGeneration);
+        this.requireControl(ws, controlGeneration, tab);
         if (!data || ws.pages.get(tab.id) !== tab || tab.documentId !== documentId || requirePageOrigin(ws, tab) !== origin)
           fail('stale_observation');
         for (const row of [...data.nodes, ...data.edges, ...data.messages, ...data.attachments, ...(data.surfaces || [])]) {
@@ -323,7 +324,7 @@ export class BrowserService {
       case 'previewFinish': return previewFinish(this, ws, params.keepPageIds);
       case 'reattachPage': {
         this.tab(ws, params.pageId);
-        const waiting = () => ws.mode !== 'agent' || ws.credentialRequests.has(params.pageId);
+        const waiting = () => pageControl(ws, ws.pages.get(params.pageId)).mode !== 'agent' || ws.credentialRequests.has(params.pageId);
         if (params.waitMs && waiting()) {
           ws.controlWaiters ??= new Set();
           if (ws.controlWaiters.size >= 32) fail('queue_full');
@@ -336,7 +337,7 @@ export class BrowserService {
             };
             const timer = setTimeout(() => {
               ws.controlWaiters.delete(resume);
-              reject(new ServiceError(ws.mode==='agent' ? 'credential_required' : 'workspace_under_user_control'));
+              reject(new ServiceError(pageControl(ws, ws.pages.get(params.pageId)).mode==='agent' ? 'credential_required' : 'workspace_under_user_control'));
             }, params.waitMs);
             ws.controlWaiters.add(resume);
           });
@@ -344,7 +345,7 @@ export class BrowserService {
         return this.refreshBoundPage(ws, params.pageId);
       }
       case 'prepareUpload': {
-        this.requireControl(ws,params.controlGeneration);
+        this.requireControl(ws,params.controlGeneration,this.tab(ws,params.pageId));
         return ws.uploads.prepare(ws,this.tab(ws,params.pageId),params);
       }
       case 'listUploads': return ws.uploads.list();
@@ -366,7 +367,10 @@ export class BrowserService {
       case 'listOutputs': return ws.downloads.listOutputs();
       case 'readOutput': return ws.downloads.readOutput(params.outputId, params);
       case 'cancelDownload':
-        if (this.actors.getStore() !== 'desktop') this.requireControl(ws, ws.generation);
+        if (this.actors.getStore() !== 'desktop') {
+          const tab = ws.pages.get(ws.downloads.get(params.downloadId).info.pageId);
+          this.requireControl(ws, pageControl(ws, tab).generation, tab);
+        }
         return ws.downloads.cancel(params.downloadId);
       case 'keepDownload':
         if (this.actors.getStore() !== 'desktop') fail('forbidden');
@@ -374,7 +378,7 @@ export class BrowserService {
       case 'visualStatus': return {lastCapture:ws.lastVisualCapture || null};
       case 'grantOrigin': {
         if (ws.singleTab) fail('single_tab_scope');
-        if (params.controlGeneration !== ws.generation || !['agent', 'human'].includes(ws.mode)) fail('stale_control');
+        if (params.controlGeneration !== workspaceControl(ws).generation || !['agent', 'human'].includes(workspaceControl(ws).mode)) fail('stale_control');
         const origin = webOrigin(params.origin);
         if (origin !== params.origin || !['navigation', 'resource', 'download'].includes(params.scope)) fail('invalid_params');
         const key = params.scope + '\n' + origin;
@@ -393,7 +397,7 @@ export class BrowserService {
         return frame;
       }, {kind:'captureVisual',pageId:params.pageId});
       case 'captureRemoteVisual': return this.visual.capture(ws,this.tab(ws,params.pageId),this.actors.getStore(),params,'human');
-      case 'remoteVisualInput': return enqueueHuman(ws,params.controlGeneration,() =>
+      case 'remoteVisualInput': return enqueueHuman(ws,this.tab(ws,params.pageId),params.controlGeneration,() =>
         this.visual.input(ws,this.tab(ws,params.pageId),this.actors.getStore(),params,'human'));
       case 'pageFrame': {
         const frame = await this.frames.capture(ws, this.tab(ws, params.pageId), params);
@@ -414,7 +418,7 @@ export class BrowserService {
       case 'observeReadOnly': return this.enqueue(ws, () => this.observe(ws, this.tab(ws, params.pageId), params, true),
         { kind:'observe', pageId:params.pageId });
       case 'showPage':
-        if (ws.mode !== 'human') fail('not_in_human_control');
+        if (pageControl(ws, this.tab(ws, params.pageId)).mode !== 'human') fail('not_in_human_control');
         await this.tab(ws, params.pageId).page.bringToFront();
         return { workspaceId: ws.id, pageId: params.pageId };
       case 'openPage': return this.enqueue(ws, job => {
@@ -428,7 +432,8 @@ export class BrowserService {
       case 'setCredential': return this.setCredential(ws, params);
       case 'resolveCredential': {
         const request = ws.credentialRequests.get(params.pageId);
-        if (!request || ws.mode !== 'agent' || ws.generation !== params.controlGeneration ||
+        const state = pageControl(ws, ws.pages.get(params.pageId));
+        if (!request || state.mode !== 'agent' || state.generation !== params.controlGeneration ||
             this.tab(ws, params.pageId).documentId !== params.documentId ||
             !['documentId','controlGeneration','operationId','origin','credentialRef'].every(k => request[k] === params[k]) ||
             !allowedPageOrigin(ws,this.tab(ws,params.pageId))) fail('stale_credential_request');
@@ -449,7 +454,7 @@ export class BrowserService {
         }
         if (method === 'cancelOperation') {
           const tab = ws.pages.get(op.pageId);
-          if (ws.mode === 'agent' && tab?.dialog?.info.operationId === op.receipt.operationId) discardDialog(tab);
+          if (pageControl(ws, tab).mode === 'agent' && tab?.dialog?.info.operationId === op.receipt.operationId) discardDialog(tab);
           op.cancel = true;
           op.controller?.abort();
           if (op.receipt.state === 'queued') {
@@ -462,6 +467,7 @@ export class BrowserService {
         return this.waitReceipt(ws, op, params.waitMs);
       }
       case 'handOff': {
+        if (hasPageTakeover(ws)) fail('workspace_under_user_control');
         // Only a verification handoff initiated by the agent can resume itself.
         const challenge = ws.mode === 'agent' && ws.securityChallenge;
         const tab = challenge && [...ws.pages.values()].find(t=>t.verification===challenge);
@@ -470,22 +476,31 @@ export class BrowserService {
           ws.verificationReturn = {tab,provider:challenge.provider,origin:challenge.origin,generation:ws.generation};
         return state;
       }
-      case 'takeControl': return this.handOff(ws, params.pageId, true, params.controlGeneration);
+      case 'takeControl':
+        if (params.pageId === undefined && ws.pages.size > 1) fail('page_not_found');
+        return this.takePage(ws, params.pageId === undefined ? ws.pages.keys().next().value : params.pageId,
+          true, params.controlGeneration);
       case 'returnToAgent': {
-        if (params.pageId !== undefined) this.tab(ws, params.pageId);
-        const state = await this.returnToAgent(ws, params.controlGeneration);
+        let target = params.pageId === undefined ? undefined : this.tab(ws, params.pageId);
+        if (ws.mode !== 'agent') target = undefined;
+        else if (!target) {
+          const taken = [...ws.pages.values()].filter(tab => pageControl(ws, tab).mode !== 'agent');
+          if (taken.length > 1) fail('page_not_found');
+          target = taken[0];
+        }
+        const state = await returnToAgent(this, ws, params.controlGeneration, target);
         if (params.pageId === undefined) return state;
         try {
           const observation = await this.refreshBoundPage(ws, params.pageId);
-          return {...workspaceView(ws), observation};
+          return {...state, observation};
         } catch (error) {
           // Control already changed. Report a page-specific failure separately
           // so the caller can recover without replaying the handoff.
-          return {...workspaceView(ws), pageError:{pageId:params.pageId,code:publicError(error)}};
+          return {...state, pageError:{pageId:params.pageId,code:publicError(error)}};
         }
       }
       case 'closeWorkspace':
-        if (ws.mode !== 'agent') fail('workspace_under_user_control');
+        if (ws.mode !== 'agent' || hasPageTakeover(ws)) fail('workspace_under_user_control');
         await closeWorkspace(this, ws);
         return { workspaceId: ws.id, closed: true };
       default: fail('unknown_method');
@@ -620,7 +635,7 @@ export class BrowserService {
   refreshBoundPage(ws, pageId) {
     return this.enqueue(ws, async () => {
       const tab = this.tab(ws, pageId);
-      if (this.groupTab && tab.syncedGeneration !== ws.generation) await this.syncTab(ws, tab);
+      if (this.groupTab && tab.syncedGeneration !== pageControl(ws, tab).generation) await this.syncTab(ws, tab);
       if (tab.dialog) fail('dialog_pending');
       return this.observe(ws, tab);
     }, {kind:'observe', pageId});
@@ -628,10 +643,10 @@ export class BrowserService {
 
   async syncTab(ws, tab) {
     if (!this.groupTab) return;
-    const generation = ws.generation;
-    try { await this.groupTab(tab.page, ws.id, ws.name, ws.mode, ws.agentName, tab.id, generation, !!ws.singleTab); }
+    const {generation, mode} = pageControl(ws, tab);
+    try { await this.groupTab(tab.page, ws.id, ws.name, mode, ws.agentName, tab.id, generation, !!ws.singleTab, workspaceControl(ws).mode); }
     catch { fail('sync_pending'); }
-    if (ws.pages.get(tab.id) === tab && ws.generation === generation) {
+    if (ws.pages.get(tab.id) === tab && pageControl(ws, tab).generation === generation) {
       tab.syncedGeneration = generation;
       tab.syncRevision = (tab.syncRevision || 0) + 1;
       tab.lastSyncedAt = Date.now();
@@ -764,6 +779,7 @@ export class BrowserService {
       tab.consoleDetach = undefined;
       void tab.nativeDownloadTracker?.close().catch(() => {});
       tab.nativeDownloadTracker = undefined;
+      tab.controlState?.control.abort();
       ws.pages.delete(tab.id);
       updateVerification();
       ws.credentialRequests.delete(tab.id);
@@ -845,11 +861,14 @@ export class BrowserService {
 
   async listConsole(ws, params) {
     const tab = this.tab(ws, params.pageId);
+    const {generation} = pageControl(ws, tab);
+    this.requireControl(ws, generation, tab);
     requirePageOrigin(ws, tab);
     // Adoption and service restart can finish page registration before the
     // native Runtime subscription is ready. A read retries the attach so the
     // caller does not need to know which lifecycle phase won the race.
     await this.attachConsole(ws, tab);
+    this.requireControl(ws, generation, tab);
     const after = params.after === undefined ? 0 : params.after;
     const limit = params.limit === undefined ? 100 : params.limit;
     if (!Number.isSafeInteger(after) || after < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100)
@@ -866,20 +885,23 @@ export class BrowserService {
     return tab;
   }
 
-  requireControl(ws, generation, openedPageId) {
+  requireControl(ws, generation, tab, openedPageId) {
     if (ws.finishing) fail('workspace_finishing');
     // Return the handle of a newly opened challenge so the user can take over.
     // Subsequent actions still require an unblocked workspace.
     if (ws.securityChallenge && (!openedPageId || ws.pages.get(openedPageId)?.verification !== ws.securityChallenge))
       fail('human_verification_required');
-    if (ws.mode !== 'agent') fail('workspace_under_user_control');
-    if (ws.generation !== generation) fail('stale_control');
+    const state = pageControl(ws, tab);
+    if (state.mode !== 'agent') fail('workspace_under_user_control');
+    if (state.generation !== generation) fail('stale_control');
   }
 
   enqueue(ws, work, job) {
-    this.requireControl(ws, ws.generation);
+    const tab = ws.pages.get(job?.pageId);
+    const {generation} = pageControl(ws, tab);
+    this.requireControl(ws, generation, tab);
+    const {control} = ensurePageControl(ws, tab);
     if (ws.pending >= 128 || this.pending >= 512) fail('queue_full');
-    const generation = ws.generation;
     if (job) {
       job.receipt ??= { state: 'queued', completedSteps: 0 };
       job.totalSteps ??= 1;
@@ -892,14 +914,13 @@ export class BrowserService {
     this.pending++;
     ws.pending++;
     this.notify(ws);
-    const signal = ws.control.signal;
-    // Only operations targeting the same page depend on each other. Ownership
-    // changes still drain the aggregate of all lanes before enabling input.
+    const signal = control.signal;
+    // A tab handoff drains only its lane. Closing the task still drains ws.tail.
     const lane = job?.pageId || (job?.kind === 'openPage' ? Symbol() : 'workspace');
     const previous = ws.lanes.get(lane) || Promise.resolve();
     const result = previous.then(() => this.slots.run(ws.id, async () => {
       if (job?.receipt.state === 'cancelled') return;
-      this.requireControl(ws, generation);
+      this.requireControl(ws, generation, tab);
       if (job?.deadline !== undefined && Date.now() >= job.deadline) fail('run_timeout');
       if (job?.receipt.state === 'queued') {
         job.receipt.state = 'running';
@@ -909,7 +930,7 @@ export class BrowserService {
       this.notify(ws);
       const value = await work(job);
       if (job?.deadline !== undefined && Date.now() >= job.deadline) fail('run_timeout');
-      this.requireControl(ws, generation, job?.kind === 'openPage' ? value?.pageId : undefined);
+      this.requireControl(ws, generation, tab, job?.kind === 'openPage' ? value?.pageId : undefined);
       if (job?.receipt.state === 'running') {
         job.receipt.state = 'completed';
         job.receipt.phase = 'completed';
@@ -951,7 +972,7 @@ export class BrowserService {
 
   async openPopup(ws, opener, lease, url) {
     const check = () => {
-      this.requireControl(ws,lease.generation);
+      this.requireControl(ws,lease.generation,opener);
       if (lease.op.cancel || ws.pages.get(opener.id)!==opener || opener.documentId!==lease.documentId ||
           allowedPageOrigin(ws,opener)!==lease.origin) fail('stale_document');
     };
@@ -981,7 +1002,7 @@ export class BrowserService {
     return this.nativeAdapter;
   }
 
-  async open(ws, url, job, popup) {
+  async open(ws, url, job, popup, human = false) {
     await this.ensureNativeAdapter();
     if (!this.nativeAdapter) fail('native_cdp_required');
     // Discover the native control plane when the first page is opened. A
@@ -1028,6 +1049,9 @@ export class BrowserService {
       if (targetId) await protocol.send('Target.closeTarget', { targetId }).catch(() => {});
       fail('background_page_unavailable');
     }
+    // The extension can request takeover before the first navigation completes.
+    // At this point the open operation does not yet have a page-specific lane.
+    const opening = Promise.withResolvers();
     try {
       let networkRelease, networkSession;
       if (this.sharedContext) {
@@ -1056,8 +1080,11 @@ export class BrowserService {
       }
       if (ws.mode === 'closed') fail('workspace_closed');
       const tab = this.register(ws, page);
+      tab.opening = opening.promise;
       tab.targetId = targetId;
-      tab.createdByAgent = true;
+      tab.createdByAgent = !human;
+      if (human && ws.mode === 'agent')
+        tab.controlState = {mode:'human', generation:randomUUID(), control:new AbortController()};
       await this.attachConsole(ws, tab);
       if (popup) {
         popup.check();
@@ -1080,7 +1107,9 @@ export class BrowserService {
         const task=this.openPopup(ws,tab,lease,href);
         // Drain already-started opens before local takeover or finishing releases pages.
         ws.popupTasks.add(task);
-        task.then(()=>ws.popupTasks.delete(task),()=>ws.popupTasks.delete(task));
+        (tab.popupTasks ??= new Set()).add(task);
+        const settled = () => { ws.popupTasks.delete(task); tab.popupTasks.delete(task); };
+        task.then(settled, settled);
         lease.opening=task.catch(error=>{
           // A denied popup has a recorded origin; the originating click was still dispatched.
           if (error.code==='origin_denied') return;
@@ -1094,7 +1123,7 @@ export class BrowserService {
         tab.nativeDialogCleanup = await this.nativeAdapter.attachDialogs(tab, dialog => {
           const origin = URL.parse(tab.page.url() || tab.nativePage?.targetInfo?.url)?.origin;
           const op = [...ws.jobs].find(job => job.pageId === tab.id && job.dispatched);
-          if (!op || tab.dialog || ws.mode !== 'agent' || !ws.origins.has(origin)) {
+          if (!op || tab.dialog || pageControl(ws, tab).mode !== 'agent' || !ws.origins.has(origin)) {
             void dialog.handle({accept:false}).catch(() => {});
             return;
           }
@@ -1110,7 +1139,7 @@ export class BrowserService {
       if (this.sharedContext) await this.syncTab(ws, tab);
       // Register the tab with the extension before attaching the fallback
       // capture layer so its debugger state is established first.
-      if (ws.mode === 'agent') await this.setInputGuard?.(ws, tab, true);
+      if (pageControl(ws, tab).mode === 'agent') await this.setInputGuard?.(ws, tab, true);
       if (popup) {
         // Recheck immediately before navigation. A handoff may arrive while
         // the target is being prepared.
@@ -1130,6 +1159,8 @@ export class BrowserService {
       if (error.code === 'navigation_timeout') fail('navigation_failed');
       if (error.code) throw error;
       fail('navigation_failed');
+    } finally {
+      opening.resolve();
     }
   }
 
@@ -1204,13 +1235,13 @@ export class BrowserService {
 
   async previewPage(ws, tab) {
     const { documentId } = tab;
-    const generation = ws.generation;
-    this.requireControl(ws, generation);
+    const generation = pageControl(ws, tab).generation;
+    this.requireControl(ws, generation, tab);
     const origin = requirePageOrigin(ws, tab);
     const padding = Math.max(0, ...Array.from(ws.credentials.values(), value => value.length - 1));
     if (!this.nativeAdapter?.readText) fail('native_cdp_required');
     const result = await this.nativeAdapter.readText(tab, [origin], {textOnly:true, padding});
-    this.requireControl(ws, generation);
+    this.requireControl(ws, generation, tab);
     if (!result || documentId !== tab.documentId || ws.pages.get(tab.id) !== tab || tab.page.isClosed() ||
         requirePageOrigin(ws,tab) !== origin) fail('stale_observation');
     return { workspaceId: ws.id, pageId: tab.id, observationId: randomUUID(), documentId, controlGeneration: generation,
@@ -1223,7 +1254,7 @@ export class BrowserService {
       if(typeof params.cursor!=='string' || Object.keys(params).some(k=>!['workspaceId','pageId','cursor'].includes(k))) fail('invalid_params');
       const entry=tab.cursors.get(params.cursor);
       if(!entry || entry.actor!==actor || entry.readOnly!==readOnly || entry.expires<Date.now() ||
-          entry.generation!==ws.generation || entry.documentId!==tab.documentId ||
+          entry.generation!==pageControl(ws, tab).generation || entry.documentId!==tab.documentId ||
           (entry.request.frameControls && entry.frameRevision!==tab.frameRevision)) fail('stale_cursor');
       return entry.request;
     }
@@ -1246,7 +1277,7 @@ export class BrowserService {
     const nextCursor=randomUUID();
     for(const [key,entry] of tab.cursors) if(entry.expires<Date.now()) tab.cursors.delete(key);
     if(tab.cursors.size>=64) tab.cursors.delete(tab.cursors.keys().next().value);
-    tab.cursors.set(nextCursor,{actor:this.actors.getStore(),readOnly,generation:ws.generation,documentId:tab.documentId,
+    tab.cursors.set(nextCursor,{actor:this.actors.getStore(),readOnly,generation:pageControl(ws, tab).generation,documentId:tab.documentId,
       frameRevision:tab.frameRevision,expires:Date.now()+60_000,request:{...request,...(mainNext ?? {elementOffset:null,textOffset:null}),frameOffsets:frameNext}});
     return {truncated:true,nextCursor};
   }
@@ -1266,9 +1297,9 @@ export class BrowserService {
     const {includeFrames,frameControls,...options}=request;
     options.padding=Math.max(0,...Array.from(ws.credentials.values(),v=>v.length-1));
     requirePageOrigin(ws,tab);
-    const documentId=tab.documentId,controlGeneration=ws.generation,frameRevision=tab.frameRevision;
+    const documentId=tab.documentId,controlGeneration=pageControl(ws, tab).generation,frameRevision=tab.frameRevision;
     const check=()=>{
-      this.requireControl(ws,controlGeneration);
+      this.requireControl(ws,controlGeneration,tab);
       requirePageOrigin(ws,tab);
       if(tab.documentId!==documentId || ws.pages.get(tab.id)!==tab || tab.page.isClosed() ||
           (frameControls && tab.frameRevision!==frameRevision)) fail('stale_observation');
@@ -1407,7 +1438,7 @@ export class BrowserService {
       return prior.receipt;
     }
     const tab = this.tab(ws, pageId);
-    this.requireControl(ws, controlGeneration);
+    this.requireControl(ws, controlGeneration, tab);
     requirePageOrigin(ws, tab);
     if (tab.documentId !== documentId) fail('stale_document');
     if (ws.operations.size >= 2048) fail('operation_limit');
@@ -1447,18 +1478,23 @@ export class BrowserService {
     // operation settled. Keep live recovery advice separate from its outcome.
     if (tab?.verification) {
       result.needsHumanVerification = true;
-      result.nextAction = managedPageNextAction(ws);
+      result.nextAction = managedPageNextAction(ws, tab);
       return result;
     }
     const detail = tab?.actionObstruction;
-    if (result.error === 'target_obscured' && detail?.operationId === result.operationId && ws.mode === 'agent' &&
-        detail.controlGeneration === ws.generation && detail.documentId === tab.documentId &&
+    if (result.error === 'target_obscured' && detail?.operationId === result.operationId && pageControl(ws, tab).mode === 'agent' &&
+        detail.controlGeneration === pageControl(ws, tab).generation && detail.documentId === tab.documentId &&
         detail.origin === allowedPageOrigin(ws,tab)) result.obstruction = detail.obstruction;
     const recent = tab?.actionObservation;
-    if (recent?.operationId === op.receipt.operationId && ws.mode === 'agent' &&
-        recent.generation === ws.generation && recent.documentId === tab.documentId && allowedPageOrigin(ws, tab))
+    if (recent?.operationId === op.receipt.operationId && pageControl(ws, tab).mode === 'agent' &&
+        recent.generation === pageControl(ws, tab).generation && recent.documentId === tab.documentId && allowedPageOrigin(ws, tab))
       Object.assign(result, recent.payload);
     return result;
+  }
+
+  takePage(ws, pageId, focus, expectedGeneration) {
+    const tab = pageId === undefined ? undefined : this.tab(ws, pageId);
+    return handOff(this, ws, pageId, focus, expectedGeneration, ws.mode === 'agent' ? tab : undefined);
   }
 
   async desktopNavigate(ws, { pageId, action, url }, newTab) {
@@ -1468,13 +1504,16 @@ export class BrowserService {
     if (!['go', 'back', 'forward', 'reload'].includes(action) ||
         (action !== 'go' && url !== undefined)) fail('invalid_params');
     const origin = action === 'go' ? webOrigin(stringParam(url, 65536)) : null;
-    const { controlGeneration } = await this.handOff(ws, pageId, false);
-    return enqueueHuman(ws, controlGeneration, async check => {
+    if (newTab) {
+      ws.origins.add(origin);
+      return this.open(ws, url, undefined, undefined, true);
+    }
+    const { controlGeneration } = await this.takePage(ws, pageId, false);
+    return enqueueHuman(ws, tab, controlGeneration, async check => {
       if (tab) this.tab(ws, tab.id);
       // Only an explicitly typed address grants a new origin. Redirects and
       // subresources still pass through the existing workspace network rules.
       if (origin) ws.origins.add(origin);
-      if (newTab) return this.open(ws, url);
       try { return await navigatePage(ws, tab, action, url, check); }
       catch (error) {
         if (error.code) throw error;

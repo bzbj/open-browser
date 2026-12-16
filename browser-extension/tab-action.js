@@ -92,13 +92,14 @@ async function syncTabActions(byId, slots) {
       // explicit release or page close confirms that it is gone.
       if (!state) return;
       if (pageIds && !pageIds.includes(current.pageId)) return writeAction(current.tabId, null);
+      const page = state.pages?.find(p => p.pageId === current.pageId);
       const working = ['running', 'queued'].includes(state.phase);
       const running = state.running?.find(job => job.pageId === current.pageId);
       const phase = running ? (running.phase || 'running') : working && current.pageId !== state.currentPageId ? 'idle' : state.phase;
-      const record = { ...current, mode: state.mode, agentName: state.agentName, phase,
+      const record = { ...current, mode: page?.mode ?? state.mode, agentName: state.agentName, phase,
         stepKind: running ? (running.stepKind || state.stepKind) : null,
         dispatchState: running ? (running.dispatchState || state.dispatchState) : null,
-        needsCredential: state.needsCredential, controlGeneration: state.controlGeneration };
+        needsCredential: state.needsCredential, controlGeneration: page?.controlGeneration ?? state.controlGeneration };
       if (JSON.stringify(record) !== JSON.stringify(current)) await writeAction(current.tabId, record);
     })));
 }
@@ -124,19 +125,20 @@ async function clickTabAction(tab) {
   const key = tabKey(tab.id);
   const record = (await chrome.storage.session.get(key))[key];
   if (!record) return openWorkspacePanel(tab.id);
-  if (toggling.has(record.workspaceId)) return;
-  toggling.add(record.workspaceId);
+  if (toggling.has(key)) return;
+  toggling.add(key);
   try {
     const workspace = await hostRequest('getWorkspace', { workspaceId: record.workspaceId });
-    if (!workspace.pages.some(p => p.pageId === record.pageId) || workspace.mode !== record.mode ||
-        workspace.controlGeneration !== record.controlGeneration || workspace.mode === 'transferring' ||
-        (workspace.mode === 'agent' && workspace.activity?.needsCredential)) return openWorkspacePanel(tab.id);
+    const page = workspace.pages.find(p => p.pageId === record.pageId);
+    if (!page || page.mode !== record.mode || page.controlGeneration !== record.controlGeneration ||
+        page.mode === 'transferring' ||
+        (page.mode === 'agent' && workspace.activity?.credentialRequest?.pageId === page.pageId)) return openWorkspacePanel(tab.id);
     const target = { workspaceId: record.workspaceId, pageId: record.pageId, controlGeneration: record.controlGeneration };
-    await hostRequest(workspace.mode === 'human' ? 'returnToAgent' : 'takeControl', target);
+    await hostRequest(page.mode === 'human' ? 'returnToAgent' : 'takeControl', target);
   } catch {
     await openWorkspacePanel(tab.id);
   } finally {
-    toggling.delete(record.workspaceId);
+    toggling.delete(key);
   }
 }
 

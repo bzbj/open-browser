@@ -23,7 +23,7 @@ const errorText = messageLabels({
   unauthorized: "This entry link has expired. Reopen the console.",
   origin_not_allowed: "The new page is outside this workspace's allowed sites. Create another workspace.",
   login_form_changed: "The sign-in form changed. Read the page and try again.",
-  human_control: "The user controls this workspace. Return control to the agent first.",
+  human_control: "The user controls this tab. Return control to the agent first.",
 });
 
 const showLanguage = bindLanguageSelect($('interface-language'), async preference => {
@@ -200,20 +200,26 @@ function paint() {
   $('new-view').hidden = Boolean(w);
   $('active-view').hidden = !w;
   if (!w) return;
+  if (!w.pages.some(p => p.pageId === state.page)) {
+    const fallback = w.pages.at(-1)?.pageId || '';
+    if (state.page !== fallback) clearObservation();
+    state.page = fallback;
+  }
+  const mode = currentPage()?.mode ?? w.mode;
   $('workspace-name').textContent = w.name || t("Workspace");
   $('wid').title = w.workspaceId;
-  $('mode').textContent = labels[w.mode] || w.mode;
+  $('mode').textContent = labels[mode] || mode;
   const a = w.activity || {};
-  $('work-state').textContent = w.mode === 'human' ? t("Automation paused") :
-    w.mode === 'transferring' ? t("Transferring control…") : a.needsCredential ? t("Waiting for a credential") :
+  $('work-state').textContent = mode === 'human' ? t("Automation paused") :
+    mode === 'transferring' ? t("Transferring control…") : a.needsCredential ? t("Waiting for a credential") :
     describe(a.current) || t("Waiting for instructions");
-  if (w.mode === 'agent' && a.queued > 0) $('work-state').textContent = t("{0} · Queued: {1}", $('work-state').textContent, a.queued);
+  if (mode === 'agent' && a.queued > 0) $('work-state').textContent = t("{0} · Queued: {1}", $('work-state').textContent, a.queued);
   $('result-text').textContent = describe(a.recent) || t("No completed actions");
-  $('take').hidden = w.mode !== 'agent' || !w.pages.length;
-  $('give').hidden = w.mode !== 'human';
-  $('view-controlled').hidden = w.mode !== 'human' || !w.pages.length;
-  $('page-form').hidden = w.mode !== 'agent';
-  $('close-workspace').hidden = w.mode !== 'agent';
+  $('take').hidden = mode !== 'agent' || !w.pages.length;
+  $('give').hidden = mode !== 'human';
+  $('view-controlled').hidden = mode !== 'human' || !w.pages.length;
+  $('page-form').hidden = mode !== 'agent';
+  $('close-workspace').hidden = mode !== 'agent' || w.pages.some(p => p.mode !== 'agent');
   const pages = $('pages');
   const pageOptions = JSON.stringify(w.pages.map(p => [p.pageId, p.origin]));
   if (pages.dataset.options !== pageOptions) {
@@ -225,20 +231,15 @@ function paint() {
     }));
     pages.dataset.options = pageOptions;
   }
-  if (!w.pages.some(p => p.pageId === state.page)) {
-    const fallback = w.pages.at(-1)?.pageId || '';
-    if (state.page !== fallback) clearObservation();
-    state.page = fallback;
-  }
   if (pages.value !== state.page) pages.value = state.page;
   $('wid').textContent = [currentPage()?.origin, t("Pages in workspace: {0}", w.pages.length)].filter(Boolean).join(' · ');
   const isDemo = currentPage()?.origin === new URL(state.config.demoUrl).origin;
-  $('login-action').hidden = !isDemo || w.mode !== 'agent';
+  $('login-action').hidden = !isDemo || mode !== 'agent';
   $('demo-details').hidden = !isDemo;
-  $('credential-settings').hidden = !state.page || w.mode !== 'agent';
-  $('observe').hidden = !state.page || w.mode !== 'agent';
+  $('credential-settings').hidden = !state.page || mode !== 'agent';
+  $('observe').hidden = !state.page || mode !== 'agent';
   paintCredential();
-  if (w.mode !== 'agent') {
+  if (mode !== 'agent') {
     clearObservation();
     clearSensitiveInputs();
   }
@@ -407,12 +408,12 @@ command('bind-form', async () => {
   log(t("Credential bound to the site in this workspace"));
 }, 'submit');
 command('take', async () => {
-  await call('takeControl', pageHandle());
+  await call('takeControl', {...pageHandle(), controlGeneration:currentPage()?.controlGeneration});
   clearObservation();
-  log(t("You now control this workspace"));
+  log(t("You now control this tab"));
 });
 command('give', async () => {
-  await call('returnToAgent', { workspaceId: state.workspace });
+  await call('returnToAgent', {...pageHandle(), controlGeneration:currentPage()?.controlGeneration});
   clearObservation();
   log(t("Control returned to the agent. Observe the page again."));
 });

@@ -161,19 +161,21 @@ export function pageActivity() {
         await paint(tab,paintTarget,[null,null,null],() => true);
       } finally { await tab.session.detach().catch(() => {}); }
     },
-    update({ workspaceId, pages, mode, activity, controlGeneration }) {
+    update({ workspaceId, pages, mode:workspaceMode, activity, controlGeneration:workspaceGeneration }) {
       const jobs = activity.running || [activity.current];
-      const running = new Set(jobs.filter(job => mode === 'agent' && job?.state === 'running' &&
+      const running = new Set(jobs.filter(job => job?.state === 'running' &&
         job.kind !== 'captureVisual' && (job.kind !== 'act' || (job.stepKind && job.stepKind !== 'spatial'))).map(job => job.pageId));
       for (const [id, tab] of tabs) {
         if (tab.workspaceId !== workspaceId) continue;
+        const page = pages.find(page => page.pageId === id);
+        const mode = page?.mode ?? workspaceMode;
+        const controlGeneration = page?.controlGeneration ?? workspaceGeneration;
         const previous = tab.generation;
         tab.generation = controlGeneration;
         if (previous && previous !== controlGeneration)
           tab.pending = tab.pending.then(() => paint(tab, paintTarget, [null, null, null],
             () => tab.generation === controlGeneration)).catch(() => {});
         tab.mode = mode;
-        const page = pages.find(page => page.pageId === id);
         const origin = mode === 'agent' && /^https?:/.test(page?.origin) ? page.origin : null;
         const state = origin ? (running.has(id) ? 'running' : 'idle') : null;
         // Keep the decorative edge steady between short operations. Input

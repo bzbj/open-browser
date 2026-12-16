@@ -1,3 +1,4 @@
+import { pageControl } from './page-control.mjs';
 import { randomUUID } from 'node:crypto';
 import { chmod, copyFile, mkdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -73,7 +74,7 @@ export class WorkspaceDownloads {
       () => void discard(artifact).catch(() => {}));
     if (!info) return;
     const {downloadId} = info;
-    const entry = { info, artifact, auto:this.workspace.mode==='agent' };
+    const entry = { info, artifact, auto:pageControl(this.workspace, this.workspace.pages?.get(pageId)).mode==='agent' };
     this.entries.set(downloadId, entry);
     entry.settled = artifact.failure().then(async failure => {
       if (info.state === 'receiving') {
@@ -109,7 +110,7 @@ export class WorkspaceDownloads {
     });
     if (!info) return;
     const {downloadId} = info;
-    const entry = {info, auto:this.workspace.mode==='agent', native:true, nativeItem:{...item}, nativeId:nativeId || downloadId};
+    const entry = {info, auto:pageControl(this.workspace, this.workspace.pages?.get(pageId)).mode==='agent', native:true, nativeItem:{...item}, nativeId:nativeId || downloadId};
     if (item.cancel) entry.nativeItem.cancel = item.cancel.bind(item);
     this.entries.set(downloadId, entry);
     this.nativeById ??= new Map();

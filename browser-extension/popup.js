@@ -18,10 +18,10 @@ function notify(text = '') {
   el('notice').hidden = !text;
 }
 
-function describe(w) {
+function describe(w, mode = w.mode) {
   if (w.activity?.needsHumanVerification) return t("Human verification required");
-  if (w.mode === 'human') return t("Human in control");
-  if (w.mode === 'transferring') return t("Transferring");
+  if (mode === 'human') return t("Human in control");
+  if (mode === 'transferring') return t("Transferring");
   if (w.activity?.needsCredential) return t("Waiting for credentials");
   const current = w.activity?.current;
   const stage = current?.dispatchState;
@@ -140,7 +140,7 @@ function render(w) {
   el('workspace').hidden = !w;
   el('empty').hidden = !!w;
   el('context-selection').hidden = contextTab || !w;
-  el('status').textContent = w ? t("{0} · Profile {1}", describe(w), w.profileId) : t("No workspaces");
+  el('status').textContent = t("No workspaces");
   if (!w) { showCredential(null); return; }
   renderDialogs(w);
   renderDelivery(w);
@@ -159,11 +159,13 @@ function render(w) {
   }
   const sync = page.lastSyncedAt ? t("Last synced {0}", new Date(page.lastSyncedAt).toLocaleTimeString(globalThis.openBrowserI18n.locale)) : '';
   el('page-details').textContent = [page.origin, page.syncState === 'sync_pending' ? t("Syncing") : sync].filter(Boolean).join(' · ');
-  el('control').textContent = w.unlockPending ? t("Retry takeover") : w.mode === 'human' ? t("Return to agent") : w.scope === 'single_tab' ? t("Take over this tab") : t("Take over workspace");
-  el('control').disabled = busy || (w.mode === 'transferring' && !w.unlockPending) || (!selectedTab && w.mode !== 'human');
-  el('uploads').hidden = w.mode!=='agent' || !selectedTab;
-  el('upload-origin').textContent = pages.find(p=>p.pageId===selectedTab)?.origin || '';
-  showCredential(w.mode === 'agent' ? w.activity?.credentialRequest || null : null);
+  el('status').textContent = t("{0} · Profile {1}", describe(w, page.mode), w.profileId);
+  el('control').textContent = page.unlockPending ? t("Retry takeover") : page.mode === 'human' ? t("Return to agent") : t("Take over this tab");
+  el('control').disabled = busy || (page.mode === 'transferring' && !page.unlockPending);
+  el('uploads').hidden = page.mode !== 'agent';
+  el('upload-origin').textContent = page.origin || '';
+  const credential = w.activity?.credentialRequest;
+  showCredential(page.mode === 'agent' && credential?.pageId === selectedTab ? credential : null);
 }
 
 async function sync() {
@@ -273,7 +275,7 @@ async function sync() {
 
 function renderDialogs(w) {
   const panel = el('dialogs'), items = w.pendingDialogs || [];
-  const signature = JSON.stringify([w.workspaceId,w.mode,w.controlGeneration,items]);
+  const signature = JSON.stringify([w.workspaceId,w.pages.map(p=>[p.pageId,p.mode,p.controlGeneration]),items]);
   if (panel.dataset.signature === signature) return;
   panel.dataset.signature = signature;
   panel.replaceChildren(...items.map(item => {
@@ -286,12 +288,14 @@ function renderDialogs(w) {
       caption.textContent = [item.origin, {alert:t('Alert'), confirm:t('Confirmation'), prompt:t('Prompt')}[item.type] || item.type, item.message].join(' · ');
     });
     row.append(caption);
-    if (w.mode === 'agent') {
+    const page = w.pages.find(p => p.pageId === item.pageId);
+    if (!page) return row;
+    if (page.mode === 'agent') {
       const take = document.createElement('button');
       bindLabel(() => { take.textContent = t("Take over to respond"); });
       take.onclick = () => {
         take.disabled = true;
-        void call('takeControl',{workspaceId:w.workspaceId,pageId:item.pageId,controlGeneration:w.controlGeneration})
+        void call('takeControl',{workspaceId:w.workspaceId,pageId:item.pageId,controlGeneration:page.controlGeneration})
           .catch(error=>notify(errorLabel(error.message))).finally(()=>void sync());
       };
       row.append(take);
@@ -307,7 +311,7 @@ function renderDialogs(w) {
       const button = document.createElement('button');
       bindLabel(() => { button.textContent = accept ? t("OK") : t("Cancel"); });
       button.onclick = () => perform(() => call('respondDialog',{workspaceId:w.workspaceId,pageId:item.pageId,
-        dialogId:item.dialogId,controlGeneration:w.controlGeneration,accept,
+        dialogId:item.dialogId,controlGeneration:page.controlGeneration,accept,
         ...(accept && item.type === 'prompt' && {text:input.value})}));
       row.append(button);
     }
@@ -370,8 +374,8 @@ el('pages').onchange = event => { selectedTab = event.target.value; render(detai
 let uploadTarget;
 function selectedUploadTarget() {
   const target = detail?.pages.find(page=>page.pageId===selectedTab);
-  if (!target || detail.mode!=='agent' || detail.workspaceId!==selected || target.origin==='null') return null;
-  return {workspaceId:detail.workspaceId,pageId:target.pageId,controlGeneration:detail.controlGeneration,
+  if (!target || target.mode!=='agent' || detail.workspaceId!==selected || target.origin==='null') return null;
+  return {workspaceId:detail.workspaceId,pageId:target.pageId,controlGeneration:target.controlGeneration,
     documentId:target.documentId,origin:target.origin};
 }
 for (const picker of [el('upload-file'),el('upload-folder')]) {
@@ -415,20 +419,21 @@ for (const picker of [el('upload-file'),el('upload-folder')]) {
   };
 }
 el('control').onclick = () => perform(async () => {
-  if (!detail?.pages.some(p => p.pageId === selectedTab)) return;
-  if (detail.mode === 'human') await call('returnToAgent', { workspaceId: selected, pageId:selectedTab, controlGeneration: detail.controlGeneration });
-  else await call('takeControl', { workspaceId: selected, pageId: selectedTab, controlGeneration: detail.controlGeneration });
+  const page = detail?.pages.find(p => p.pageId === selectedTab);
+  if (!page || detail.workspaceId !== selected) return;
+  await call(page.mode === 'human' ? 'returnToAgent' : 'takeControl',
+    {workspaceId:selected, pageId:page.pageId, controlGeneration:page.controlGeneration});
 });
 el('credential').onsubmit = event => {
   event.preventDefault();
   const value = el('secret').value;
   el('secret').value = '';
   if (!value || !request) return;
-  const pending = request, workspaceId = selected, generation = detail.controlGeneration;
+  const pending = request, workspaceId = selected;
   void perform(async () => {
     const w = await call('getWorkspace', { workspaceId });
     const fresh = w.activity?.credentialRequest;
-    if (w.mode !== 'agent' || generation !== w.controlGeneration || !fresh ||
+    if (!fresh || fresh.controlGeneration !== pending.controlGeneration ||
         ['pageId', 'origin', 'credentialRef', 'operationId'].some(k => fresh[k] !== pending[k])) throw new Error(t("The credential request has changed."));
     await call('resolveCredential', { workspaceId, ...pending, value });
     notify(t("Credential bound. The agent can retry."));

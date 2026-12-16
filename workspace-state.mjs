@@ -1,3 +1,4 @@
+import { pageControl, workspaceControl } from './page-control.mjs';
 import { profileId as serviceProfileId } from './paths.mjs';
 import { redactSensitiveText } from './privacy-config.mjs';
 
@@ -102,25 +103,33 @@ function workspaceActivity(ws, includeCredentialRequest = false) {
       credentialRequest: request && includeCredentialRequest ? { ...request } : null };
 }
 
-function workspaceIdentity(ws) {
-  return { workspaceId: ws.id, agentName: ws.agentName, name: ws.name, mode: ws.mode, controlGeneration: ws.generation };
+function pageIdentity(ws, tab) {
+  const state = pageControl(ws, tab);
+  return {pageId:tab.id, mode:state.mode, controlGeneration:state.generation,
+    ...(state.unlockPending && {unlockPending:true})};
 }
 
-export function managedPageNextAction(ws) {
-  if (ws.mode !== 'agent') return 'wait_for_agent_control';
+function workspaceIdentity(ws) {
+  const state = workspaceControl(ws);
+  return { workspaceId: ws.id, agentName: ws.agentName, name: ws.name, mode: state.mode, controlGeneration: state.generation };
+}
+
+export function managedPageNextAction(ws, tab) {
+  if ((tab ? pageControl(ws, tab) : workspaceControl(ws)).mode !== 'agent') return 'wait_for_agent_control';
   return ws.securityChallenge ? 'handOff' : 'reattachPage';
 }
 
 export function workspaceView(ws, includeCredentialRequest = false) {
   const pages = [...ws.pages.values()].map(tab => {
     const origin = allowedPageOrigin(ws, tab);
-    const synced = !tab.extensionSync || tab.syncedGeneration === ws.generation;
-    const readyForAgent = ws.mode === 'agent' && !ws.finishing && !ws.securityChallenge && !ws.guardLost &&
+    const identity = pageIdentity(ws, tab);
+    const synced = !tab.extensionSync || tab.syncedGeneration === identity.controlGeneration;
+    const readyForAgent = identity.mode === 'agent' && !ws.finishing && !ws.securityChallenge && !ws.guardLost &&
       !!origin && synced && !tab.page.isClosed() && !tab.dialog;
-    return { workspaceId: ws.id, pageId: tab.id, readyForAgent, documentId:tab.documentId, origin: origin || 'null',
+    return { workspaceId: ws.id, ...identity, readyForAgent, documentId:tab.documentId, origin: origin || 'null',
       ...(tab.openerPageId && {openerPageId:tab.openerPageId,openedByOperationId:tab.openedByOperationId}),
       ownership:ws.singleTab ? 'user' : tab.createdByAgent ? 'agent' : 'user',
-      syncState:!tab.extensionSync ? 'not_required' : tab.syncedGeneration === ws.generation ? 'synced' : 'sync_pending',
+      syncState:!tab.extensionSync ? 'not_required' : synced ? 'synced' : 'sync_pending',
       syncRevision:tab.syncRevision || 0, lastSyncedAt:tab.lastSyncedAt || null,
       title: origin ? redact(ws, tab.title) : '' };
   });
@@ -132,7 +141,7 @@ export function workspaceView(ws, includeCredentialRequest = false) {
     nextAction:pages.length ? managedPageNextAction(ws) : current?.kind === 'openPage' ? 'wait_for_sync' : 'request_tab_selection',
     ...(includeCredentialRequest && {pendingDialogs: [...ws.pages.values()].flatMap(tab=>tab.dialog ? [tab.dialog.info] : [])}),
     ...(includeCredentialRequest && { blockedOrigins: [...ws.blockedOrigins.values()] }),
-    ...(ws.mode === 'transferring' && ws.unlockPending && {unlockPending:true}),
+    ...(workspaceControl(ws).unlockPending && {unlockPending:true}),
     security: { inputGuard: ws.inputGuardMode || 'unavailable' },
     activity };
 }
@@ -140,7 +149,7 @@ export function workspaceView(ws, includeCredentialRequest = false) {
 // Both paths send the same fields to the extension. The service supplies page IDs
 // directly from its map, without inspecting URLs, titles or credentials on each tick.
 export function extensionWorkspace({ workspaceId, agentName, name, mode, controlGeneration, activity, pages },
-  pageIds = pages.map(({pageId}) => ({pageId}))) {
+  pageIds = pages.map(({pageId,mode,controlGeneration}) => ({pageId,mode,controlGeneration}))) {
   return { workspaceId, agentName, name, mode, controlGeneration, pages: pageIds,
     running: activity.running, currentPageId: activity.current?.pageId, stepKind: activity.current?.stepKind,
     dispatchState: activity.current?.dispatchState, phase: activity.phase, needsCredential: activity.needsCredential,
@@ -149,7 +158,7 @@ export function extensionWorkspace({ workspaceId, agentName, name, mode, control
 
 export function workspaceSyncView(ws) {
   return extensionWorkspace({ ...workspaceIdentity(ws), activity: workspaceActivity(ws) },
-    Array.from(ws.pages.keys(), pageId => ({pageId})));
+    Array.from(ws.pages.values(), tab => pageIdentity(ws, tab)));
 }
 
 // Only the trusted desktop sees all owners, grouped in first-seen order.

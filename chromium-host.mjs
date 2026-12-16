@@ -192,12 +192,14 @@ export async function chromiumHost(context) {
         ['workspaceId', 'pageId', 'windowId', 'mode', 'controlGeneration'].some(key => frame[key] !== front[key])) return;
     if (frame.action === 'delivery') {
       const workspace = await call('getWorkspace', { workspaceId: front.workspaceId });
-      const keepPageIds = (workspace.pages || []).map(page => page.pageId);
+      const page = workspace.pages.find(p => p.pageId === front.pageId);
+      if (!page || page.controlGeneration !== front.controlGeneration || page.mode !== front.mode) return;
+      const keepPageIds = workspace.pages.map(page => page.pageId);
       await call('finishWorkspace', {
         workspaceId: front.workspaceId,
         keepPageIds,
         operationId: randomUUID(),
-        controlGeneration: front.controlGeneration,
+        controlGeneration: workspace.controlGeneration,
       });
       return;
     }
@@ -219,12 +221,12 @@ export async function chromiumHost(context) {
           !['queued','running','completed'].includes(activity.phase)) changed();
       else activityTimer ??= setTimeout(changed, 32);
     },
-    async groupTab(page, workspaceId, name, mode, agentName, pageId, controlGeneration, preserveGroup) {
+    async groupTab(page, workspaceId, name, mode, agentName, pageId, controlGeneration, preserveGroup, groupMode) {
       const session = await context.newCDPSession(page);
       let retained = false;
       try {
         const { targetInfo } = await session.send('Target.getTargetInfo');
-        const args = { targetId: targetInfo.targetId, workspaceId, name, mode, agentName, pageId, controlGeneration, preserveGroup };
+        const args = { targetId: targetInfo.targetId, workspaceId, name, mode, agentName, pageId, controlGeneration, preserveGroup, groupMode };
         await evaluateWorker(await worker(), info => globalThis.openBrowserGroup(info), args);
         if (pageId && !effects.has(pageId)) {
           effects.track(page, session, workspaceId, pageId);

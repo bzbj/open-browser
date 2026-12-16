@@ -1,3 +1,4 @@
+import { pageControl } from './page-control.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { PNG } from 'pngjs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -216,7 +217,7 @@ export class VisualPages {
   checkHold(ws,tab,actor,id) {
     const hold=this.holds.get(tab);
     if(!hold || hold.id!==id || hold.actor!==actor || hold.ws!==ws || hold.releasing ||
-       hold.documentId!==tab.documentId || hold.controlGeneration!==ws.generation ||
+       hold.documentId!==tab.documentId || hold.controlGeneration!==pageControl(ws, tab).generation ||
        hold.grant!==this.authority(ws,tab,actor,'agent').grant || performance.now()>=hold.deadline)
       fail('stale_key_hold');
     return hold;
@@ -258,8 +259,8 @@ export class VisualPages {
   }
 
   begin(ws,tab,actor,frame,action,page,session,objectId,dispose) {
-    const hold={ws,actor,documentId:frame.documentId,controlGeneration:ws.generation,grant:frame.grant,
-      id:frame.frameId,origin:frame.origin,canvas:frame.canvasId,signal:ws.control.signal,key:action.key,
+    const hold={ws,actor,documentId:frame.documentId,controlGeneration:pageControl(ws, tab).generation,grant:frame.grant,
+      id:frame.frameId,origin:frame.origin,canvas:frame.canvasId,signal:pageControl(ws, tab).control.signal,key:action.key,
       page,generation:page.documentGeneration,dispose};
     // A callback that outlives its document must never stop a newer hold.
     hold.stop=()=>{if(this.holds.get(tab)===hold) void this.release(tab).catch(()=>{});};
@@ -317,7 +318,7 @@ export class VisualPages {
 
   authority(ws,tab,actor,mode) {
     if(!this.enabled) fail('visual_disabled');
-    if(ws.mode!==mode || ws.finishing) fail('stale_control');
+    if(pageControl(ws, tab).mode!==mode || ws.finishing) fail('stale_control');
     if(ws.pages.get(tab.id)!==tab || tab.page.isClosed()) fail('page_not_found');
     const url=URL.parse(tab.page.url());
     if(!url || !['http:','https:'].includes(url.protocol)||url.username||url.password||!ws.origins.has(url.origin)) fail('origin_denied');
@@ -331,7 +332,7 @@ export class VisualPages {
       grant={id:randomUUID(),explicit:false};
       grants.set(key,grant);
     }
-    return {origin:url.origin,grant:grant.id,documentId:tab.documentId,controlGeneration:ws.generation};
+    return {origin:url.origin,grant:grant.id,documentId:tab.documentId,controlGeneration:pageControl(ws, tab).generation};
   }
 
   async capture(ws,tab,actor,params,mode) {
@@ -388,7 +389,7 @@ export class VisualPages {
       const live=this.authority(ws,tab,actor,mode);
       if(!frame||frame.actor!==actor||frame.mode!==mode||live.grant!==frame.grant||live.origin!==frame.origin||
         frame.frameId!==params.frameId||frame.expires<Date.now()||tab.documentId!==params.documentId||
-        auth.documentId!==frame.documentId||ws.generation!==params.controlGeneration||auth.controlGeneration!==frame.controlGeneration)
+        auth.documentId!==frame.documentId||pageControl(ws, tab).generation!==params.controlGeneration||auth.controlGeneration!==frame.controlGeneration)
         fail('stale_visual_frame');
     };
     check(); validateVisualAction(params.action);
@@ -458,7 +459,7 @@ export class VisualPages {
       } else if(action.type==='key') {
         for(const key of action.keys){check();await inputPage.keyboard.down(key);held.push(key);}
         if (action.holdMs) {
-          await delay(action.holdMs, undefined, {signal: ws.control?.signal}).catch(() => {});
+          await delay(action.holdMs, undefined, {signal: pageControl(ws, tab).control?.signal}).catch(() => {});
           check();
         }
       } else if(action.type==='text') await inputPage.keyboard.insertText(action.text);

@@ -77,7 +77,7 @@ export async function performWorkflow(service,ws,tab,params,op,fail) {
   const check=()=>{
     if(op.cancel || op.controller.signal.aborted) fail('operation_cancelled');
     if(op.deadline !== undefined && Date.now() >= op.deadline) fail('run_timeout');
-    service.requireControl(ws,params.controlGeneration);
+    service.requireControl(ws,params.controlGeneration,tab);
     if(!ws.origins.has(origin) || URL.parse(tab.page.url())?.origin!==origin) fail('workflow_origin_changed');
   };
   receipt.state='running';

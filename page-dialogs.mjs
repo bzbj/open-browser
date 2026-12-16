@@ -1,3 +1,4 @@
+import { pageControl } from './page-control.mjs';
 function fail(code) { throw Object.assign(new Error(code), {code}); }
 
 export function discardDialog(tab) {
@@ -7,8 +8,8 @@ export function discardDialog(tab) {
 }
 
 export async function respondDialog(ws,tab,params,desktop) {
-  if (ws.generation !== params.controlGeneration) fail('stale_control');
-  if (desktop ? !['human','transferring'].includes(ws.mode) : ws.mode !== 'agent')
+  if (pageControl(ws, tab).generation !== params.controlGeneration) fail('stale_control');
+  if (desktop ? !['human','transferring'].includes(pageControl(ws, tab).mode) : pageControl(ws, tab).mode !== 'agent')
     fail(desktop ? 'take_control_first' : 'workspace_under_user_control');
   const pending = tab.dialog;
   if (!pending || pending.info.dialogId !== params.dialogId) fail('dialog_not_found');
