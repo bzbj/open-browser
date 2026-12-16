@@ -1,4 +1,4 @@
-import { toolRequest } from '../api-contract.mjs';
+import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -11,6 +11,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 if (!process.argv[2]) throw new Error('Expected the extracted open-browser directory.');
 const bundle = path.resolve(process.argv[2]), app = path.join(bundle, 'app');
+// verify.mjs is installed beside app/, outside the source checkout.
+const {toolRequest} = await import(pathToFileURL(path.join(app, 'api-contract.mjs')));
 const windows = process.platform === 'win32';
 const runtime = path.join(bundle, 'node', windows ? 'node.exe' : 'bin/node');
 const state = await mkdtemp(path.join(tmpdir(), 'ob-package-'));

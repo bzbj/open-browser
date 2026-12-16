@@ -198,18 +198,18 @@ test('native Chromium distinguishes manual takeover from temporary verification 
     return route.fulfill({status:url.pathname==='/sorry/index' ? 429 : 200,
       contentType:'text/html',body:'<title>Local fixture</title>' + (url.pathname==='/search'?'<main id=search>Offline result</main>':'')});
   });
-  const commit = async path => {
-    const loaded = once(page,'framenavigated',{signal:AbortSignal.timeout(5000)});
-    await page.goto(origin+path);
-    await loaded;
-  };
+  // Listen before starting navigation and handle both promises immediately.
+  // Slow browser startup must not leave a rejected event wait unobserved.
+  const navigate = action => Promise.all([
+    once(page,'framenavigated',{signal:AbortSignal.timeout(15000)}),
+    action(),
+  ]);
+  const commit = path => navigate(() => page.goto(origin+path));
   // A successful first document may navigate again after open has returned.
   await commit('/local-start');
   const recoveryAction = async () => (await service.call('getRecoverySummary',{workspaceId},'owner')).pages[0].nextAction;
   assert.equal(await recoveryAction(),'reattachPage');
-  const redirected = once(page,'framenavigated',{signal:AbortSignal.timeout(5000)});
-  await page.evaluate(() => { location.replace('/offline-fixture'); });
-  await redirected;
+  await navigate(() => page.evaluate(() => { location.replace('/offline-fixture'); }));
   assert.equal(redirects,1);
   assert.equal(await page.title(),'Local fixture');
   await tick();
