@@ -84,8 +84,8 @@ function documentExpression(origins, options, summary = false) {
   return `(${allowed}.includes(self.origin) && ${allowed}.includes(location.origin)) ? (${inspectDocument.toString()})(${settings})${summary ? ".summary" : ""} : null`;
 }
 
-function keyboardTarget(tab, page, ref) {
-  const frameId = tab.nativeKeyFrames?.get(String(ref)) || page.mainFrameId;
+function keyboardTarget(tab, page, ref, binding) {
+  const frameId = tab.nativeKeyFrames?.get(binding) || page.mainFrameId;
   return keyTarget(page, frameId, ref, nativeTargetState('press'));
 }
 
@@ -367,7 +367,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
   // Check on both sides of input guard acquisition. The frame may have
   // navigated or become protected after the first actionability check.
   async function actionPage(tab, ref) {
-    const page = tab.nativeFramePages?.get(ref) || tab.nativeFramePages?.get(String(ref)) || tab.nativePage || await targets.attach(tab.targetId);
+    const page = tab.nativeFramePages?.get(ref) || tab.nativePage || await targets.attach(tab.targetId);
     if (page !== tab.nativePage && tab.nativePage) {
       const childUrl = (await page.info().catch(() => page.targetInfo))?.url || page.targetInfo?.url || '';
       const policies = await tab.nativePage.evaluateIsolated(`Array.from(document.querySelectorAll('iframe')).map(frame => ({src: frame.src, private: !!frame.closest('[data-open-browser-private]'), sandbox: frame.hasAttribute('sandbox')}))`, {awaitPromise:false}).catch(() => []);
@@ -376,7 +376,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
     }
     const expectedGeneration = page === tab.nativePage
       ? tab.nativeDocumentGeneration
-      : tab.nativeFrameDocumentGenerations?.get(ref) ?? tab.nativeFrameDocumentGenerations?.get(String(ref));
+      : tab.nativeFrameDocumentGenerations?.get(ref);
     if (expectedGeneration !== undefined && expectedGeneration !== page.documentGeneration)
       return null;
     return page;
@@ -513,7 +513,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       const page = await targets.attach(tab.targetId);
       const tree = await page.send('Page.getFrameTree');
       // Discover transient targets without enabling auto-attach or pausing pages.
-      popupDiscovery ??= connection.send('Target.setDiscoverTargets',{discover:true,filter:[{type:'page'}]}).catch(()=>false);
+      popupDiscovery ??= connection.send('Target.setDiscoverTargets',{discover:true,filter:[{type:'page'},{type:'iframe'}]}).catch(()=>false);
       await popupDiscovery;
       const popups = popupDownloads(connection,page.sessionId,tab.targetId);
       const frameId = options.frameId || tree.frameTree?.frame?.id;
@@ -607,11 +607,9 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
             if (backend) {
               nativeRefs.set(ref, backend);
               nativeRefOrigins.set(ref, origin);
-              if (framePage === page) nativeKeyFrames.set(String(backend), frameId);
-              for (const id of [ref, String(backend)]) {
-                nativeRefPages.set(id, framePage);
-                nativeRefGenerations.set(id, framePage.documentGeneration);
-              }
+              if (framePage === page) nativeKeyFrames.set(ref, frameId);
+              nativeRefPages.set(ref, framePage);
+              nativeRefGenerations.set(ref, framePage.documentGeneration);
             }
             return {...detail, ref};
           });
@@ -688,14 +686,15 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       const page = await targets.attach(tab.targetId);
       return page.evaluateIsolated(documentExpression(origins, {...options, textOnly:true}), {awaitPromise: false});
     },
-    async targetState(tab, ref, kind, probe) {
+    async targetState(tab, binding, kind, probe) {
+      const ref = tab.nativeFrameRefs?.get(binding) ?? binding;
       if (!tab?.targetId || !Number.isInteger(Number(ref))) throw Object.assign(new Error('Native target is unavailable'), {code:'stale_ref'});
-      const page = await actionPage(tab, ref);
+      const page = await actionPage(tab, binding);
       if (!page) return {code:'stale_ref'};
       if (kind === 'press') {
         if (probe?.page === page && probe.keyId === ref && probe.revision === tab.nativeControlBinding?.revision)
           return probe.keyState;
-        return keyboardTarget(tab, page, ref).check();
+        return keyboardTarget(tab, page, ref, binding).check();
       }
       try {
         const check = () => page.callNode(ref, nativeTargetState(kind), kind, {userGesture:false});
@@ -714,19 +713,21 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
         // OOPIF accessibility nodes can reject a probe while their backend
         // node remains actionable. Let the native dispatch perform the final
         // validation for that frame target.
-        if (tab.nativeFramePages?.has(ref) && error?.code === 'native_action_failed') return {code:null};
+        if (tab.nativeFramePages?.has(binding) && error?.code === 'native_action_failed') return {code:null};
         throw error;
       }
     },
-    async targetBounds(tab, ref) {
+    async targetBounds(tab, binding) {
+      const ref = tab.nativeFrameRefs?.get(binding) ?? binding;
       if (!tab?.targetId || !Number.isInteger(Number(ref))) throw Object.assign(new Error('Native target is unavailable'), {code:'stale_ref'});
-      const page = tab.nativeFramePages?.get(ref) || tab.nativeFramePages?.get(String(ref)) || await targets.attach(tab.targetId);
+      const page = tab.nativeFramePages?.get(binding) || await targets.attach(tab.targetId);
       const point = await page.boxFor(ref);
       return {x: point.x, y: point.y, width: 1, height: 1};
     },
-    async linkTarget(tab, ref) {
+    async linkTarget(tab, binding) {
+      const ref = tab.nativeFrameRefs?.get(binding) ?? binding;
       if (!tab?.targetId || !Number.isInteger(Number(ref))) return null;
-      const page = tab.nativeFramePages?.get(ref) || tab.nativeFramePages?.get(String(ref)) || await targets.attach(tab.targetId);
+      const page = tab.nativeFramePages?.get(binding) || await targets.attach(tab.targetId);
       return page.callNode(ref, `function() {
         const node = this;
         return node instanceof HTMLAnchorElement && node.target && node.target.toLowerCase() === '_blank' ? node.href : null;
@@ -738,9 +739,10 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       if (popupBridge.listeners?.has(page.sessionId)) return popupBridge.arm(page, token);
       return page.evaluate(`window.__openBrowserArmPopup?.(${JSON.stringify(token)})`, {userGesture:false});
     },
-    async nativeAction(tab, ref, action, options) {
+    async nativeAction(tab, binding, action, options) {
+      const ref = tab.nativeFrameRefs?.get(binding) ?? binding;
       if (!tab?.targetId || !Number.isInteger(Number(ref))) throw Object.assign(new Error('Native target is unavailable'), {code:'stale_ref'});
-      const page = await actionPage(tab, ref);
+      const page = await actionPage(tab, binding);
       if (!page) throw Object.assign(new Error('The observation is no longer actionable'), {code:'stale_ref'});
       if (action.kind === 'click') {
         const labelClick = await page.callNode(ref, `function() {
@@ -785,10 +787,15 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
           transientInput = true;
         }
         switch (action.kind) {
-          case 'click': result = await inputPage.click(ref, {eventPage}); break;
-          case 'doubleClick': result = await inputPage.click(ref, {clickCount:2, eventPage}); break;
+          case 'click':
+          case 'doubleClick': {
+            const frameId = page.targetId !== tab.targetId ? page.targetId : tab.nativeKeyFrames?.get(binding);
+            result = await inputPage.click(ref, {eventPage, clickCount:action.kind==='doubleClick'?2:1,
+              frameId, nodePage:page.targetId !== tab.targetId ? page : inputPage});
+            break;
+          }
           case 'hover': result = await page.hover(ref); break;
-          case 'press': result = await page.press(ref, action.key, keyboardTarget(tab, page, ref), options); break;
+          case 'press': result = await page.press(ref, action.key, keyboardTarget(tab, page, ref, binding), options); break;
           case 'scroll': result = await page.scroll(ref, action.deltaX ?? 0, action.deltaY ?? 0); break;
           case 'drag': result = await page.drag(ref, action.toRef, options); break;
           case 'fill':
@@ -819,9 +826,8 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
     async upload(tab, ref, grant) {
       if (!grant?.payload?.buffer || !grant.info?.name)
         throw Object.assign(new Error('Invalid upload grant'), {code: 'file_grant_invalid'});
-      const backendRef = tab.nativeRefs?.get(ref) ?? tab.nativeFrameRefs?.get(ref) ??
-        tab.nativeFrameRefs?.get(String(ref)) ?? ref;
-      const page = tab.nativeFramePages?.get(ref) || tab.nativeFramePages?.get(String(ref)) || await targets.attach(tab.targetId);
+      const backendRef = tab.nativeRefs?.get(ref) ?? tab.nativeFrameRefs?.get(ref) ?? ref;
+      const page = tab.nativeFramePages?.get(ref) || await targets.attach(tab.targetId);
       await page.enablePageEvents().catch(() => {});
       await page.send('DOM.enable').catch(() => {});
       const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'open-browser-upload-'));

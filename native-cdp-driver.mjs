@@ -311,28 +311,31 @@ export class NativeCdpPage extends EventEmitter {
     return this.#callNode(backendNodeId, functionDeclaration, value, options);
   }
 
-  async #boxFor(backendNodeId) {
+  async #boxFor(backendNodeId, border = false) {
     const result = await this.send('DOM.getBoxModel', {backendNodeId: Number(backendNodeId)});
     const model = result.model;
-    const center = quadCenter(model?.content || model?.border);
+    const center = quadCenter(border && model?.border || model?.content || model?.border);
     if (!center) throw Object.assign(new Error('Node has no visible box'), {code: 'target_not_actionable'});
     return center;
   }
 
-  async click(backendNodeId, {button = 'left', clickCount = 1, eventPage = this, resized = false} = {}) {
-    await this.send('DOM.scrollIntoViewIfNeeded', {backendNodeId: Number(backendNodeId)}).catch(error => {
+  async click(backendNodeId, {button = 'left', clickCount = 1, eventPage = this, resized = false, nodePage = this, frameId} = {}) {
+    await nodePage.send('DOM.scrollIntoViewIfNeeded', {backendNodeId: Number(backendNodeId)}).catch(error => {
       if (!/method not found|unknown command|unexpected method/i.test(String(error?.message))) throw error;
     });
-    const point = await this.#boxFor(backendNodeId);
-    const resolved = await this.send('DOM.resolveNode', {backendNodeId: Number(backendNodeId)}).catch(() => null);
+    let point = await nodePage.#boxFor(backendNodeId, !!frameId);
+    const resolved = await nodePage.send('DOM.resolveNode', {backendNodeId: Number(backendNodeId)}).catch(() => null);
     if (!resolved?.object?.objectId) throw Object.assign(new Error('Target detached'),{code:'stale_ref'});
     try {
-      const hit = await this.send('Runtime.callFunctionOn', {
+      const hit = await nodePage.send('Runtime.callFunctionOn', {
         objectId: resolved.object.objectId,
         functionDeclaration: `function(point) {
           const root=this.getRootNode();
           const rect=this.getBoundingClientRect();
-          const hit=root.elementFromPoint(point.x,point.y);
+          // Box-model quads use the target viewport. A same-process
+          // subframe's elementFromPoint expects its own viewport instead.
+          const hit=self===top ? root.elementFromPoint(point.x,point.y)
+            : root.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2);
           if (hit === this || this.contains(hit)) return null;
           if (!hit) {
             const dialog=this.closest('dialog:modal,[role="dialog"],[role="alertdialog"]');
@@ -360,9 +363,9 @@ export class NativeCdpPage extends EventEmitter {
       if (resize && !resized && resize.width<=4096 && resize.height<=4096 && resize.width*resize.height<=8_000_000) {
         // Only change this target's layout. Re-resolve and hit-test the same
         // node before dispatch. Never retry an already dispatched click.
-        await this.send('Emulation.setDeviceMetricsOverride',{...resize,deviceScaleFactor:0,mobile:false});
-        try { return await this.click(backendNodeId,{button,clickCount,eventPage,resized:true}); }
-        finally { await this.send('Emulation.clearDeviceMetricsOverride').catch(()=>{}); }
+        await nodePage.send('Emulation.setDeviceMetricsOverride',{...resize,deviceScaleFactor:0,mobile:false});
+        try { return await this.click(backendNodeId,{button,clickCount,eventPage,resized:true,nodePage,frameId}); }
+        finally { await nodePage.send('Emulation.clearDeviceMetricsOverride').catch(()=>{}); }
       }
       if (resize || miss || hit.exceptionDetails)
         throw Object.assign(new Error('Target outside visible area'),{code:'target_not_actionable'});
@@ -371,7 +374,26 @@ export class NativeCdpPage extends EventEmitter {
         obstruction: hit.result.value,
       });
     } finally {
-      await this.send('Runtime.releaseObject', {objectId: resolved.object.objectId}).catch(() => {});
+      await nodePage.send('Runtime.releaseObject', {objectId: resolved.object.objectId}).catch(() => {});
+    }
+
+    if (frameId) {
+      // The local hit alone cannot detect an overlay in the parent page.
+      // Out-of-process frames have their own CDP viewport and backend IDs.
+      let owner;
+      if (nodePage !== this) {
+        owner = (await this.send('DOM.getFrameOwner', {frameId})).backendNodeId;
+        const {model} = await this.send('DOM.getBoxModel', {backendNodeId:owner});
+        const [ax,ay,bx,by,,,dx,dy] = model.content;
+        const {cssLayoutViewport:v} = await nodePage.send('Page.getLayoutMetrics');
+        const u = point.x/v.clientWidth, w = point.y/v.clientHeight;
+        if (!(u>=0 && u<1 && w>=0 && w<1))
+          throw Object.assign(new Error('Outside frame'), {code:'target_not_actionable'});
+        point = {x:ax+u*(bx-ax)+w*(dx-ax), y:ay+u*(by-ay)+w*(dy-ay)};
+      }
+      const hit = await this.send('DOM.getNodeForLocation', {x:Math.round(point.x), y:Math.round(point.y)});
+      if (owner ? hit.backendNodeId !== owner : hit.frameId !== frameId)
+        throw Object.assign(new Error('Frame is obscured'), {code:'target_obscured'});
     }
     // Emulate renderer focus without activating the tab or taking OS focus.
     const emulatedFocus = await this.send('Emulation.setFocusEmulationEnabled', {enabled: true})

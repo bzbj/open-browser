@@ -20,7 +20,7 @@ try {
   run('desktop/verify-version.mjs');
   const suites = [
     'prebuild.test.mjs','native-browser-features.test.mjs','native-cdp-adapter.test.mjs',
-    'page-observation.test.mjs','observation-layers.test.mjs','access-registry.test.mjs',
+    'page-observation.test.mjs','observation-boundaries.test.mjs','observation-layers.test.mjs','access-registry.test.mjs',
   ];
   const mac = process.platform === 'darwin';
   const installed = mac && existsSync('/Applications/open-browser.app');
