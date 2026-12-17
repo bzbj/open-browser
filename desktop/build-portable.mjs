@@ -15,6 +15,7 @@ const platforms = {
 const platform = process.argv[2] || process.platform + '-' + process.arch;
 const spec = platforms[platform];
 if (!spec) throw new Error(t('Use node desktop/build-portable.mjs linux-x64 or win32-x64'));
+await import('./prebuild.mjs');
 const nodeVersion = '22.23.5';
 const cache = path.join(root, '.open-browser', 'build-cache', 'portable');
 const output = path.join(root, 'dist');

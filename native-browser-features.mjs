@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 function fail(code, message = code) { throw Object.assign(new Error(message), { code }); }
 
@@ -70,6 +70,118 @@ export class NativeDialogController {
   }
 }
 
+export function trackDownloadFrames(connection, sessionId, tree, frameId, now = () => performance.now()) {
+  const frameIds = new Set();
+  const collectFrames = node => {
+    if (!node?.frame?.id) return;
+    frameIds.add(node.frame.id);
+    for (const child of node.childFrames || []) collectFrames(child);
+  };
+  collectFrames(tree);
+  if (frameId) frameIds.add(frameId);
+  const onFrameAttached = (params = {}, event = {}) => {
+    if (event.sessionId === sessionId && params.frameId) frameIds.add(params.frameId);
+  };
+  const detached = new Map();
+  const onFrameNavigated = ({frame} = {}, event = {}) => {
+    if (event.sessionId !== sessionId || !frame?.id) return;
+    // A late download from a removed iframe belongs to the old document.
+    if (!frame.parentId) {
+      detached.clear();
+      frameIds.clear();
+    }
+    frameIds.add(frame.id);
+  };
+  const onFrameDetached = (params = {}, event = {}) => {
+    if (event.sessionId !== sessionId || params.frameId === frameId ||
+        !frameIds.delete(params.frameId)) return;
+    // Some exporters remove their temporary iframe before the browser
+    // emits downloadWillBegin. Keep only IDs observed in this session.
+    if (params.reason !== 'remove') return;
+    if (detached.size >= 32) detached.delete(detached.keys().next().value);
+    detached.set(params.frameId,now()+2000);
+  };
+  connection.on('Page.frameAttached', onFrameAttached);
+  connection.on('Page.frameNavigated', onFrameNavigated);
+  connection.on('Page.frameDetached', onFrameDetached);
+  return {
+    has: id => frameIds.has(id) || detached.get(id) > now(),
+    close() {
+      connection.off('Page.frameAttached', onFrameAttached);
+      connection.off('Page.frameNavigated', onFrameNavigated);
+      connection.off('Page.frameDetached', onFrameDetached);
+      frameIds.clear();
+      detached.clear();
+    },
+  };
+}
+
+// A direct attachment opened in a new window never commits a document.
+// Require the exact opener and URL. Do not retain signed URLs or inspect files.
+export function popupDownloads(bus, session, opener, now = () => performance.now()) {
+  const pending = new Map();
+  const digest = raw => {
+    const url = URL.parse(raw);
+    if (!url || !['https:', 'http:', 'blob:'].includes(url.protocol)) return;
+    url.hash = '';
+    return createHash('sha256').update(url.href).digest('hex');
+  };
+  // Browser and renderer sessions can interleave events for multiple exports.
+  // Correlate by opener, child target and exact URL, never by filename or time alone.
+  const requests = [];
+  const limit = 16;
+  const pairWindow = 2000;
+  const transferWindow = 15000;
+  const prune = time => {
+    while (requests.length && time - requests[0].time > transferWindow) requests.shift();
+    for (const [id,created] of pending) if (time-created > transferWindow) pending.delete(id);
+  };
+  const reset = () => { requests.length = 0; pending.clear(); };
+  const listeners = {
+    'Page.windowOpen': ({url}, event) => {
+      if (event?.sessionId !== session) return;
+      const hash = digest(url);
+      if (!hash) return;
+      const time = now();
+      prune(time);
+      if (requests.length >= limit) requests.shift();
+      requests.push({hash,time});
+    },
+    'Target.targetCreated': ({targetInfo:t}) => {
+      if (!opener || !t.targetId || t.type !== 'page' || t.openerId !== opener ||
+          (t.url && t.url !== 'about:blank')) return;
+      const time = now();
+      prune(time);
+      if (pending.size >= limit) pending.delete(pending.keys().next().value);
+      pending.set(t.targetId,time);
+    },
+    'Target.targetInfoChanged': ({targetInfo:t}) => {
+      if (t.url && t.url !== 'about:blank') pending.delete(t.targetId);
+    },
+    'Page.frameNavigated': ({frame}, event) => {
+      if (event?.sessionId === session && !frame.parentId) reset();
+    },
+  };
+  for (const [name,fn] of Object.entries(listeners)) bus.on(name,fn);
+  return {
+    take(id,url) {
+      prune(now());
+      const created = pending.get(id);
+      if (created === undefined) return false;
+      pending.delete(id);
+      const hash = digest(url);
+      const index = requests.findIndex(r => r.hash === hash && Math.abs(r.time-created) <= pairWindow);
+      if (index < 0) return false;
+      requests.splice(index,1);
+      return true;
+    },
+    close() {
+      for (const [name,fn] of Object.entries(listeners)) bus.off(name,fn);
+      reset();
+    }
+  };
+}
+
 /** Track native browser downloads and expose a bounded, deterministic record. */
 export class NativeDownloadTracker extends EventEmitter {
   constructor(connection, { downloadDir, maxDownloads = 128, frameId, browserContextId, matchFrame, onClose } = {}) {
@@ -107,13 +219,14 @@ export class NativeDownloadTracker extends EventEmitter {
   onEvent(kind, params = {}, event = {}) {
     if (kind === 'begin') {
       if (this.matchFrame) {
-        if (params.frameId && !this.matchFrame(params.frameId)) return;
+        if (!params.frameId || !this.matchFrame(params.frameId, params.url)) return;
       } else if (this.frameId && params.frameId && params.frameId !== this.frameId) {
         return;
       }
       if (this.entries.size >= this.maxDownloads) return;
       params = params || {};
       const id = String(params.guid || randomUUID());
+      if (this.entries.has(id)) return;
       const entry = {
         id,
         guid: id,

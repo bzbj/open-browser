@@ -20,6 +20,7 @@ if (archOption >= 0 && !requestedArch) throw new Error(t("--arch requires arm64 
 if (requestedArch !== process.arch)
   throw new Error(t("This Node process is {0}. Build {1} on matching macOS hardware, with x64 Node under Rosetta, or on an x64 CI runner.", process.arch, requestedArch));
 process.env.OPEN_BROWSER_TARGET_ARCH = requestedArch;
+await import('./prebuild.mjs');
 const identity = signingIdentity();
 await engineExecutable();
 const out = path.join(root, 'dist');

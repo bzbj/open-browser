@@ -16,13 +16,23 @@
 
 @implementation Launcher
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
+#ifdef OB_SOURCE
+    NSURL *app = [NSURL fileURLWithPath:NSFileManager.defaultManager.currentDirectoryPath isDirectory:YES];
+    NSURL *node = [NSURL fileURLWithPath:NSProcessInfo.processInfo.arguments[1]];
+    NSURL *engine = [NSURL fileURLWithPath:@"/Applications/open-browser.app/Contents/Resources/app/.open-browser/engine"];
+    NSString *language = NSLocale.preferredLanguages.firstObject;
+#else
     NSURL *resources = NSBundle.mainBundle.resourceURL;
     NSURL *app = [resources URLByAppendingPathComponent:@"app"];
+    NSURL *node = [resources URLByAppendingPathComponent:@"node/bin/node"];
+    NSURL *engine = [app URLByAppendingPathComponent:@".open-browser/engine"];
+    NSString *language = NSBundle.mainBundle.preferredLocalizations.firstObject;
+#endif
     self.service = [NSTask new];
     self.service.currentDirectoryURL = app;
     NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
-    environment[@"OPEN_BROWSER_SYSTEM_LOCALE"] = NSBundle.mainBundle.preferredLocalizations.firstObject ?: @"en";
-    self.service.executableURL = [resources URLByAppendingPathComponent:@"node/bin/node"];
+    environment[@"OPEN_BROWSER_SYSTEM_LOCALE"] = language ?: @"en";
+    self.service.executableURL = node;
     __weak Launcher *owner = self;
     BOOL manual = [NSBundle.mainBundle.bundleIdentifier isEqual:@"local.open-browser.desktop-dev"] &&
         ([NSProcessInfo.processInfo.arguments containsObject:@"--manual"] ||
@@ -72,7 +82,7 @@
     if (![self.service launchAndReturnError:&error]) {
         [self showError:error.localizedDescription]; [NSApp terminate:nil]; return;
     }
-    self.bar = [[OBControlBar alloc] initWithEngineRoot:[app URLByAppendingPathComponent:@".open-browser/engine"]
+    self.bar = [[OBControlBar alloc] initWithEngineRoot:engine
         servicePID:self.service.processIdentifier send:^(NSDictionary *event) { [owner sendEvent:event]; }];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         [owner readEvents:output.fileHandleForReading];

@@ -75,15 +75,28 @@ test('an existing profile replaces its cached listWorkspaces worker on first lau
       throw error;
     }
   }
+  const consoleManifest = path.join(extensions, 'console', 'manifest.json');
+  const originalConsole = await readFile(consoleManifest, 'utf8');
+  const checkConsole = async context => {
+    const tab = await context.newPage();
+    try {
+      await tab.goto('chrome://newtab/');
+      await tab.locator('iframe[title="open-browser"]').waitFor();
+      assert.equal(await tab.evaluate(() => location.hostname), 'nmmkiajhmdgkdcipihfbfaoempjnfmbh');
+    } finally { await tab.close(); }
+  };
   const old = await start();
   try {
+    await checkConsole(old.context);
     const page = await old.context.newPage();
     await page.goto('chrome-extension://' + extensionId + '/newtab.html#standalone');
     await page.getByText('invalid_request', {exact:true}).waitFor();
   } finally { await old.close(); }
 
   await cp(source, extensions, {recursive:true});
+  assert.equal(await readFile(consoleManifest, 'utf8'), originalConsole);
   current = await start();
+  await checkConsole(current.context);
   host = await chromiumHost(current.context);
   host.start(async method => method === 'listAgentHistory'
     ? [{workspaceId:'past', name:'Saved run', state:'completed'}] : []);

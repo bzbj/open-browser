@@ -116,19 +116,7 @@ export async function adoptTab(service, ws, params, selected) {
   if (ws.pending || ws.everRegistered || ws.mode !== 'agent') fail('adoption_requires_empty_workspace');
   if (offer.page.isClosed() || URL.parse(offer.page.url())?.origin !== offer.origin) fail('adoption_page_changed');
   if (googleVerificationOrigin(offer.page.url())) fail('human_verification_required');
-  ws.singleTab = true;
-  ws.networkMode = 'browser';
-  ws.origins = new Set([offer.origin]);
-  ws.resourceOrigins.clear();
-  ws.downloadOrigins.clear();
-  const tab = service.register(ws, offer.page, offer.restoredPageId);
-  tab.targetId = offer.targetId;
-  tab.createdByAgent = false;
-  await service.attachConsole(ws, tab);
-  // Adopted ordinary tabs use the same native CDP download path as pages
-  // opened by the agent. This keeps cross-origin attachment diagnostics and
-  // staged-file cleanup visible after a user handoff.
-  await service.installNativeDownloadTracker?.(ws, tab);
+  const tab = await bindSingleTab(service, ws, offer);
   // Bind before yielding so a concurrent redemption cannot claim this page.
   return service.enqueue(ws, async () => {
     await service.setInputGuard?.(ws, tab, true);
@@ -152,4 +140,37 @@ export async function adoptTab(service, ws, params, selected) {
     if (ws.mode === 'agent' && !ws.finishing) await service.call('closeWorkspace',{workspaceId:ws.id},ws.owner);
     throw error;
   });
+}
+
+
+async function bindSingleTab(service, ws, offer) {
+  ws.singleTab = true;
+  ws.networkMode = 'browser';
+  ws.origins = new Set([offer.origin]);
+  ws.resourceOrigins.clear();
+  ws.downloadOrigins.clear();
+  const tab = service.register(ws, offer.page, offer.restoredPageId);
+  tab.targetId = offer.targetId;
+  tab.createdByAgent = false;
+  await service.attachConsole(ws, tab);
+  // Adopted ordinary tabs use the same native CDP download path as pages
+  // opened by the agent. This keeps cross-origin attachment diagnostics and
+  // staged-file cleanup visible after a user handoff.
+  await service.installNativeDownloadTracker?.(ws, tab);
+  return tab;
+}
+
+// Restore the association without granting control or installing an agent input guard.
+export async function restoreHumanTab(service, ws, offer) {
+  if (!ordinaryPages(service).has(offer.page) || offer.page.isClosed() ||
+      URL.parse(offer.page.url())?.origin !== offer.origin || googleVerificationOrigin(offer.page.url()))
+    fail('adoption_page_changed');
+  ws.mode = 'human';
+  const tab = await bindSingleTab(service, ws, offer);
+  try { await service.syncTab(ws, tab); }
+  catch (error) { if (error.code !== 'sync_pending') throw error; }
+  await refreshTitle(ws, tab);
+  ws.adoptionConfirmed = true;
+  await service.tabRecovery.refresh(ws);
+  service.notify(ws);
 }

@@ -34,10 +34,100 @@ test('layered observations separate background context, exact controls, clipping
   const browser=await launchBrowser({headless:true}),svc=new BrowserService(browser);
   t.after(async()=>{await svc.shutdown();await browser.close();server.closeAllConnections();server.close();});
   const call=(method,params)=>svc.call(method,params,'test');
+  await t.test('custom radio groups and calendar dates exclude disabled and adjacent cells',async()=>{
+    const {workspaceId}=await call('createWorkspace',{name:'calendar'});
+    const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/calendar'});
+    const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    await tab.page.evaluate(()=>{
+      document.body.innerHTML=`<div class="ui-radio-group" style="cursor:pointer">
+        <span class="ui-radio-button ui-radio-button-checked" value="range">Custom</span></div>
+        <table class="ui-picker" style="cursor:pointer"><tr>
+        <td title="2026-12-08" class="ui-cell-in-view"><div>8</div></td>
+        <td title="2026-12-08">8</td>
+        <td title="2026-12-09" class="ui-cell-in-view ui-cell-disabled">9</td>
+        </tr></table>`;
+    });
+    const view=await call('observe',handle);
+    assert.deepEqual(view.elements.map(e=>[e.role,e.name]),[['radio','Custom'],['gridcell','2026-12-08']]);
+    assert.equal(view.elements[0].checked,true);
+    await call('closeWorkspace',{workspaceId});
+  });
+  await t.test('semantic groups and date grids work without library classes and ignore lookalikes',async()=>{
+    const {workspaceId}=await call('createWorkspace',{name:'appointment'});
+    const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/appointment'});
+    const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    await tab.page.evaluate(()=>{
+      document.body.innerHTML=`<main style="cursor:pointer">
+        <div role="radiogroup">
+          <div data-value="a" data-state="checked">Morning</div>
+          <span aria-checked="false">Evening</span>
+          <span data-value="b" data-disabled>Unavailable</span>
+          <span role="radio" aria-checked="true">Native role</span>
+        </div>
+        <div data-value="quantity">Inventory</div>
+        <table role="grid"><tr>
+          <td data-date="2028-02-29">29</td>
+          <td data-date="2027-02-29">29</td>
+          <td data-date="2028-03-01" data-outside>1</td>
+          <td data-date="2028-02-22">23</td>
+          <td data-date="2028-02-21"><button>21</button></td>
+        </tr></table>
+        <table><tr><td title="2028-02-28">28</td></tr></table>
+      </main>`;
+    });
+    const view=await call('observe',handle);
+    assert.deepEqual(view.elements.map(e=>[e.role,e.name,e.checked]),[
+      ['radio','Morning',true],['radio','Evening',false],['radio','Native role',true],
+      ['gridcell','2028-02-29',undefined],['button','21',undefined]]);
+    await call('closeWorkspace',{workspaceId});
+  });
+  await t.test('collapsed export placeholders do not swallow controls, live modals still isolate them',async()=>{
+    const {workspaceId}=await call('createWorkspace',{name:'collapsed'});
+    const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/collapsed'});
+    const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    await tab.page.evaluate(()=>{
+      document.body.innerHTML=`<button title="Download CSV"></button>
+        <div role="dialog" aria-modal="true" style="height:0;overflow:hidden">
+          <button>Stale</button></div><div role="dialog" aria-modal="true"></div>`;
+    });
+    const view=await call('observe',{...handle,brief:true});
+    assert.ok(!view.foreground);
+    assert.ok(view.elements.some(e=>e.name==='Download CSV'));
+    await tab.page.evaluate(()=>{
+      const panel=document.querySelector('[role=dialog]');
+      panel.style.overflow='visible';
+    });
+    const active=await call('observe',{...handle,brief:true});
+    assert.equal(active.foreground.role,'dialog');
+    assert.deepEqual(active.elements.map(e=>e.name),['Stale']);
+    for (const content of ['  ', '<button hidden>Hidden</button>',
+      '<button style="position:absolute;top:5px">Clipped</button>']) {
+      await tab.page.evaluate(content=>{
+        const panel=document.querySelector('[role=dialog]');
+        panel.style='position:relative;height:0;overflow:'+(content.includes('absolute')?'hidden':'visible');
+        panel.innerHTML=content;
+      },content);
+      const next=await call('observe',{...handle,brief:true});
+      assert.equal(next.overview.layer,'page',content);
+      assert.ok(next.elements.some(e=>e.name==='Download CSV'));
+      assert.ok(!next.elements.some(e=>e.name==='Clipped'));
+    }
+    await call('closeWorkspace',{workspaceId});
+  });
   for(const kind of ['visible','custom','scroll','fixed','clip']) await t.test(kind,async()=>{
     const {workspaceId}=await call('createWorkspace',{name:kind});
     const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/'+kind});
     const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    // Chromium can resize a new window after the initial document loads.
+    // Establish a stable baseline before taking any observation or screenshot.
+    let previous, stable = 0;
+    for (let attempt=0; attempt<20 && stable<3; attempt++) {
+      const size=await tab.page.evaluate(()=>[innerWidth,innerHeight].join('x'));
+      stable = size === previous ? stable+1 : 0;
+      previous = size;
+      if (stable<3) await delay(50);
+    }
+    assert.equal(stable,3,'initial viewport did not settle');
     const view=await call('observe',{...handle,brief:true});
     assert.equal(view.foreground?.name,'Excel');
     assert.equal(view.elements.length,1);
@@ -107,9 +197,13 @@ test('layered observations separate background context, exact controls, clipping
 });
 
 test('brief observation groups landmarks, preserves every control, scopes deltas and checks new files', async t=>{
+  let requests=0;
   const server=createServer((req,res)=>{
-    if(req.url==='/report.csv') return res.writeHead(200,{'content-type':'text/csv',
-      'content-disposition':'attachment; filename=report.csv'}).end('key,value');
+    if(req.url==='/report.csv') {
+      requests++;
+      return res.writeHead(200,{'content-type':'text/csv',
+        'content-disposition':'attachment; filename=report.csv'}).end('key,value');
+    }
     res.writeHead(200,{'content-type':'text/html'}).end(`<!doctype html><title>Accounts</title>
       <section aria-label="History">${Array.from({length:150},(_,i)=>'<button>Row '+i+'</button>').join('')}</section>
       <section aria-label="Billing">
@@ -203,10 +297,14 @@ test('brief observation groups landmarks, preserves every control, scopes deltas
     const operationId=randomUUID();
     await call('act',{...handle,operationId,documentId:view.documentId,controlGeneration:view.controlGeneration,
       actions:[{kind:'click',ref:view.elements[0].ref},{kind:'wait',download:{state:'kept',filename:'report.csv'},timeoutMs}]});
-    return call('getOperation',{workspaceId,operationId,waitMs:5000});
+    return call('getOperation',{workspaceId,operationId,waitMs:Math.max(5000,timeoutMs+2000)});
   };
-  const ok=await download('Export',3000);
-  assert.equal(ok.state,'completed',ok.error);
+  // Include background timer throttling and OS file finalization in the
+  // positive case. Keep the short negative wait and verify only one export.
+  const ok=await download('Export',8000);
+  assert.equal(requests,1);
+  assert.equal(ok.state,'completed',JSON.stringify({error:ok.error,
+    downloads:(await call('listDownloads',{workspaceId})).map(({filename,state})=>({filename,state}))}));
   assert.deepEqual(svc.store.get('owner',workspaceId,ok.operationId).receipt.download,ok.download);
   assert.equal(ok.download.state,'kept');
   const chunk=await call('readOutput',{workspaceId,outputId:ok.download.outputId});

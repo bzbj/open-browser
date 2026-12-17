@@ -25,19 +25,37 @@ const localeReady = chrome.storage.session.get('interfaceLanguage').then(({inter
 });
 const groupsInProgress = new Map();
 
+// Native group IDs and storage.session are reset on browser restart.
+// Persist only the identity of a single-tab group created by this extension.
+const ownedGroupKey = (workspaceId,pageId) => 'ownedGroup:' + workspaceId + ':' + pageId;
+
 async function groupPage(state) {
   const { targetId, workspaceId } = state;
   const target = (await chrome.debugger.getTargets()).find(t => t.type === 'page' && t.id === targetId);
   if (!Number.isInteger(target?.tabId)) throw new Error('target_not_found');
   const tab = await chrome.tabs.get(target.tabId);
-  if (state.preserveGroup) {
-    await registerAction(tab.id, state);
-    await chrome.storage.session.set({ ['page:' + workspaceId + ':' + state.pageId]: { tabId: tab.id } });
-    return { tabId:tab.id };
-  }
   const key = 'group:' + workspaceId + ':' + tab.windowId;
   const stored = (await chrome.storage.session.get(key))[key];
-  const group = Number.isInteger(stored) ? await chrome.tabGroups.get(stored).catch(() => null) : null;
+  let group = Number.isInteger(stored) ? await chrome.tabGroups.get(stored).catch(() => null) : null;
+  const owned = ownedGroupKey(workspaceId,state.pageId);
+  if (state.preserveGroup) {
+    if (!group && tab.groupId >= 0 && (await chrome.storage.local.get(owned))[owned]) {
+      const candidate = await chrome.tabGroups.get(tab.groupId);
+      const members = await chrome.tabs.query({groupId:tab.groupId});
+      if (members.length === 1 && members[0].id === tab.id && candidate.title === workspaceTitle(state) &&
+          candidate.color === groupColor(state)) {
+        group = candidate;
+        await chrome.storage.session.set({[key]:group.id});
+      }
+    }
+    // Never move pinned tabs or take over an existing user group.
+    if (tab.pinned || (tab.groupId >= 0 && group?.id !== tab.groupId) ||
+        (await chrome.windows.get(tab.windowId)).type !== 'normal') {
+      await registerAction(tab.id, state);
+      await chrome.storage.session.set({ ['page:' + workspaceId + ':' + state.pageId]: { tabId: tab.id } });
+      return { tabId:tab.id };
+    }
+  }
   let groupId;
   if (group && group.windowId === tab.windowId) {
     groupId = group.id;
@@ -45,8 +63,9 @@ async function groupPage(state) {
   } else {
     groupId = await chrome.tabs.group({ tabIds: tab.id, createProperties: { windowId: tab.windowId } });
     await chrome.storage.session.set({ [key]: groupId });
+    if (state.preserveGroup) await chrome.storage.local.set({[owned]:true});
   }
-  await updateGroup(groupId, group, {...state, mode:state.groupMode ?? state.mode});
+  await updateGroup(groupId, group, state);
   await registerAction(tab.id, state);
   await chrome.storage.session.set({ ['page:' + workspaceId + ':' + state.pageId]: { tabId: tab.id } });
   return { groupId, tabId: tab.id };
@@ -60,10 +79,15 @@ function agentColor(name = 'Agent') {
   return agentColors[hash % agentColors.length];
 }
 
-async function updateGroup(groupId, group, state) {
-  const { mode, phase, needsCredential, needsHumanVerification } = state;
+function groupColor(state) {
+  const { phase, needsCredential, needsHumanVerification } = state;
+  const mode = state.groupMode ?? state.mode;
   const attention = needsCredential || needsHumanVerification || ['failed', 'outcome_unknown', 'needs_credential', 'needs_human_verification'].includes(phase);
-  const color = mode === 'human' ? 'green' : mode === 'transferring' ? 'yellow' : attention ? 'red' : agentColor(state.agentName);
+  return mode === 'human' ? 'green' : mode === 'transferring' ? 'yellow' : attention ? 'red' : agentColor(state.agentName);
+}
+
+async function updateGroup(groupId, group, state) {
+  const color = groupColor(state);
   const title = workspaceTitle(state);
   if (group?.color !== color || group?.title !== title) await chrome.tabGroups.update(groupId, { title, color });
 }
@@ -81,6 +105,7 @@ function forWorkspace(key, operation) {
 globalThis.openBrowserGroup = params => forWorkspace(params.workspaceId, () => groupPage(params));
 
 globalThis.openBrowserRelease = ({workspaceId,pageId}) => forWorkspace(workspaceId, async () => {
+  await chrome.storage.local.remove(ownedGroupKey(workspaceId,pageId));
   const mappingKey = 'page:' + workspaceId + ':' + pageId;
   const mapping = (await chrome.storage.session.get(mappingKey))[mappingKey];
   let tabId = mapping?.tabId;

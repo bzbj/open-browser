@@ -28,7 +28,9 @@ async function agentDispatch(service, tab, work) {
 async function performNativeBasicAction(service, ws, tab, action, op, documentId, controlGeneration, origin, probe) {
   const adapter = service.nativeAdapter;
   if ((!adapter?.nativeAction && !(adapter?.upload && action.kind === 'upload')) || ['spatial', 'wait'].includes(action.kind)) return false;
-  const nativeRef = tab.nativeRefs?.get(action.ref) ?? tab.nativeFrameRefs?.get(action.ref);
+  // A backend node number is unique only within its renderer. Keep the
+  // observation reference until the adapter has selected a frame session.
+  const nativeRef = tab.nativeRefs?.get(action.ref) ?? (tab.nativeFrameRefs?.has(action.ref) && action.ref);
   const actor = service.actors?.getStore?.();
   const refActor = tab.nativeRefActors?.get(action.ref) ?? tab.nativeFrameRefActors?.get(action.ref);
   if (refActor !== undefined && refActor !== actor) fail('stale_ref');
@@ -70,7 +72,10 @@ async function performNativeBasicAction(service, ws, tab, action, op, documentId
   if (action.kind === 'drag') {
     const destination = tab.nativeRefs?.get(action.toRef) ?? tab.nativeFrameRefs?.get(action.toRef);
     if (!destination) fail('stale_ref');
-    const destinationState = await adapter.targetState?.(tab, destination, 'drag');
+    if ((tab.nativeFramePages?.get(action.ref) ?? tab.nativePage) !==
+        (tab.nativeFramePages?.get(action.toRef) ?? tab.nativePage)) fail('target_not_actionable');
+    const destinationState = await adapter.targetState?.(tab,
+      tab.nativeFrameRefs?.has(action.toRef) ? action.toRef : destination, 'drag');
     if (destinationState?.code) fail(destinationState.code);
     action = {...action, toRef: destination};
   }

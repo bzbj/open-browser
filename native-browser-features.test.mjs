@@ -4,7 +4,7 @@ import {EventEmitter} from 'node:events';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {NativeDialogController, NativeDownloadTracker, NativeFileChooser, NativePopupBridge, enableNativePopupTracking} from './native-browser-features.mjs';
+import {popupDownloads, NativeDialogController, NativeDownloadTracker, NativeFileChooser, NativePopupBridge, enableNativePopupTracking} from './native-browser-features.mjs';
 
 class Bus extends EventEmitter {
   constructor() { super(); this.calls=[]; }
@@ -59,6 +59,8 @@ test('native download tracker scopes browserContextId, matches subframes and run
     tracker.on('begin', item => seen.push(item.guid));
     bus.emitCdp('Browser.downloadWillBegin', {guid:'other-tab', frameId:'foreign-9', url:'https://example.test/x.pdf'});
     bus.emitCdp('Browser.downloadWillBegin', {guid:'subframe-dl', frameId:'sub-1', url:'https://example.test/bill.csv'});
+    bus.emitCdp('Browser.downloadWillBegin', {guid:'subframe-dl', frameId:'sub-1', url:'https://example.test/bill.csv'});
+    bus.emitCdp('Browser.downloadWillBegin', {guid:'unbound', url:'https://example.test/bill.csv'});
     assert.deepEqual(seen, ['subframe-dl']);
     await tracker.cancel('subframe-dl');
     const setCall = bus.calls.find(call => call.method === 'Browser.setDownloadBehavior');
@@ -108,4 +110,62 @@ test('native popup bridge transfers only its armed binding payload', async () =>
   await bridge.arm(page,'lease-2');
   assert.ok(bus.calls.some(call => call.method === 'Runtime.evaluate' && call.params.expression.includes('lease-2')));
   await bridge.close();
+});
+
+test('temporary download target requires opener, session and exact one-shot URL', () => {
+  const bus=new Bus();
+  let clock=0;
+  const pop=popupDownloads(bus,'s','opener',()=>clock);
+  const url='https://example.test/export.csv?q=1';
+  const open=(session='s',openerId='opener')=>{
+    bus.emitCdp('Page.windowOpen',{url},session);
+    bus.emitCdp('Target.targetCreated',{targetInfo:{type:'page',targetId:'child',openerId,url:''}});
+  };
+  open('foreign');
+  assert.equal(pop.take('child',url),false);
+  open('s','other');
+  assert.equal(pop.take('child',url),false);
+  open();
+  assert.equal(pop.take('child',url+'2'),false);
+  open();
+  bus.emitCdp('Target.targetInfoChanged',{targetInfo:{targetId:'child',url:'https://example.test/'}});
+  assert.equal(pop.take('child',url),false);
+  open();
+  clock+=16000;
+  assert.equal(pop.take('child',url),false);
+  open();
+  bus.emitCdp('Target.targetDestroyed',{targetId:'child'});
+  assert.equal(pop.take('child',url),true);
+  assert.equal(pop.take('child',url),false);
+  pop.close();
+  assert.equal(bus.listenerCount('Page.windowOpen'),0);
+});
+
+test('interleaved exports remain isolated across documents, workspaces and identical filenames', () => {
+  const bus = new Bus();
+  let time = 0;
+  const a = popupDownloads(bus,'one','A',()=>time);
+  const b = popupDownloads(bus,'two','B',()=>time);
+  const url = id => 'https://reports.example/export.csv?job='+id;
+  const request = id => bus.emitCdp('Page.windowOpen',{url:url(id)},'one');
+  const child = id => bus.emitCdp('Target.targetCreated',{targetInfo:{type:'page',targetId:id,openerId:'A',url:''}});
+  child('first');
+  request(1);
+  request(2);
+  child('second');
+  assert.equal(b.take('second',url(2)),false);
+  assert.equal(a.take('second',url(2)),true);
+  assert.equal(a.take('first',url(1)),true);
+  child('replay');
+  assert.equal(a.take('replay',url(1)),false);
+  request(3);
+  time+=2001;
+  child('late');
+  assert.equal(a.take('late',url(3)),false);
+  request(4);
+  child('old');
+  bus.emitCdp('Page.frameNavigated',{frame:{}},'one');
+  assert.equal(a.take('old',url(4)),false);
+  a.close(); b.close();
+  assert.equal(bus.listenerCount('Target.targetCreated'),0);
 });

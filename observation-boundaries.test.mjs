@@ -324,3 +324,57 @@ test('actions wait for a busy form and semantic drag crosses intermediate contro
   assert.equal((await act(view, {kind:'drag',ref:ref('Start'),toRef:ref('Finish')})).state, 'completed');
   assert.deepEqual(await page.evaluate(()=>[window.passed,window.up]), [true,true]);
 });
+
+test('clicks use frame-local hit tests and respect covers over the frame', async t => {
+  const content = '<button style="width:100px;height:30px" onclick="if(event.isTrusted)this.textContent=\'Done\'">Save</button>' +
+    '<div style="position:absolute;left:150px;top:85px;width:100px;height:40px">Aside</div>';
+  const remote = (await site(t,()=>content)).replace('127.0.0.1','localhost');
+  const parent = await site(t,url=>url==='/child' ? content :
+    '<div role="dialog" aria-modal="true"><iframe style="position:absolute;left:140px;top:80px;border:0;width:420px;height:260px" src="/child"></iframe></div>');
+  const {page,observe,act} = await setup(t,parent,[parent,remote]);
+  for (const src of [parent+'/child',remote+'/child']) {
+    await page.evaluate(src=>new Promise(resolve=>{
+      const frame=document.querySelector('iframe');
+      frame.onload=()=>resolve(true);
+      frame.src=src;
+    }),src);
+    const snapshot=()=>observe({frameControls:true});
+    const view=await snapshot();
+    assert.equal(view.frames?.length,1,src);
+    const button=view.frames[0].elements.find(e=>e.name==='Save');
+    assert.ok(button?.ref);
+    await page.evaluate(()=>{
+      const cover=document.createElement('div');
+      cover.id='cover';
+      cover.style='position:fixed;inset:0;z-index:10;background:white';
+      cover.onclick=()=>window.coverClicked=true;
+      document.body.append(cover);
+    });
+    const blocked=await act(view,{kind:'click',ref:button.ref});
+    assert.equal(blocked.error,'target_obscured');
+    assert.equal(await page.evaluate(()=>{document.querySelector('#cover').remove();return !!window.coverClicked;}),false);
+    const fresh=await snapshot();
+    const result=await act(fresh,{kind:'click',ref:fresh.frames[0].elements.find(e=>e.name==='Save').ref});
+    assert.equal(result.state,'completed',JSON.stringify(result));
+    assert.equal((await snapshot()).frames[0].elements[0].name,'Done');
+  }
+});
+
+test('equal renderer node IDs in different processes keep the observed target',async t=>{
+  const buttons=prefix=>Array.from({length:24},(_,i)=>
+    '<button onclick="this.textContent+=event.isTrusted?&quot;!&quot;:&quot;?&quot;">'+prefix+i+'</button>').join('');
+  const child=(await site(t,()=>buttons('Child'))).replace('127.0.0.1','localhost');
+  const parent=await site(t,()=>buttons('Main')+'<iframe style="display:block;width:600px" src="'+child+'"></iframe>');
+  const {observe,act,page,ws,handle}=await setup(t,parent,[parent,child]);
+  await page.waitForLoadState('load');
+  const snapshot=()=>observe({frameControls:true});
+  const view=await snapshot();
+  const tab=ws.pages.get(handle.pageId);
+  const ids=new Set(tab.nativeFrameRefs.values());
+  const target=view.elements.find(e=>ids.has(tab.nativeRefs.get(e.ref))) ?? view.elements[0];
+  const result=await act(view,{kind:'click',ref:target.ref});
+  assert.equal(result.state,'completed',JSON.stringify(result));
+  const after=await snapshot();
+  assert.ok(after.elements.some(e=>e.name===target.name+'!'),target.name);
+  assert.deepEqual(after.frames[0].elements.map(e=>e.name),view.frames[0].elements.map(e=>e.name));
+});

@@ -276,10 +276,25 @@ export async function close(service, ws, reason = 'explicit_close') {
     await Promise.all([...ws.pages.values()].map(async tab => {
       const {page, id} = tab;
       if (ws.singleTab) {
-        await releaseInput(tab);
-        await service.setInputGuard?.(ws, tab, false);
-        try { await service.releaseTab?.(page, ws.id, id); }
-        finally { tab.unregister(); }
+        // Retain the native group through quit so redirected human tabs
+        // can be re-associated without granting any automation rights.
+        if (reason === 'service_shutdown' && service.tabRecovery?.hasHumanCheckpoint?.(ws)) {
+          tab.unregister();
+          return;
+        }
+        try {
+          await releaseInput(tab);
+          await service.setInputGuard?.(ws, tab, false);
+          await service.releaseTab?.(page, ws.id, id);
+        } catch (error) {
+          // The browser may already have disconnected during quit or a crash.
+          if (reason !== 'service_shutdown' || error.code !== 'cdp_error') throw error;
+        } finally { tab.unregister(); }
+        return;
+      }
+      if (reason === 'service_shutdown' && service.tabRecovery?.managed &&
+          ws.owner === 'local' && ws.networkMode === 'browser' && tab.createdByAgent) {
+        tab.unregister();
         return;
       }
       if (!page.isClosed() && service.releaseTab) await service.releaseTab(page,ws.id,id).catch(() => {});

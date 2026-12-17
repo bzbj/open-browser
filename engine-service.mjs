@@ -353,7 +353,7 @@ export class BrowserService {
             ws.controlWaiters.add(resume);
           });
         }
-        return this.refreshBoundPage(ws, params.pageId);
+        return this.refreshBoundPage(ws, params.pageId, params.activate);
       }
       case 'prepareUpload': {
         this.requireControl(ws,params.controlGeneration,this.tab(ws,params.pageId));
@@ -433,7 +433,20 @@ export class BrowserService {
         if (pageControl(ws, this.tab(ws, params.pageId)).mode !== 'human') fail('not_in_human_control');
         await this.tab(ws, params.pageId).page.bringToFront();
         return { workspaceId: ws.id, pageId: params.pageId };
-      case 'open': return this.enqueue(ws, job => {
+      case 'open':
+        if (params.pageId !== undefined) return this.enqueue(ws, async () => {
+          const tab = this.tab(ws, params.pageId);
+          this.requireControl(ws, params.controlGeneration, tab);
+          if (params.documentId !== tab.documentId) fail('stale_document');
+          if (clientId !== ws.owner || ws.singleTab || !tab.createdByAgent) fail('forbidden');
+          if (!allowedPageOrigin(ws,tab) || !ws.origins.has(webOrigin(params.url))) fail('origin_denied');
+          if (tab.dialog || tab.needsSubmissionReview || ws.credentialRequests.has(tab.id)) fail('target_not_actionable');
+          this.checkSearchRetry(clientId, params.url);
+          await this.nativeAdapter.navigate(tab, params.url, {allowedOrigins:[...ws.origins]});
+          await refreshTitle(ws,tab);
+          return {workspaceId:ws.id,pageId:tab.id};
+        }, {kind:'open',pageId:params.pageId});
+        return this.enqueue(ws, job => {
         this.checkSearchRetry(clientId, params.url);
         return this.open(ws, params.url, job);
       }, { kind: 'open' });
@@ -641,11 +654,22 @@ export class BrowserService {
     return allocation;
   }
 
-  refreshBoundPage(ws, pageId) {
+  refreshBoundPage(ws, pageId, activate) {
     return this.enqueue(ws, async () => {
       const tab = this.tab(ws, pageId);
       if (this.groupTab && tab.syncedGeneration !== pageControl(ws, tab).generation) await this.syncTab(ws, tab);
       if (tab.dialog) fail('dialog_pending');
+      if (activate) {
+        const check = () => {
+          this.requireControl(ws, activate.controlGeneration, tab);
+          if (activate.documentId !== tab.documentId) fail('stale_document');
+          if (!allowedPageOrigin(ws,tab)) fail('origin_denied');
+          if (ws.credentialRequests.has(pageId)) fail('credential_required');
+        };
+        check();
+        await tab.page.bringToFront();
+        check();
+      }
       return this.observe(ws, tab);
     }, {kind:'observe', pageId});
   }
@@ -983,6 +1007,7 @@ export class BrowserService {
     check();
     let child;
     child=await this.open(ws,url,undefined,{opener,lease,check});
+    if (child.isDownload) return child;
     (lease.op.receipt.openedPageIds ??= []).push(child.pageId);
     this.store.event(ws.owner,ws.id,'popup','opened',lease.op.receipt.operationId,null,{pageId:opener.id,resourceId:child.pageId});
     return child;
@@ -1006,7 +1031,7 @@ export class BrowserService {
     return this.nativeAdapter;
   }
 
-  async open(ws, url, job, popup, human = false) {
+  async open(ws, url, job, popup, human = false, restored) {
     await this.ensureNativeAdapter();
     if (!this.nativeAdapter) fail('native_cdp_required');
     // Discover the native control plane when the first page is opened. A
@@ -1036,7 +1061,10 @@ export class BrowserService {
         });
         targetId = target.targetId;
       };
-      if (ws.context.resolveCreatedPage) {
+      if (restored) {
+        page = restored.page;
+        targetId = restored.targetId;
+      } else if (ws.context.resolveCreatedPage) {
         await create();
         page = await ws.context.resolveCreatedPage(targetId, marker);
       } else {
@@ -1083,10 +1111,10 @@ export class BrowserService {
           onBlocked:(origin, scope, resourceType, reason) => { rememberBlock(ws, origin, scope, resourceType, reason); this.notify(ws); }});
       }
       if (ws.mode === 'closed') fail('workspace_closed');
-      const tab = this.register(ws, page);
+      const tab = this.register(ws, page, restored?.pageId);
       tab.opening = opening.promise;
       tab.targetId = targetId;
-      tab.createdByAgent = !human;
+      tab.createdByAgent = !!restored || !human;
       if (human && ws.mode === 'agent')
         tab.controlState = {mode:'human', generation:randomUUID(), control:new AbortController()};
       await this.attachConsole(ws, tab);
@@ -1144,6 +1172,10 @@ export class BrowserService {
       // Register the tab with the extension before attaching the fallback
       // capture layer so its debugger state is established first.
       if (pageControl(ws, tab).mode === 'agent') await this.setInputGuard?.(ws, tab, true);
+      if (restored) {
+        await refreshTitle(ws,tab);
+        return {workspaceId:ws.id,pageId:tab.id};
+      }
       if (popup) {
         // Recheck immediately before navigation. A handoff may arrive while
         // the target is being prepared.
@@ -1153,13 +1185,48 @@ export class BrowserService {
         popup?.check();
         if (!this.nativeAdapter?.navigate || !tab.targetId) fail('native_cdp_required');
         if (job) this.checkSearchRetry(ws.owner, url);
-        await this.nativeAdapter.navigate(tab, url, {timeoutMs:15000, allowedOrigins:[...ws.origins]});
+        if (popup) tab.initialPopup = {opener:popup.opener, marker};
+        const result = await this.nativeAdapter.navigate(tab, url, {
+          timeoutMs:15000, allowedOrigins:[...ws.origins], popup:!!popup,
+        });
+        if (popup && result?.isDownload) {
+          popup.check();
+          // downloadWillBegin can arrive after Page.navigate. Leave this target's
+          // frame-scoped listener alive until its transfer reaches a terminal state.
+          const tracker=tab.nativeDownloadTracker;
+          const closeBlank=()=>{
+            if (ws.pages.get(tab.id)===tab && pageControl(ws,tab).mode==='agent' &&
+                page.url()===marker) void page.close().catch(()=>{});
+          };
+          const settled=item=>{
+            if (!['completed','canceled','interrupted'].includes(item.state)) return;
+            clearTimeout(expiry);
+            tracker.off('progress',settled);
+            closeBlank();
+          };
+          // If Chromium never sends a begin event, retire only the unchanged
+          // blank target. Never infer a successful file from a navigation.
+          const expiry=setTimeout(()=>{
+            if (!tracker.closed && !tracker.list().length) closeBlank();
+          }, 15000);
+          expiry.unref();
+          tracker.on('progress',settled);
+          for (const item of tracker.list()) settled(item);
+          return {isDownload:true};
+        }
+        delete tab.initialPopup;
         popup?.check();
       } finally { /* Native CDP owns navigation and request policy. */ }
       await refreshTitle(ws, tab);
       return { workspaceId: ws.id, pageId: tab.id };
     } catch (error) {
-      await protocol.send('Target.closeTarget', { targetId }).catch(() => {});
+      if (restored) {
+        const tab = ws.pages.get(restored.pageId);
+        if (tab) {
+          await this.setInputGuard?.(ws,tab,false).catch(()=>{});
+          tab.unregister();
+        }
+      } else await protocol.send('Target.closeTarget', { targetId }).catch(() => {});
       if (error.code === 'navigation_timeout') fail('navigation_failed');
       if (error.code) throw error;
       fail('navigation_failed');
@@ -1180,9 +1247,12 @@ export class BrowserService {
       ...(ws.browserContextId ? { browserContextId: ws.browserContextId } : {}),
     });
     tab.nativeDownloadTracker.on('begin', item => {
-      const resourceId = ws.downloads.receiveNative(tab.id, item);
+      const initial=tab.initialPopup;
+      const owner=initial && tab.page.url()===initial.marker && pageControl(ws,tab).mode==='agent' &&
+        ws.pages.get(initial.opener.id)===initial.opener ? initial.opener : tab;
+      const resourceId = ws.downloads.receiveNative(owner.id, item);
       if (!resourceId) return;
-      this.recordDownload(ws,tab,resourceId);
+      this.recordDownload(ws,owner,resourceId);
       const readCurrent = () => {
         const tracker = tab.nativeDownloadTracker;
         if (!tracker || tracker.closed) return { state: 'canceled' };

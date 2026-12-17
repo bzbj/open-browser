@@ -207,6 +207,20 @@ export async function chromiumHost(context) {
           !['queued','running','completed'].includes(activity.phase)) changed();
       else activityTimer ??= setTimeout(changed, 32);
     },
+    async humanGroupTargets(tasks) {
+      return evaluateWorker(await worker(), async tasks => {
+        const groups = await chrome.tabGroups.query({color:'green'});
+        const targets = await chrome.debugger.getTargets();
+        const titles = tasks.map(task => globalThis.openBrowserWorkspaceTitle({...task,mode:'human'}));
+        return Promise.all(titles.map(async title => {
+          const matching = groups.filter(group => group.title === title);
+          if (matching.length !== 1 || titles.filter(t => t === title).length !== 1) return null;
+          const tabs = await chrome.tabs.query({groupId:matching[0].id});
+          if (tabs.length !== 1) return null;
+          return targets.find(t => t.type === 'page' && t.tabId === tabs[0].id)?.id ?? null;
+        }));
+      }, tasks);
+    },
     async groupTab(page, workspaceId, name, mode, agentName, pageId, controlGeneration, preserveGroup, groupMode) {
       const session = await context.newCDPSession(page);
       let retained = false;
