@@ -14,6 +14,7 @@ Object.assign(process.env, {
 const root = fileURLToPath(new URL('../',import.meta.url));
 const {wakeExisting} = await import('../paths.mjs');
 if (await wakeExisting()) process.exit(0);
+await import('./prebuild.mjs');
 const options = {cwd:root, stdio:'inherit'};
 if (process.platform === 'darwin') {
   const dir = mkdtempSync(path.join(tmpdir(),'open-browser-source-'));
