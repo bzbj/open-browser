@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import { CdpTimeoutError, devtoolsEndpoint, DirectCdpConnection } from './direct-cdp.mjs';
 import { NativeTargetManager } from './native-cdp-driver.mjs';
 import { keyTarget, keyTargetSlot } from './native-key-target.mjs';
-import { NativeDialogController, NativeDownloadTracker, NativeFileChooser, NativePopupBridge } from './native-browser-features.mjs';
+import { NativeDialogController, NativeDownloadTracker, trackDownloadFrames, popupDownloads, NativeFileChooser, NativePopupBridge } from './native-browser-features.mjs';
 import { inspectDocument } from './page-observation.mjs';
 import { randomUUID } from 'node:crypto';
 import { consoleEntry, createNativePageFacade } from './native-page-facade.mjs';
@@ -364,12 +364,6 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
   connection.on('event', event => targets.handleEvent(event));
   connection.on('close', () => targets.reset());
   await connection.connect();
-  // Keep the target cache synchronized with renderer lifecycle events. This
-  // makes a subsequent observation reattach a fresh session after a tab is
-  // closed, navigated into a replacement renderer, or manually detached.
-  // Target discovery is owned by NativeBrowserContext on the host connection.
-  // A second discovery stream would duplicate target lifecycle events without
-  // adding capabilities to this command-oriented adapter.
   // Check on both sides of input guard acquisition. The frame may have
   // navigated or become protected after the first actionability check.
   async function actionPage(tab, ref) {
@@ -396,6 +390,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
   // Keep popupTracking opt-in for callers that explicitly need target events.
   const popupTracking = null;
   const downloadTrackers = new Set();
+  let popupDiscovery;
   // Chromium exposes one actionable file chooser at a time. Serialize agent
   // uploads on this browser connection so concurrent workspaces cannot steal
   // each other's chooser event.
@@ -517,34 +512,17 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
     async createDownloadTracker(tab, options = {}) {
       const page = await targets.attach(tab.targetId);
       const tree = await page.send('Page.getFrameTree');
-      const frameIds = new Set();
-      const collectFrames = node => {
-        if (!node?.frame?.id) return;
-        frameIds.add(node.frame.id);
-        for (const child of node.childFrames || []) collectFrames(child);
-      };
-      collectFrames(tree.frameTree);
+      // Discover transient targets without enabling auto-attach or pausing pages.
+      popupDiscovery ??= connection.send('Target.setDiscoverTargets',{discover:true,filter:[{type:'page'}]}).catch(()=>false);
+      await popupDiscovery;
+      const popups = popupDownloads(connection,page.sessionId,tab.targetId);
       const frameId = options.frameId || tree.frameTree?.frame?.id;
-      if (frameId) frameIds.add(frameId);
-      const onFrameAttached = (params = {}, event = {}) => {
-        if (event.sessionId === page.sessionId && params.frameId) frameIds.add(params.frameId);
-      };
-      const onFrameNavigated = (params = {}, event = {}) => {
-        if (event.sessionId === page.sessionId && params.frame?.id) frameIds.add(params.frame.id);
-      };
-      const onFrameDetached = (params = {}, event = {}) => {
-        if (event.sessionId === page.sessionId && params.frameId && params.frameId !== frameId)
-          frameIds.delete(params.frameId);
-      };
-      connection.on('Page.frameAttached', onFrameAttached);
-      connection.on('Page.frameNavigated', onFrameNavigated);
-      connection.on('Page.frameDetached', onFrameDetached);
+      const frames = trackDownloadFrames(connection,page.sessionId,tree.frameTree,frameId);
       const browserContextId = options.browserContextId || undefined;
       let tracker;
       const cleanup = async () => {
-        connection.off('Page.frameAttached', onFrameAttached);
-        connection.off('Page.frameNavigated', onFrameNavigated);
-        connection.off('Page.frameDetached', onFrameDetached);
+        popups.close();
+        frames.close();
         downloadTrackers.delete(tracker);
         const scope = browserContextId || null;
         const remaining = [...downloadTrackers].some(other => (other.browserContextId || null) === scope);
@@ -559,7 +537,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
         ...options,
         frameId,
         browserContextId,
-        matchFrame: options.frameId ? undefined : id => frameIds.has(id),
+        matchFrame: options.frameId ? undefined : (id,url) => frames.has(id) || popups.take(id,url),
         onClose: cleanup,
       });
       downloadTrackers.add(tracker);
@@ -946,7 +924,7 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
       } while (Date.now() < deadline && !signal?.aborted);
       return false;
     },
-    async navigate(tab, url, {timeoutMs = 15_000, allowedOrigins = []} = {}) {
+    async navigate(tab, url, {timeoutMs = 15_000, allowedOrigins = [], popup = false} = {}) {
       if (!tab?.targetId) throw Object.assign(new Error('Page target is unavailable'), {code:'native_target_unavailable'});
       const started = performance.now();
       const budget = () => {
@@ -963,6 +941,9 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
         throw error;
       };
       const result = await page.navigate(url, budget()).catch(navigationError);
+      // Chromium aborts the document navigation when an attachment takes over.
+      // Only a managed popup can finish without committing a document.
+      if (popup && result?.isDownload === true) return {isDownload:true};
       // Page.navigate reports network failures in a successful CDP response.
       // The previous document can still be present, even on the same origin.
       if (result?.errorText) throw Object.assign(new Error('Navigation failed'), {code:'navigation_failed'});

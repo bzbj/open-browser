@@ -13,7 +13,7 @@ test('two Chromium workspaces download distinct PDFs with the same filename, aut
   process.env.OPEN_BROWSER_STATE_DIR = state;
   const {startApplication} = await import('./service.mjs');
   const {OpenBrowserClient,localRequest} = await import('./sdk.mjs');
-  const {socketPath,tokenPath,adminTokenPath} = await import('./paths.mjs');
+  const {socketPath,tokenPath,adminTokenPath,stateDir} = await import('./paths.mjs');
   const {writeFile} = await import('node:fs/promises');
   const {extensionId} = await import('./chromium-host.mjs');
   const downloads = new Map();
@@ -114,7 +114,7 @@ test('two Chromium workspaces download distinct PDFs with the same filename, aut
   assert.equal(await ui.getByRole('button',{name:msg("Keep file")}).count(),0);
   await ui.getByRole('button',{name:msg("Show saved location")}).waitFor({timeout:5000});
   const saved = await app.hostCall('keepDownload',entry(a,first.downloadId));
-  assert.ok(saved.path.startsWith(path.join(state,'open-browser-deliveries',a.workspaceId,first.downloadId)+path.sep));
+  assert.ok(saved.path.startsWith(path.join(stateDir,'open-browser-deliveries',a.workspaceId,first.downloadId)+path.sep));
   assert.deepEqual(await readFile(saved.path),reports.get('alpha'));
   assert.equal(saved.output.parts[0].mimeType,'application/pdf');
   const outputs = await sdk.files({method:'listOutputs', params:{workspaceId:a.workspaceId}});
@@ -148,6 +148,52 @@ test('two Chromium workspaces download distinct PDFs with the same filename, aut
   for (const file of temporary) await assert.rejects(stat(file),{code:'ENOENT'});
   assert.deepEqual(await readFile(saved.path),reports.get('alpha'));
   assert.deepEqual([...downloads.entries()].sort(),[['alpha',1],['beta',1]]);
+
+  // Page.navigate reports ERR_ABORTED for an attachment in a managed popup.
+  // Keep its tracker alive and deliver exactly once to the initiating page.
+  const popup = await make('popup');
+  await popup.tab.evaluate(()=>{ document.querySelector('a').target='_blank'; });
+  const pageCount = app.sharedContext.pages().length;
+  const receipt = await click(popup,'Download report');
+  assert.equal(receipt.openedPageIds,undefined);
+  const attachment = await ready(popup);
+  assert.equal(attachment.pageId,popup.page.pageId);
+  const copy = await sdk.files({method:'readOutput', params:{
+    workspaceId:popup.workspaceId, outputId:attachment.outputId, limit:64*1024,
+  }});
+  assert.deepEqual(Buffer.from(copy.data,'base64'),reports.get('popup'));
+  assert.equal(downloads.get('popup'),1);
+  for(let n=0;n<80 && app.sharedContext.pages().length!==pageCount;n++) await delay(50);
+  assert.equal(app.sharedContext.pages().length,pageCount);
+  await sdk.workspace({method:'closeWorkspace', params:{workspaceId:popup.workspaceId}});
+
+  // An async export creates a native temporary target outside the original
+  // trusted click. Its attachment must be readable only in the opener's task.
+  const exportPage = await sdk.open({name:'Async export',url:origin+'/?key=async'});
+  const exportTask = {workspaceId:exportPage.workspaceId,page:exportPage,
+    tab:app.sharedContext.pages().find(p=>p.url()===origin+'/?key=async')};
+  await exportTask.tab.evaluate(()=>{
+    const button = document.createElement('button');
+    button.textContent = 'Generate file';
+    button.onclick = () => setTimeout(()=>{
+      const link = document.createElement('a');
+      link.href = '/file?key=async';
+      link.target = '_blank';
+      link.rel = 'opener';
+      link.click();
+    },50);
+    document.body.append(button);
+  });
+  await click(exportTask,'Generate file');
+  const result = await ready(exportTask);
+  assert.equal(result.pageId,exportTask.page.pageId);
+  const content = await sdk.files({method:'readOutput',params:{
+    workspaceId:exportTask.workspaceId,outputId:result.outputId,limit:64*1024,
+  }});
+  assert.deepEqual(Buffer.from(content.data,'base64'),reports.get('async'));
+  assert.equal(downloads.get('async'),1);
+  assert.equal((await get(exportTask)).length,1);
+  await sdk.workspace({method:'closeWorkspace',params:{workspaceId:exportTask.workspaceId}});
 
   // A same-origin in-memory export exercises the real Chromium download
   // manager while bytes are still being copied to its temporary artifact.
