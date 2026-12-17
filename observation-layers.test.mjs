@@ -100,6 +100,18 @@ test('layered observations separate background context, exact controls, clipping
     const active=await call('observe',{...handle,brief:true});
     assert.equal(active.foreground.role,'dialog');
     assert.deepEqual(active.elements.map(e=>e.name),['Stale']);
+    for (const content of ['  ', '<button hidden>Hidden</button>',
+      '<button style="position:absolute;top:5px">Clipped</button>']) {
+      await tab.page.evaluate(content=>{
+        const panel=document.querySelector('[role=dialog]');
+        panel.style='position:relative;height:0;overflow:'+(content.includes('absolute')?'hidden':'visible');
+        panel.innerHTML=content;
+      },content);
+      const next=await call('observe',{...handle,brief:true});
+      assert.equal(next.overview.layer,'page',content);
+      assert.ok(next.elements.some(e=>e.name==='Download CSV'));
+      assert.ok(!next.elements.some(e=>e.name==='Clipped'));
+    }
     await call('closeWorkspace',{workspaceId});
   });
   for(const kind of ['visible','custom','scroll','fixed','clip']) await t.test(kind,async()=>{

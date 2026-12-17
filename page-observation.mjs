@@ -19,9 +19,10 @@ export function inspectDocument(options = {}) {
     return r.right>region.x && r.left<region.x+region.width && r.bottom>region.y && r.top<region.y+region.height;
   }
   const protectedText='script,style,noscript,canvas,input,textarea,select,[contenteditable]';
+  const collapsed = new Set();
   function* walk(root,mask,omit) {
     const skip = mask === NodeFilter.SHOW_TEXT ? excluded + ',' + protectedText : excluded;
-    const filter = node => node.nodeType === Node.ELEMENT_NODE && (node === omit || node.matches(skip))
+    const filter = node => node.nodeType === Node.ELEMENT_NODE && (node === omit || collapsed.has(node) || node.matches(skip))
       ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
     const walker = root => document.createTreeWalker(root, mask | NodeFilter.SHOW_ELEMENT, filter);
     const stack=[walker(root)];
@@ -74,12 +75,19 @@ export function inspectDocument(options = {}) {
     // A zero-height wrapper can still paint an overflowing dialog, though.
     const rect=el.getBoundingClientRect();
     if (!rect.width || !rect.height) {
-      const style=getComputedStyle(el);
-      const clipped=(!rect.width && /^(hidden|clip)$/.test(style.overflowX)) ||
-        (!rect.height && /^(hidden|clip)$/.test(style.overflowY));
-      if ((!el.hasChildNodes() && !el.shadowRoot) ||
-          (clipped && !el.shadowRoot && !Array.from(el.querySelectorAll('*')).some(child=>
-            /^(fixed|absolute)$/.test(getComputedStyle(child).position)))) return false;
+      // Whitespace, hidden descendants and clipped positioned children
+      // do not block the document. Keep an overflowing live portal only
+      // when a descendant actually receives a hit inside the viewport.
+      let live=false;
+      for (const child of walk(el,NodeFilter.SHOW_ELEMENT)) {
+        const r=child.getBoundingClientRect();
+        const left=Math.max(0,r.left), right=Math.min(innerWidth,r.right);
+        const top=Math.max(0,r.top), bottom=Math.min(innerHeight,r.bottom);
+        if (right<=left || bottom<=top || !visible(child)) continue;
+        const hit=child.getRootNode().elementFromPoint((left+right)/2,(top+bottom)/2);
+        if (hit && (hit===child || child.contains(hit))) {live=true;break;}
+      }
+      if (!live) {collapsed.add(el);return false;}
     }
     if (el.matches('[aria-modal="true"]')) return true;
     // A floating chat panel may leave the rest of the page usable. Infer a
