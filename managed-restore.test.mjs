@@ -85,7 +85,22 @@ test('source session reuses tabs and restores local groups with independent cont
   await checkManual();
   assert.equal((await api.workspace({method:'getWorkspace',params:{}})).length,3);
   const info=await api.workspace({method:'getWorkspace',params:{workspaceId:manual.workspaceId}});
+  const {workerUrl}=await import('./native-browser-config.mjs');
+  const worker=app.sharedContext.serviceWorkers().find(w=>w.url()===workerUrl);
+  const group=()=>worker.evaluate(async()=>{
+    const groups=await chrome.tabGroups.query({});
+    return groups.find(g=>g.title.endsWith(' · Manual')) ?? null;
+  });
+  assert.equal((await group()).color,'green');
   const returned=await app.hostCall('returnToAgent',{...handle,controlGeneration:info.controlGeneration});
   assert.equal(returned.observation.pageId,pageId);
   assert.match((await api.observe(handle)).text,/manual/);
+  for(let i=0;i<40 && (await group())?.color==='green';i++)
+    await new Promise(resolve=>setTimeout(resolve,50));
+  const active=await group();
+  assert.ok(active && active.color!=='green',JSON.stringify(active));
+  const receipt=await api.workspace({method:'finishWorkspace',params:{
+    workspaceId:handle.workspaceId,keepPageIds:[pageId],operationId:'finish-restored'}});
+  assert.equal(receipt.state,'completed');
+  assert.equal(await group(),null);
 });

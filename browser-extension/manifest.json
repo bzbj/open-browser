@@ -12,7 +12,7 @@
     "contextMenus"
   ],
   "background": {
-    "service_worker": "worker.js?v=538ff9df0f2478a2"
+    "service_worker": "worker.js?v=cecca3dca16fc54e"
   },
   "action": {
     "default_title": "__MSG_workspace__",
