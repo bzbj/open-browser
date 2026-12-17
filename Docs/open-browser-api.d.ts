@@ -138,7 +138,7 @@ interface CanvasAccess {
   visual?:'captureVisual';
 }
 export interface PageObservation extends PageHandle {
-  overview?: {title:string; viewport:{width:number;height:number}; layer:'dialog'|'page';
+  overview?: {visibility?:'visible'|'hidden'; title:string; viewport:{width:number;height:number}; layer:'dialog'|'page';
     areas?:Array<{name:string;controls:number}>; controls?:number; partial?:boolean; alerts?:string[];
     expand:ObservationExpansion[]; headings?:string[]; hasFrames?:boolean; dialogOverflow?:boolean};
   background?: {text:string; truncated:boolean};
@@ -256,7 +256,7 @@ interface WorkspaceOperations {
   listOrdinaryTabs: [Record<string,never>, Array<{tabId:string; title:string; origin:string}>];
   moveTabToWorkspace: [{workspaceId:string;tabId:string}, PageHandle];
   adoptCurrentTab: [{workspaceId:string;adoptionToken:string}, PageHandle];
-  reattachPage: [PageHandle & {waitMs?:number}, PageObservation];
+  reattachPage: [PageHandle & {waitMs?:number;activate?:{documentId:string;controlGeneration:string}}, PageObservation];
   grantOrigin: [{workspaceId:string;controlGeneration:string;origin:string;scope:'resource'|'navigation'|'download'}, unknown];
   handOff: [{workspaceId:string}, WorkspaceInfo];
   previewFinish: [{workspaceId:string;keepPageIds:string[]}, {previewId:string; keptPageIds:string[]; closedPageIds:string[]}];
@@ -334,7 +334,7 @@ interface Group<T> {
 
 /** The SDK, CLI, MCP and local service share these seven tools. */
 export interface OpenBrowserV1 {
-  open(input: (OpenOptions & {workspaceId?:never}) | {workspaceId:string;url:string;name?:never}, options?: CallOptions): Promise<PageHandle>;
+  open(input: (OpenOptions & {workspaceId?:never}) | {workspaceId:string;url:string;name?:never;pageId?:never} | {workspaceId:string;url:string;pageId:string;documentId:string;controlGeneration:string}, options?: CallOptions): Promise<PageHandle>;
   observe(input: PageHandle & InspectOptions, options?: CallOptions): Promise<PageObservation>;
   /** Offline schema only. wait and spatial describe one actions[] item. */
   act(input:{describe:'all'|'workflow'|'wait'|'spatial'}, options?:CallOptions): Promise<ToolSchema>;

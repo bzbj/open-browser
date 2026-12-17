@@ -353,7 +353,7 @@ export class BrowserService {
             ws.controlWaiters.add(resume);
           });
         }
-        return this.refreshBoundPage(ws, params.pageId);
+        return this.refreshBoundPage(ws, params.pageId, params.activate);
       }
       case 'prepareUpload': {
         this.requireControl(ws,params.controlGeneration,this.tab(ws,params.pageId));
@@ -433,7 +433,20 @@ export class BrowserService {
         if (pageControl(ws, this.tab(ws, params.pageId)).mode !== 'human') fail('not_in_human_control');
         await this.tab(ws, params.pageId).page.bringToFront();
         return { workspaceId: ws.id, pageId: params.pageId };
-      case 'open': return this.enqueue(ws, job => {
+      case 'open':
+        if (params.pageId !== undefined) return this.enqueue(ws, async () => {
+          const tab = this.tab(ws, params.pageId);
+          this.requireControl(ws, params.controlGeneration, tab);
+          if (params.documentId !== tab.documentId) fail('stale_document');
+          if (clientId !== ws.owner || ws.singleTab || !tab.createdByAgent) fail('forbidden');
+          if (!allowedPageOrigin(ws,tab) || !ws.origins.has(webOrigin(params.url))) fail('origin_denied');
+          if (tab.dialog || tab.needsSubmissionReview || ws.credentialRequests.has(tab.id)) fail('target_not_actionable');
+          this.checkSearchRetry(clientId, params.url);
+          await this.nativeAdapter.navigate(tab, params.url, {allowedOrigins:[...ws.origins]});
+          await refreshTitle(ws,tab);
+          return {workspaceId:ws.id,pageId:tab.id};
+        }, {kind:'open',pageId:params.pageId});
+        return this.enqueue(ws, job => {
         this.checkSearchRetry(clientId, params.url);
         return this.open(ws, params.url, job);
       }, { kind: 'open' });
@@ -641,11 +654,22 @@ export class BrowserService {
     return allocation;
   }
 
-  refreshBoundPage(ws, pageId) {
+  refreshBoundPage(ws, pageId, activate) {
     return this.enqueue(ws, async () => {
       const tab = this.tab(ws, pageId);
       if (this.groupTab && tab.syncedGeneration !== pageControl(ws, tab).generation) await this.syncTab(ws, tab);
       if (tab.dialog) fail('dialog_pending');
+      if (activate) {
+        const check = () => {
+          this.requireControl(ws, activate.controlGeneration, tab);
+          if (activate.documentId !== tab.documentId) fail('stale_document');
+          if (!allowedPageOrigin(ws,tab)) fail('origin_denied');
+          if (ws.credentialRequests.has(pageId)) fail('credential_required');
+        };
+        check();
+        await tab.page.bringToFront();
+        check();
+      }
       return this.observe(ws, tab);
     }, {kind:'observe', pageId});
   }
