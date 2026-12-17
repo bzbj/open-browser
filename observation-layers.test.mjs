@@ -197,9 +197,13 @@ test('layered observations separate background context, exact controls, clipping
 });
 
 test('brief observation groups landmarks, preserves every control, scopes deltas and checks new files', async t=>{
+  let requests=0;
   const server=createServer((req,res)=>{
-    if(req.url==='/report.csv') return res.writeHead(200,{'content-type':'text/csv',
-      'content-disposition':'attachment; filename=report.csv'}).end('key,value');
+    if(req.url==='/report.csv') {
+      requests++;
+      return res.writeHead(200,{'content-type':'text/csv',
+        'content-disposition':'attachment; filename=report.csv'}).end('key,value');
+    }
     res.writeHead(200,{'content-type':'text/html'}).end(`<!doctype html><title>Accounts</title>
       <section aria-label="History">${Array.from({length:150},(_,i)=>'<button>Row '+i+'</button>').join('')}</section>
       <section aria-label="Billing">
@@ -293,10 +297,14 @@ test('brief observation groups landmarks, preserves every control, scopes deltas
     const operationId=randomUUID();
     await call('act',{...handle,operationId,documentId:view.documentId,controlGeneration:view.controlGeneration,
       actions:[{kind:'click',ref:view.elements[0].ref},{kind:'wait',download:{state:'kept',filename:'report.csv'},timeoutMs}]});
-    return call('getOperation',{workspaceId,operationId,waitMs:5000});
+    return call('getOperation',{workspaceId,operationId,waitMs:Math.max(5000,timeoutMs+2000)});
   };
-  const ok=await download('Export',3000);
-  assert.equal(ok.state,'completed',ok.error);
+  // Include background timer throttling and OS file finalization in the
+  // positive case. Keep the short negative wait and verify only one export.
+  const ok=await download('Export',8000);
+  assert.equal(requests,1);
+  assert.equal(ok.state,'completed',JSON.stringify({error:ok.error,
+    downloads:(await call('listDownloads',{workspaceId})).map(({filename,state})=>({filename,state}))}));
   assert.deepEqual(svc.store.get('owner',workspaceId,ok.operationId).receipt.download,ok.download);
   assert.equal(ok.download.state,'kept');
   const chunk=await call('readOutput',{workspaceId,outputId:ok.download.outputId});
