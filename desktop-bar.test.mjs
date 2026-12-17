@@ -10,6 +10,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { OpenBrowserClient } from './sdk.mjs';
+import { scopedBuildRoot } from './build-profile.mjs';
 
 async function until(description, get) {
   // Desktop-bar startup competes with the other headed fixtures when the
@@ -64,7 +65,7 @@ test('desktop bar follows the foreground tab and validates clicks against the cu
   const ordinary = f => f.event === 'desktop.bar' && f.bar === null;
   await waitFrame('hidden bar on ordinary new tab', ordinary);
   const api = new OpenBrowserClient({
-    socketPath: path.join(dir, 'open-browser.sock'), tokenPath: path.join(dir, 'open-browser.token'),
+    socketPath: path.join(scopedBuildRoot(dir), 'open-browser.sock'), tokenPath: path.join(scopedBuildRoot(dir), 'open-browser.token'),
   });
   site.listen(0, '127.0.0.1');
   await once(site, 'listening');

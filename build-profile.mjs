@@ -19,6 +19,12 @@ if (!allowedProfiles.has(buildProfile)) {
 
 export const isDevelopmentBuild = buildProfile === 'dev';
 
+export const localDevelopmentBuild = isDevelopmentBuild && !packagedProfile() &&
+  process.env.OPEN_BROWSER_LOCAL_DEV === '1';
+
+export const stableSourceBuild = !isDevelopmentBuild && !packagedProfile() &&
+  process.env.OPEN_BROWSER_STABLE_SOURCE === '1';
+
 export function scopedBuildRoot(base, profile = buildProfile) {
   if (!allowedProfiles.has(profile)) throw new Error(t('build profile must be dev or stable'));
   return profile === 'dev' ? path.join(base, 'dev') : base;

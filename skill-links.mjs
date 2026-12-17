@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { profileStateDirectory } from './build-profile.mjs';
+import { profileStateDirectory, localDevelopmentBuild } from './build-profile.mjs';
 
 const sourceRoot = path.dirname(fileURLToPath(import.meta.url));
 const defaultSkillSource = path.join(sourceRoot, 'skills', 'open-browser');
@@ -87,7 +87,7 @@ async function linkSkill(root, source) {
 }
 
 export async function installAgentSkillLinks({ source = defaultSkillSource } = {}) {
-  if (process.env.NODE_TEST_CONTEXT || process.env.OPEN_BROWSER_AUTO_INSTALL_SKILLS === '0') return { disabled: true, links: [] };
+  if (localDevelopmentBuild || process.env.NODE_TEST_CONTEXT || process.env.OPEN_BROWSER_AUTO_INSTALL_SKILLS === '0') return { disabled: true, links: [] };
   if (!(await isDirectory(source))) return { disabled: false, links: [], sourceMissing: true };
   source = await realpath(source);
   const links = [];
@@ -108,7 +108,7 @@ export async function installAgentSkillLinks({ source = defaultSkillSource } = {
 // Desktop starts always discover new agents. Short-lived Skill commands
 // share a recent successful scan across processes using this profile.
 export async function autoInstallSkillLinks({ useCache = false } = {}) {
-  if (process.env.NODE_TEST_CONTEXT || process.env.OPEN_BROWSER_AUTO_INSTALL_SKILLS === '0') return;
+  if (localDevelopmentBuild || process.env.NODE_TEST_CONTEXT || process.env.OPEN_BROWSER_AUTO_INSTALL_SKILLS === '0') return;
   const verbose = process.env.OPEN_BROWSER_SKILLS_VERBOSE === '1';
   try {
     const stateDir = profileStateDirectory();

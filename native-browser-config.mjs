@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { buildProfile } from './build-profile.mjs';
+import { buildProfile, localDevelopmentBuild, stableSourceBuild } from './build-profile.mjs';
 import { stateDir } from './paths.mjs';
 import { chromiumBuild } from './chromium-metadata.mjs';
 import { engineExecutable } from './runtime.mjs';
@@ -22,7 +22,12 @@ export const persistentProfile = defaultProfile;
 export const persistentExtensionDir = extensionDir;
 // Chromium can disable the new-tab provider when the user restores defaults.
 // Keep it separate from the workspace extension and its control permissions.
-export const persistentExtensions = [extensionDir, path.join(extensionDir, 'console')].join(',');
+// Keep the acknowledged Console at the same unpacked location when switching
+// between the installed Mac app and a source service using its Stable profile.
+const consoleDir = mac && stableSourceBuild
+  ? '/Applications/open-browser.app/Contents/Resources/app/browser-extension/console'
+  : path.join(extensionDir, 'console');
+export const persistentExtensions = [extensionDir, consoleDir].join(',');
 
 // Publish the keychain choice atomically with a new desktop profile. Switching an
 // existing profile between Chromium's two providers can invalidate its cookies.
@@ -99,7 +104,9 @@ async function macPersistentEngine() {
   const here = fileURLToPath(new URL('./', import.meta.url));
   const appCode = path.join('Contents', 'Resources', 'app');
   const bundled = path.normalize(here).endsWith(path.sep + appCode + path.sep);
-  const outer = bundled ? path.resolve(here, '../../..') : path.join(here, 'dist', isDevelopmentBuild ? 'open-browser-dev.app' : process.arch === 'x64' ? 'open-browser-x64.app' : 'open-browser.app');
+  const devEngine = isDevelopmentBuild && !localDevelopmentBuild;
+  const installed = localDevelopmentBuild || stableSourceBuild;
+  const outer = installed ? '/Applications/open-browser.app' : bundled ? path.resolve(here, '../../..') : path.join(here, 'dist', isDevelopmentBuild ? 'open-browser-dev.app' : process.arch === 'x64' ? 'open-browser-x64.app' : 'open-browser.app');
   try {
     const engineDir = await realpath(path.join(outer, appCode, '.open-browser', 'engine'));
     const build = chromiumBuild();
@@ -107,13 +114,14 @@ async function macPersistentEngine() {
     if (manifest.profileVersion !== 2) throw new Error('v2 engine manifest required');
     const executable = await realpath(path.resolve(engineDir, manifest.executable));
     const relative = path.relative(engineDir, executable);
-    const appName = isDevelopmentBuild ? 'open-browser-dev.app' : 'open-browser.app';
+    const appName = devEngine ? 'open-browser-dev.app' : 'open-browser.app';
     if (relative !== path.join(build.directory, appName, 'Contents/MacOS/open-browser'))
       throw new Error('invalid branded engine path');
     const { stderr } = await run('/usr/bin/codesign', ['-dv', '--verbose=2', outer]);
     const team = /^TeamIdentifier=([A-Z0-9]{10})$/m.exec(stderr)?.[1];
+    if (installed && team !== '82T9SX2M8C') throw new Error('Unexpected installed engine publisher');
     if (!team) throw new Error('Developer ID team required');
-    const requirement = 'identifier "local.open-browser' + (isDevelopmentBuild ? '-dev' : '') + '.chromium" and anchor apple generic and ' +
+    const requirement = 'identifier "local.open-browser' + (devEngine ? '-dev' : '') + '.chromium" and anchor apple generic and ' +
       'certificate 1[field.1.2.840.113635.100.6.2.6] exists and ' +
       'certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "' + team + '"';
     await run('/usr/bin/codesign', ['--verify', '-R=' + requirement, path.resolve(executable, '../../..')]);

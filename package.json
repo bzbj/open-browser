@@ -35,6 +35,8 @@
   },
   "scripts": {
     "start": "node desktop/start.mjs",
+    "stable:source": "node desktop/start-source.mjs stable",
+    "dev": "node desktop/start-source.mjs dev",
     "start:dev": "node desktop/start-profile.mjs dev",
     "start:stable": "node desktop/start-profile.mjs stable",
     "build": "node desktop/build.mjs",

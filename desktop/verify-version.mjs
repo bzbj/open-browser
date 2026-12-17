@@ -23,6 +23,14 @@ const worker = 'worker.js?v=' + hash.digest('hex').slice(0, 16);
 if (manifest.background.service_worker !== worker)
   throw new Error('Update browser-extension/manifest.json background.service_worker to ' + worker);
 const consoleManifest = JSON.parse(await readFile(path.join(root, 'browser-extension/console/manifest.json'), 'utf8'));
+// The Console is a fixed new-tab wrapper. Bumping it for unrelated app
+// releases can invalidate Chromium's per-extension keep-current choice.
+const consoleId = createHash('sha256').update(Buffer.from(consoleManifest.key, 'base64'))
+  .digest('hex').slice(0, 32).replace(/./g, n => String.fromCharCode(97 + parseInt(n, 16)));
+if (consoleId !== 'nmmkiajhmdgkdcipihfbfaoempjnfmbh' ||
+    consoleManifest.chrome_url_overrides?.newtab !== 'index.html' ||
+    consoleManifest.version !== '0.3.5')
+  throw new Error('Console identity or version changed. Review new-tab upgrade behavior separately.');
 const plist = await readFile(path.join(root, 'desktop/Info.plist'), 'utf8');
 const expected = packageInfo.version;
 // A same-version application repair still needs a new internal extension build.
@@ -34,7 +42,7 @@ const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 try {
   await server.connect(serverTransport);
   await client.connect(clientTransport);
-  const versions = {...(lock && {lock:lock.version, lockedPackage:lock.packages?.['']?.version}), extension:manifest.version_name, newTab:consoleManifest.version,
+  const versions = {...(lock && {lock:lock.version, lockedPackage:lock.packages?.['']?.version}), extension:manifest.version_name,
     macOS:plist.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/)?.[1],
     mcp:client.getServerVersion()?.version};
   for (const [source, version] of Object.entries(versions)) {

@@ -14,7 +14,12 @@ NS_INLINE NSString *OBInterfaceLanguage(void) {
 }
 
 NS_INLINE NSString *OBLocalizedString(NSString *key) {
+#ifdef OB_SOURCE
+    NSString *path = [NSFileManager.defaultManager.currentDirectoryPath stringByAppendingPathComponent:
+                      [NSString stringWithFormat:@"desktop/%@.lproj", OBInterfaceLanguage()]];
+#else
     NSString *path = [NSBundle.mainBundle pathForResource:OBInterfaceLanguage() ofType:@"lproj"];
+#endif
     NSBundle *bundle = path ? [NSBundle bundleWithPath:path] : NSBundle.mainBundle;
     return [bundle localizedStringForKey:key value:key table:nil];
 }
