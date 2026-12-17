@@ -106,6 +106,16 @@ test('layered observations separate background context, exact controls, clipping
     const {workspaceId}=await call('createWorkspace',{name:kind});
     const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/'+kind});
     const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    // Chromium can resize a new window after the initial document loads.
+    // Establish a stable baseline before taking any observation or screenshot.
+    let previous, stable = 0;
+    for (let attempt=0; attempt<20 && stable<3; attempt++) {
+      const size=await tab.page.evaluate(()=>[innerWidth,innerHeight].join('x'));
+      stable = size === previous ? stable+1 : 0;
+      previous = size;
+      if (stable<3) await delay(50);
+    }
+    assert.equal(stable,3,'initial viewport did not settle');
     const view=await call('observe',{...handle,brief:true});
     assert.equal(view.foreground?.name,'Excel');
     assert.equal(view.elements.length,1);
