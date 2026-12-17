@@ -286,17 +286,18 @@ export async function restoreApprovedTabs(engine, registry, humanGroupTargets) {
       if (previousActive) await activatePage(engine, previousActive, 1500).catch(() => {});
     }
   }
-  // A restored tab may still be on a sign-in redirect during the initial
-  // scan. Retry only missing human associations, within one shared budget.
-  const pendingHuman = rows.filter(row => row.humanOnly && !candidates.some(
+  // Target enumeration can precede session restoration. Re-scan missing
+  // entries within a shared budget, without activating or reopening tabs.
+  // Agent grants still require an exact browser-generated entry key.
+  const missing = rows.filter(row => !candidates.some(
     item => item.origin === row.origin && item.entry === row.entry));
   // A redirect can replace the history entry entirely. Only a unique
   // one-tab human group can recover an association, never an agent grant.
   const humanRows = rows.filter(row => row.humanOnly);
-  const groupTargets = pendingHuman.length && humanGroupTargets
+  const groupTargets = missing.some(row=>row.humanOnly) && humanGroupTargets
     ? await humanGroupTargets(humanRows.map(({name,agentName})=>({name,agentName}))).catch(()=>[])
     : [];
-  if (pendingHuman.length) {
+  if (missing.length) {
     const deadline = Date.now() + (groupTargets.some(Boolean) ? 9000 : 2500);
     for (const wait of [200, 400, 800, 1200, 1600, 2000, 2000]) {
       if (Date.now() + wait >= deadline) break;
@@ -304,16 +305,16 @@ export async function restoreApprovedTabs(engine, registry, humanGroupTargets) {
       await Promise.all(engine.sharedContext.pages().map(async page => {
         const info = await page.refreshInfo?.().catch(()=>null);
         const origin = URL.parse(info?.url ?? page.url())?.origin;
-        if (!pendingHuman.some(row => row.origin === origin)) return;
+        if (!missing.some(row => row.origin === origin)) return;
         const identity = await identify(page, {timeoutMs:Math.min(1000,Math.max(1,deadline-Date.now()))}).catch(()=>null);
         if (!identity) return;
         const index = candidates.findIndex(item => item.page === page);
         if (index < 0) candidates.push(identity);
         else candidates[index] = identity;
       }));
-      if (pendingHuman.every(row => candidates.some(item =>
+      if (missing.every(row => candidates.some(item =>
         item.origin === row.origin && (item.entry === row.entry ||
-          item.targetId === groupTargets[humanRows.indexOf(row)])))) break;
+          (row.humanOnly && item.targetId === groupTargets[humanRows.indexOf(row)]))))) break;
     }
   }
   const claimed = new Set();

@@ -125,6 +125,16 @@ test('restoreApprovedTabs bounds identify timeout, wakes deferred match, and res
   assert.equal(adopted.length,2);
   assert.deepEqual(activations,[]);
   assert.deepEqual(consumed,[]);
+
+  // Chromium may publish restored targets after the initial tab enumeration.
+  workspaces.clear();
+  let scans=0;
+  sharedContext.pages=()=>++scans===1 ? [] : [deferredOther,deferredMatch];
+  await restoreApprovedTabs(engine,registry);
+  assert.equal(adopted.length,3);
+  assert.equal(adopted[2].restoredPageId,'page-1');
+  assert.deepEqual(activations,[]);
+  assert.deepEqual(consumed,[]);
 });
 
 test('Chromium session restore recovers a deep-background approved tab within readiness budget', { timeout: 45_000 }, async t => {
