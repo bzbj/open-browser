@@ -150,6 +150,8 @@ export async function startApplication({ headless = false, mode = 'service', onS
       try {
         if (studio) await studio.close();
         if (engine) {
+          if (engine.tabRecovery?.managed && !nativeHost?.closed)
+            await Promise.allSettled([...engine.workspaces.values()].map(ws=>engine.tabRecovery.refresh(ws)));
           if (engine.tabRecovery) engine.tabRecovery.closed = true;
           await engine.shutdown();
         }
@@ -168,7 +170,10 @@ export async function startApplication({ headless = false, mode = 'service', onS
   try {
     registry = new AccessRegistry(path.join(stateDir, 'open-browser-access.sqlite'));
     const { chromiumHost } = mode === 'chromium' ? await import('./chromium-host.mjs') : { chromiumHost: null };
-    const restoreSession = mode === 'chromium' && !!registry.db.prepare('SELECT 1 FROM resumable_tabs WHERE expires>? LIMIT 1').get(Date.now());
+    const resumeManaged = mode === 'chromium' && (process.env.OPEN_BROWSER_RESTORE_WORKSPACES === '1' ||
+      (Boolean(onBar) && process.env.OPEN_BROWSER_RESTORE_WORKSPACES !== '0'));
+    const restoreSession = mode === 'chromium' && (resumeManaged ||
+      !!registry.db.prepare('SELECT 1 FROM resumable_tabs WHERE expires>? LIMIT 1').get(Date.now()));
     if (mode === 'chromium') await preparePersistentProfile(persistentProfile);
     nativeHost = await launchNativeBrowser({
       executablePath: mode === 'chromium' ? await persistentEngineExecutable() : undefined,
@@ -191,9 +196,9 @@ export async function startApplication({ headless = false, mode = 'service', onS
       console.error('[startup]',process.arch,'shell',Math.round(process.uptime()*1000),'ms since service launch');
     nativeAdapter = await createNativeCdpAdapter(browser, {portFile: nativeHost.portFile});
     const effectiveObserver = readOnlyObserver || ((tab, origins, options) => nativeAdapter.observe(tab, origins, options));
-    engine = new BrowserService(browser, { concurrency: 4, sharedContext, nativeAdapter, tabRecovery:sharedContext && new TabRecovery(registry), readOnlyObserver: effectiveObserver, journalPath: path.join(stateDir, 'open-browser-receipts.sqlite'), releaseTab: shell?.releaseTab, setInputGuard: shell?.setInputGuard, withAgentInput: shell?.withAgentInput, inputGuardMode: shell?.inputGuardMode, groupTab: shell?.groupTab, onActivity: shell?.onActivity,
+    engine = new BrowserService(browser, { concurrency: 4, sharedContext, nativeAdapter, tabRecovery:sharedContext && new TabRecovery(registry, resumeManaged), readOnlyObserver: effectiveObserver, journalPath: path.join(stateDir, 'open-browser-receipts.sqlite'), releaseTab: shell?.releaseTab, setInputGuard: shell?.setInputGuard, withAgentInput: shell?.withAgentInput, inputGuardMode: shell?.inputGuardMode, groupTab: shell?.groupTab, onActivity: shell?.onActivity,
       onActionTarget: shell?.onActionTarget });
-    if (sharedContext) await restoreApprovedTabs(engine, registry);
+    if (sharedContext) await restoreApprovedTabs(engine, registry, shell?.humanGroupTargets);
     const call = async (method, params = {}) => {
       if (method === 'createWorkspace') return registry.call(engine, 'local', 'workspace', {method,params});
       if (method === 'getWorkspace' && params.workspaceId === undefined) return desktopWorkspaces(engine.workspaces);

@@ -30,7 +30,10 @@ async function groupPage(state) {
   const target = (await chrome.debugger.getTargets()).find(t => t.type === 'page' && t.id === targetId);
   if (!Number.isInteger(target?.tabId)) throw new Error('target_not_found');
   const tab = await chrome.tabs.get(target.tabId);
-  if (state.preserveGroup) {
+  // A single-tab grant preserves an existing user group, not the absence of
+  // one. Never unpin a tab or claim a manually created group for the task.
+  if (state.preserveGroup && (tab.pinned || tab.groupId >= 0 ||
+      (await chrome.windows.get(tab.windowId)).type !== 'normal')) {
     await registerAction(tab.id, state);
     await chrome.storage.session.set({ ['page:' + workspaceId + ':' + state.pageId]: { tabId: tab.id } });
     return { tabId:tab.id };

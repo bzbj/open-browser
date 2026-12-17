@@ -1031,7 +1031,7 @@ export class BrowserService {
     return this.nativeAdapter;
   }
 
-  async open(ws, url, job, popup, human = false) {
+  async open(ws, url, job, popup, human = false, restored) {
     await this.ensureNativeAdapter();
     if (!this.nativeAdapter) fail('native_cdp_required');
     // Discover the native control plane when the first page is opened. A
@@ -1061,7 +1061,10 @@ export class BrowserService {
         });
         targetId = target.targetId;
       };
-      if (ws.context.resolveCreatedPage) {
+      if (restored) {
+        page = restored.page;
+        targetId = restored.targetId;
+      } else if (ws.context.resolveCreatedPage) {
         await create();
         page = await ws.context.resolveCreatedPage(targetId, marker);
       } else {
@@ -1108,10 +1111,10 @@ export class BrowserService {
           onBlocked:(origin, scope, resourceType, reason) => { rememberBlock(ws, origin, scope, resourceType, reason); this.notify(ws); }});
       }
       if (ws.mode === 'closed') fail('workspace_closed');
-      const tab = this.register(ws, page);
+      const tab = this.register(ws, page, restored?.pageId);
       tab.opening = opening.promise;
       tab.targetId = targetId;
-      tab.createdByAgent = !human;
+      tab.createdByAgent = !!restored || !human;
       if (human && ws.mode === 'agent')
         tab.controlState = {mode:'human', generation:randomUUID(), control:new AbortController()};
       await this.attachConsole(ws, tab);
@@ -1169,6 +1172,10 @@ export class BrowserService {
       // Register the tab with the extension before attaching the fallback
       // capture layer so its debugger state is established first.
       if (pageControl(ws, tab).mode === 'agent') await this.setInputGuard?.(ws, tab, true);
+      if (restored) {
+        await refreshTitle(ws,tab);
+        return {workspaceId:ws.id,pageId:tab.id};
+      }
       if (popup) {
         // Recheck immediately before navigation. A handoff may arrive while
         // the target is being prepared.
@@ -1213,7 +1220,13 @@ export class BrowserService {
       await refreshTitle(ws, tab);
       return { workspaceId: ws.id, pageId: tab.id };
     } catch (error) {
-      await protocol.send('Target.closeTarget', { targetId }).catch(() => {});
+      if (restored) {
+        const tab = ws.pages.get(restored.pageId);
+        if (tab) {
+          await this.setInputGuard?.(ws,tab,false).catch(()=>{});
+          tab.unregister();
+        }
+      } else await protocol.send('Target.closeTarget', { targetId }).catch(() => {});
       if (error.code === 'navigation_timeout') fail('navigation_failed');
       if (error.code) throw error;
       fail('navigation_failed');

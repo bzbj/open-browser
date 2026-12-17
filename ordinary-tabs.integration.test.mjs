@@ -83,7 +83,41 @@ test('ordinary desktop tabs move once, preserve their document and support named
   const named=(await a.workspace({method:'getWorkspace'})).filter(w=>w.name==='Monthly reports');
   assert.equal(named.length,1);
   assert.equal(named[0].pages.length,1);
+  const groupForPage = () => worker.evaluate(async key => {
+    const {tabId} = (await chrome.storage.session.get(key))[key];
+    const {groupId} = await chrome.tabs.get(tabId);
+    return {tabId, groupId, title:(await chrome.tabGroups.get(groupId)).title};
+  }, 'page:'+named[0].workspaceId+':'+named[0].pages[0].pageId);
+  const assigned = await groupForPage();
+  assert.ok(assigned.groupId >= 0);
+  assert.match(assigned.title,/Monthly reports$/);
   assert.equal((await a.observe({workspaceId:named[0].workspaceId,pageId:named[0].pages[0].pageId})).text,'123');
   assert.equal((await list(b)).length,0);
   await assert.rejects(admin('grant',{principalId,workspaceId:named[0].workspaceId,permission:'control'}),{code:'single_tab_scope'});
+  const finish = async ({workspaceId,pageId},operationId) => a.workspace({method:'finishWorkspace',
+    params:{workspaceId,keepPageIds:[pageId],operationId}});
+  const groupId = () => worker.evaluate(async id=>(await chrome.tabs.get(id)).groupId,assigned.tabId);
+  await finish(named[0].pages[0],'release-auto');
+  assert.equal(await groupId(),-1);
+  const manual = await worker.evaluate(async id=>{
+    const {windowId}=await chrome.tabs.get(id);
+    const groupId=await chrome.tabs.group({tabIds:id, createProperties:{windowId}});
+    await chrome.tabGroups.update(groupId,{title:'Personal'});
+    return groupId;
+  },assigned.tabId);
+  const adopted=await a.workspace({method:'moveTabToWorkspace',params:{
+    workspaceId:await work(a),tabId:(await list(a))[0].tabId}});
+  assert.equal(await groupId(),manual);
+  await finish(adopted,'release-manual');
+  assert.equal(await groupId(),manual);
+  assert.equal(await worker.evaluate(async id=>(await chrome.tabGroups.get(id)).title,manual),'Personal');
+  await worker.evaluate(async id=>{
+    await chrome.tabs.ungroup(id);
+    await chrome.tabs.update(id,{pinned:true});
+  },assigned.tabId);
+  const pinned=await a.workspace({method:'moveTabToWorkspace',params:{
+    workspaceId:await work(a),tabId:(await list(a))[0].tabId}});
+  assert.equal(await groupId(),-1);
+  assert.equal(await worker.evaluate(async id=>(await chrome.tabs.get(id)).pinned,assigned.tabId),true);
+  await finish(pinned,'release-pinned');
 });

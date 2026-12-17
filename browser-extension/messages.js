@@ -158,6 +158,7 @@ globalThis.openBrowserChinese = Object.freeze({
   "Open Browser Console": "open-browser 控制台",
   "Connecting…": "正在连接…",
   "Agent Console": "Agent 控制台",
+  "After an unexpected exit, reopen this profile to recover available windows, groups and tasks. Check sign-ins, unsaved forms and downloads before retrying.": "意外退出后，用原浏览器资料重新启动，系统会尝试恢复窗口、分组和任务。重试前请核对登录状态、未提交的表单和下载记录。",
   "View current tasks and agent activity.": "查看 Agent 当前任务和运行记录。",
   "Refresh": "刷新",
   "Using an agent": "Agent 如何使用",

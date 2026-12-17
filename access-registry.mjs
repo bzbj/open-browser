@@ -27,6 +27,12 @@ export class AccessRegistry {
         id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
         agentName TEXT NOT NULL DEFAULT '', createdAt INTEGER NOT NULL DEFAULT 0,
         updatedAt INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS managed_resume(
+        task TEXT REFERENCES tasks(id) ON DELETE CASCADE, page TEXT PRIMARY KEY,
+        origin TEXT NOT NULL, entry TEXT NOT NULL, mode TEXT NOT NULL, policy TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS human_resume(
+        task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        page TEXT NOT NULL, origin TEXT NOT NULL, entry TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS resumable_tabs(
         task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
         page TEXT NOT NULL, origin TEXT NOT NULL, entry TEXT NOT NULL, expires INTEGER NOT NULL);
@@ -75,6 +81,7 @@ export class AccessRegistry {
       const now = Date.now();
       this.db.prepare('INSERT INTO tasks(id,owner,name,agentName,createdAt,updatedAt) VALUES(?,?,?,?,?,?)')
         .run(info.workspaceId, client, workspace.name, workspace.agentName, now, now);
+      await engine.tabRecovery?.refresh(workspace);
       return info;
     }
     if (listing) {
