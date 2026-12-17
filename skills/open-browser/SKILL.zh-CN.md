@@ -7,6 +7,8 @@ description: 通过本机 MCP 或 CLI 操作 Chromium，打开网页、接收授
 
 复用 MCP 或运行 `scripts/open-browser session` 逐行发送 JSON。直接调用 `open`、`observe`、`act`。分组工具传 `{method,params}`，只查参数传 `{method,describe:true}`。
 
+意外退出后，用原资料目录重新启动。先查 workspace 的 getWorkspace，按恢复的工作区和标签调用 reattachPage、observe，保留人工控制。要在 Agent 创建的原标签跳转，给 open 传 url 和最新的 workspaceId、pageId、documentId、controlGeneration。仅在确有需要时新增标签。重试前核对操作记录和下载结果，切勿因重启自动重发提交。
+
 1. **继续已有页面**。用 workspace 的 getWorkspace、reattachPage。普通页用 listOrdinaryTabs 唯一定位，再 createWorkspace、moveTabToWorkspace。新开网址用 open 加 name 或 workspaceId。
 2. **观察**。已知目标用 locator 或 name，探索用 brief:true。核对前景层，按 area 展开或用 cursor 翻页。只用返回的句柄和引用。
 3. **操作**。向 act 传 workspaceId、pageId、documentId、controlGeneration、唯一 operationId、actions、waitMs:3000 和 observeAfter:"delta"。查详细用法时只传 `{"describe":"wait"}`，主题也可选 "spatial"、"workflow" 或 "all"。
@@ -16,4 +18,4 @@ description: 通过本机 MCP 或 CLI 操作 Chromium，打开网页、接收授
 
 [示例、标签、按键和文件](references/operations.md) · [恢复](references/recovery.md)
 
-<!-- source-sha256: 458df732b5dbd85b81d28a1591b4b663d32122bfb5c2c85ff01a4e87336586c6 -->
+<!-- source-sha256: eebda692f86bb30828b72e0c4b31e69974706762707bf38aa78e218d7fe2f5d2 -->

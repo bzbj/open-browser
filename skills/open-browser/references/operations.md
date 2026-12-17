@@ -92,8 +92,18 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 - 使用 `capabilities` 确认服务提供的方法和限额，`--schema` 输出当前 CLI 的全部方法和参数。遇到不支持的方法时以服务端返回的能力为准。
 - `getOperation` 在失败时自动返回脱敏的 `diagnostic`，其他状态可加 `diagnostic:true`，包含已完成步数、是否记录过派发、故障类别和建议处置。桌面工作区面板也可预览并保存同一份脱敏 JSON。结果为 `check_site_result` 时先用页面的业务结果核实是否生效。
 
+如果导出时临时弹窗一闪即逝，请在原工作区查询 `listDownloads`。确认状态为 `kept` 后用 `readOutput` 核对文件大小和内容。只有在核实了发起窗口和下载地址后，浏览器才会把临时弹窗的直接下载归到原任务。不要仅凭磁盘上出现同名文件就认定导出成功。
+
 下载事件为 `origin_denied` 时，在 `getWorkspace.blockedOrigins` 核对实际文件来源。确认后用 `grantOrigin` 授予该来源的 `download` 权限，仅允许接收附件。再次下载前先检查已有文件。单标签授权不支持扩展来源。
 
 当 `observe` 返回 `blockedRequests` 或 `getWorkspace` 返回 `blockedOrigins` 时，先核对来源和资源类型。用户或 Agent 取得当前工作区控制权后，可用 `grantOrigin` 传入最新 `controlGeneration`、完整 `origin` 和 `scope`。`resource` 只放行图片、字体、样式和媒体，`navigation` 才允许文档和脚本等完整站点能力。授权后重新 `observe` 或重新执行原操作。
 
-<!-- source-sha256: 36b0c64be785bd82bcf37c60e2fdf4d54fdb378835f0e9c2667b5ab0255b64ac -->
+<!-- source-sha256: a6be058546da490dee5211e5a1b003aefa445e6fb59837ad5846a14405e3b06a -->
+
+### 自定义日期范围
+
+页面上没有原生单选框时，检查 `role: radio` 和 `checked`。日历控件可用 `role: gridcell` 与完整日期（如 `2026-12-08`）定位，避免只按日号误选相邻月份。只使用本次观察返回的唯一引用。向后移动日期范围时，若开始日期受旧结束日期限制，先选结束日期。核对两个日期和新表格再取数。
+
+后台标签页的动画可能暂停在透明状态。点击后找不到日期时，先切换到原工作区的该标签使其可见，等动画完成并重新观察。勿反复点击同一开关或根据屏幕坐标猜测日期。
+
+观察结果的 `overview.visibility` 为 `hidden` 且控件因后台动画不能使用时，用 `workspace` 的 `reattachPage` 传原 `workspaceId`、`pageId` 和 `activate: {documentId, controlGeneration}`，后两个值取自最新观察。确认返回 `visible`，等待动画结束并重新观察。默认不切换标签，不接管人工控制的页面。
