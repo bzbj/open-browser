@@ -100,6 +100,7 @@ test('SIGKILL restores both assigned same-URL tabs and excludes the one taken ov
   const before = await start(true);
   await killService();
   const after = await start(false);
+  assert.equal(after.reused,true,'the persistent browser must survive a service-only crash');
   assert.equal(after.tasks.length,2,JSON.stringify({localTabs:after.localTabs,reused:after.reused}));
   assert.notEqual(before.key,before.neighborKey);
   assert.equal(after.neighbor.pageId,before.neighborHandle.pageId);
@@ -114,6 +115,7 @@ test('SIGKILL restores both assigned same-URL tabs and excludes the one taken ov
   assert.ok(after.observation.text.includes(before.key),'same-URL tabs have distinct browser navigation entries');
   await killService();
   const human = await start(false);
+  assert.equal(human.reused,true,'a second service restart must keep the same browser');
   assert.deepEqual(human.tasks.map(task => task.workspaceId),[before.neighborHandle.workspaceId]);
   assert.equal(human.neighbor.pageId,before.neighborHandle.pageId);
   assert.ok(human.neighbor.text.includes(before.neighborKey));

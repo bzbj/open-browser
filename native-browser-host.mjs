@@ -111,7 +111,15 @@ async function startBrowser({ executablePath, userDataDir, headless = true, args
         ...await macKeychainArgs(userDataDir),
         ...(headless ? ['--headless=new'] : []),
         ...chromiumPrivacyArgs(), ...args,
-      ], { stdio: ['ignore', 'ignore', 'pipe'], detached: false });
+      ], {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        // On Windows a non-detached child belongs to the service's
+        // kill-on-close job. Preserve a persistent browser across a service
+        // crash so the new service can reconnect before a session flush.
+        // Normal shutdown still waits for Browser.close and cleans up.
+        detached: process.platform === 'win32' && !ownedProfile,
+        windowsHide: headless,
+      });
       childClosed = new Promise(resolve => child.once('close', resolve));
       child.once('error', error => startup.abort(error));
       child.once('exit', () => startup.abort(Object.assign(new Error('Chromium exited during launch'), {code:'browser_start_failed'})));
