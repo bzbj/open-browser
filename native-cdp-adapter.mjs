@@ -697,7 +697,19 @@ export async function createNativeCdpAdapter(browser, {timeoutMs = 10_000, portF
           return probe.keyState;
         return keyboardTarget(tab, page, ref).check();
       }
-      try { return await page.callNode(ref, nativeTargetState(kind), kind, {userGesture:false}); }
+      try {
+        const check = () => page.callNode(ref, nativeTargetState(kind), kind, {userGesture:false});
+        const state = await check();
+        if (kind !== 'click' || state?.code !== 'target_obscured' || state.obstruction?.inDialog)
+          return state;
+        // A floating toolbar can cover a fully in-viewport target. Reposition
+        // by ordinary scrolling, then repeat the hit test before any input.
+        await page.callNode(ref, `function() {
+          if (this.isConnected && typeof this.scrollIntoView === 'function')
+            this.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+        }`, undefined, {userGesture:false});
+        return await check();
+      }
       catch (error) {
         // OOPIF accessibility nodes can reject a probe while their backend
         // node remains actionable. Let the native dispatch perform the final

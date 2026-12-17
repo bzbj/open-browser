@@ -331,6 +331,34 @@ test('native target state reports stale and obscured references before dispatch'
     assert.equal(key.code, null);
     const {x, y} = await adapter.targetBounds(tab, ref);
     assert.deepEqual(key.center, {x, y});
+    // A sticky header can obscure a link even when it is inside the viewport.
+    await page.evaluate(() => {
+      document.body.innerHTML = '<div style="height:150vh"></div><a href="#report">Report</a>' +
+        '<div style="height:150vh"></div><header style="position:fixed;inset:0 0 auto;height:80px;background:white"></header>';
+      window.scrollTo(0,document.querySelector('a').getBoundingClientRect().top-20);
+    });
+    const links = await adapter.observeControls(tab,[origin],{limit:20});
+    const link = links.elements.find(e => e.name === 'Report' && e.role === 'link');
+    assert.ok(link);
+    assert.equal(await page.evaluate(()=>document.elementFromPoint(12,25).tagName),'HEADER');
+    const state = await adapter.targetState(tab,tab.nativeRefs.get(link.ref),'click');
+    assert.equal(state.code,null);
+    assert.equal(await page.evaluate(()=>document.querySelector('a').getBoundingClientRect().top>80),true);
+    assert.equal(await page.evaluate(()=>location.hash),'');
+    // A semantic control outside the standard button/link set gets the same
+    // non-dispatching reposition and hit test.
+    await page.evaluate(()=>{
+      const item=document.querySelector('a');
+      item.outerHTML='<div role="switch" aria-checked="false" tabindex="0">Alerts</div>';
+      window.scrollBy(0,document.querySelector('[role=switch]').getBoundingClientRect().top-20);
+    });
+    const controls=await adapter.observeControls(tab,[origin],{limit:20});
+    const toggle=controls.elements.find(e=>e.role==='switch' && e.name==='Alerts');
+    assert.ok(toggle);
+    assert.equal((await adapter.targetState(tab,tab.nativeRefs.get(toggle.ref),'click')).code,null);
+    assert.equal(await page.evaluate(()=>document.querySelector('[role=switch]').getAttribute('aria-checked')),'false');
+
+
   } finally {
     await adapter?.close().catch(() => {});
     await session?.detach().catch(() => {});

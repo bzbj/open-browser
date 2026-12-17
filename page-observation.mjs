@@ -69,7 +69,19 @@ export function inspectDocument(options = {}) {
   }
   const painted=dialogs.filter(el=>{
     if (!el.checkVisibility({visibilityProperty:true,opacityProperty:true}) || !el.getClientRects().length) return false;
-    if (el.matches('dialog:modal,[aria-modal="true"]')) return true;
+    if (el.matches('dialog:modal')) return true;
+    // Empty ARIA portal mounts can retain a zero-area client rect after close.
+    // A zero-height wrapper can still paint an overflowing dialog, though.
+    const rect=el.getBoundingClientRect();
+    if (!rect.width || !rect.height) {
+      const style=getComputedStyle(el);
+      const clipped=(!rect.width && /^(hidden|clip)$/.test(style.overflowX)) ||
+        (!rect.height && /^(hidden|clip)$/.test(style.overflowY));
+      if ((!el.hasChildNodes() && !el.shadowRoot) ||
+          (clipped && !el.shadowRoot && !Array.from(el.querySelectorAll('*')).some(child=>
+            /^(fixed|absolute)$/.test(getComputedStyle(child).position)))) return false;
+    }
+    if (el.matches('[aria-modal="true"]')) return true;
     // A floating chat panel may leave the rest of the page usable. Infer a
     // modal only with evidence of a viewport-covering, pointer-blocking host.
     if (el.matches('[aria-modal="false"]') || !visible(el)) return false;
@@ -172,12 +184,39 @@ export function inspectDocument(options = {}) {
       const value = Number(raw);
       if (Number.isFinite(value)) state[key] = value;
     }
+    if (state.checked === undefined && el.matches(radioLike)) {
+      const value = el.getAttribute('data-state');
+      if (value === 'checked' || value === 'unchecked') state.checked = value === 'checked';
+      else if (/(?:^|[-_ ])checked(?:$| )/i.test(el.className)) state.checked = true;
+    }
     const orientation = el.getAttribute('aria-orientation');
     if (orientation === 'horizontal' || orientation === 'vertical') state.orientation = orientation;
     return state;
   }
   const locator=options.locator;
-  const selector='[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="option"],[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],[role="slider"],[role="spinbutton"],[role="treeitem"],[role="gridcell"],[role="searchbox"],[role="combobox"],[role="listbox"],a[href],button,input,textarea,select,label,[role="button"],[role="link"],[contenteditable="true"]' +
+  // Native and ARIA controls follow the normal path. For unlabelled
+  // widgets require both a control signal and a compatible container.
+  const radioLike = ':is(span,div):is([value],[data-value],[aria-checked]):not([role],[contenteditable])';
+  const dateLike = 'td:is([title],[data-date]):not([role],[contenteditable])';
+  const monthHints = new WeakMap();
+  function calendarDate(el) {
+    const date = el.getAttribute('data-date') ?? el.title;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+    const time = Date.parse(date);
+    if (!Number.isFinite(time) || new Date(time).toISOString().slice(0,10) !== date) return;
+    const table = el.closest('table');
+    if (!table || !(table.closest('[class*="calendar" i],[class*="picker" i]') ||
+        (el.hasAttribute('data-date') && table.matches('[role="grid"]')))) return;
+    const day = visibleText(el,8).trim();
+    if (!/^\d{1,2}$/.test(day) || Number(day) !== Number(date.slice(-2))) return;
+    if (el.matches('[data-outside]:not([data-outside="false"]),[data-outside-month="true"]')) return;
+    // Some calendars mark only the current month's cells. Cache per table.
+    const current = 'td[class*="cell-in-view"],td[data-in-month="true"]';
+    if (!monthHints.has(table)) monthHints.set(table,!!table.querySelector(current));
+    if (monthHints.get(table) && !el.matches(current)) return;
+    return date;
+  }
+  const selector=radioLike+','+dateLike+',[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="option"],[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],[role="slider"],[role="spinbutton"],[role="treeitem"],[role="gridcell"],[role="searchbox"],[role="combobox"],[role="listbox"],a[href],button,input,textarea,select,label,[role="button"],[role="link"],[contenteditable="true"]' +
     (locator ? ',h1,h2,h3,h4,h5,h6,[role="heading"]' : '');
   const offset=options.elementOffset===undefined?0:options.elementOffset;
   const limit=options.limit??180;
@@ -320,6 +359,26 @@ export function inspectDocument(options = {}) {
     if (el.localName === 'canvas' && !locator && !options.name && visible(el) && intersects(el)) hasCanvas = true;
     if(!el.matches(selector) || el.matches('input[type="hidden"]')) continue;
     if(!locator && (!visible(el) || disabled(el) || !intersects(el))) continue;
+    // Some component libraries paint controls without ARIA or native inputs.
+    // Only infer leaf controls in a recognizable group or date picker.
+    if (el.matches(radioLike) || el.matches(dateLike)) {
+      if (disabled(el) || composedMatch(el,excluded) || el.isContentEditable ||
+          el.matches('[disabled],[data-disabled]:not([data-disabled="false"])') ||
+          el.querySelector('input,button,a[href],select,textarea,[role],[contenteditable]') ||
+          /(?:^|[-_ ])disabled(?:$| )/i.test(el.className) || getComputedStyle(el).cursor !== 'pointer') continue;
+      if (el.matches(radioLike)) {
+        const group = el.parentElement;
+        if (!group || !(group.matches('[role="radiogroup"]') ||
+            (/(?:^|[-_ ])radio[-_]?group(?:$|[-_ ])/i.test(group.className) &&
+             /(?:^|[-_ ])radio(?:$|[-_ ])/i.test(el.className)))) continue;
+        const name = visibleText(el,160).trim();
+        if (name) add(el,'radio',name);
+      } else {
+        const date = calendarDate(el);
+        if (date) add(el,'gridcell',date);
+      }
+      continue;
+    }
     if (el instanceof HTMLLabelElement && !el.matches('[role="button"],[role="link"],[contenteditable="true"]')) {
       // Chromium dispatches the native activation through the visible label.
       // Keep the ref on the control when the control already has a target.
@@ -355,7 +414,8 @@ export function inspectDocument(options = {}) {
       (el.firstChild?.nodeType===Node.TEXT_NODE && !el.firstChild.nextSibling && !el.shadowRoot
         ? (!composedMatch(el,protectedText) && el.firstChild.data.trim().slice(0,160))
         : visibleText(el,160)) || (el.matches('input[type="submit"],input[type="button"]') && el.value) ||
-      el.getAttribute('placeholder') || el.getAttribute('name') || role;
+      el.getAttribute('placeholder') || el.getAttribute('name') ||
+      (role==='button' && !composedMatch(el,excluded) && el.getAttribute('title')) || role;
     add(el,role,name.trim().slice(0,160));
   }
   flushPrefix();
@@ -379,7 +439,7 @@ export function inspectDocument(options = {}) {
   const match=locator ? {status:matchCount===1?'unique':matchCount?'ambiguous':'missing',count:matchCount,candidates} : undefined;
   const summary={text,details,next,...(hasCanvas && {hasCanvas}),origin:self.origin,textWindowInfo,foreground,...(match && {match})};
   if(compare && more) summary.comparison={padded:window.text,more:window.more};
-  summary.overview={title:document.title.slice(0,160+padding),viewport:{width:innerWidth,height:innerHeight},
+  summary.overview={visibility:document.visibilityState,title:document.title.slice(0,160+padding),viewport:{width:innerWidth,height:innerHeight},
     layer:foreground?'dialog':'page',expand:foreground?['background','geometry']:['geometry']};
   if (options.brief) {
     const root=front || document;

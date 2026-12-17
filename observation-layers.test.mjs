@@ -34,6 +34,74 @@ test('layered observations separate background context, exact controls, clipping
   const browser=await launchBrowser({headless:true}),svc=new BrowserService(browser);
   t.after(async()=>{await svc.shutdown();await browser.close();server.closeAllConnections();server.close();});
   const call=(method,params)=>svc.call(method,params,'test');
+  await t.test('custom radio groups and calendar dates exclude disabled and adjacent cells',async()=>{
+    const {workspaceId}=await call('createWorkspace',{name:'calendar'});
+    const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/calendar'});
+    const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    await tab.page.evaluate(()=>{
+      document.body.innerHTML=`<div class="ui-radio-group" style="cursor:pointer">
+        <span class="ui-radio-button ui-radio-button-checked" value="range">Custom</span></div>
+        <table class="ui-picker" style="cursor:pointer"><tr>
+        <td title="2026-12-08" class="ui-cell-in-view"><div>8</div></td>
+        <td title="2026-12-08">8</td>
+        <td title="2026-12-09" class="ui-cell-in-view ui-cell-disabled">9</td>
+        </tr></table>`;
+    });
+    const view=await call('observe',handle);
+    assert.deepEqual(view.elements.map(e=>[e.role,e.name]),[['radio','Custom'],['gridcell','2026-12-08']]);
+    assert.equal(view.elements[0].checked,true);
+    await call('closeWorkspace',{workspaceId});
+  });
+  await t.test('semantic groups and date grids work without library classes and ignore lookalikes',async()=>{
+    const {workspaceId}=await call('createWorkspace',{name:'appointment'});
+    const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/appointment'});
+    const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    await tab.page.evaluate(()=>{
+      document.body.innerHTML=`<main style="cursor:pointer">
+        <div role="radiogroup">
+          <div data-value="a" data-state="checked">Morning</div>
+          <span aria-checked="false">Evening</span>
+          <span data-value="b" data-disabled>Unavailable</span>
+          <span role="radio" aria-checked="true">Native role</span>
+        </div>
+        <div data-value="quantity">Inventory</div>
+        <table role="grid"><tr>
+          <td data-date="2028-02-29">29</td>
+          <td data-date="2027-02-29">29</td>
+          <td data-date="2028-03-01" data-outside>1</td>
+          <td data-date="2028-02-22">23</td>
+          <td data-date="2028-02-21"><button>21</button></td>
+        </tr></table>
+        <table><tr><td title="2028-02-28">28</td></tr></table>
+      </main>`;
+    });
+    const view=await call('observe',handle);
+    assert.deepEqual(view.elements.map(e=>[e.role,e.name,e.checked]),[
+      ['radio','Morning',true],['radio','Evening',false],['radio','Native role',true],
+      ['gridcell','2028-02-29',undefined],['button','21',undefined]]);
+    await call('closeWorkspace',{workspaceId});
+  });
+  await t.test('collapsed export placeholders do not swallow controls, live modals still isolate them',async()=>{
+    const {workspaceId}=await call('createWorkspace',{name:'collapsed'});
+    const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/collapsed'});
+    const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    await tab.page.evaluate(()=>{
+      document.body.innerHTML=`<button title="Download CSV"></button>
+        <div role="dialog" aria-modal="true" style="height:0;overflow:hidden">
+          <button>Stale</button></div><div role="dialog" aria-modal="true"></div>`;
+    });
+    const view=await call('observe',{...handle,brief:true});
+    assert.ok(!view.foreground);
+    assert.ok(view.elements.some(e=>e.name==='Download CSV'));
+    await tab.page.evaluate(()=>{
+      const panel=document.querySelector('[role=dialog]');
+      panel.style.overflow='visible';
+    });
+    const active=await call('observe',{...handle,brief:true});
+    assert.equal(active.foreground.role,'dialog');
+    assert.deepEqual(active.elements.map(e=>e.name),['Stale']);
+    await call('closeWorkspace',{workspaceId});
+  });
   for(const kind of ['visible','custom','scroll','fixed','clip']) await t.test(kind,async()=>{
     const {workspaceId}=await call('createWorkspace',{name:kind});
     const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/'+kind});
