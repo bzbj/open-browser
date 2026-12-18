@@ -226,3 +226,47 @@ test('native new tabs keep the omnibox empty and navigation never appends the co
     await rm(stateDir, { recursive: true, force: true });
   }
 });
+
+test('tab selection includes worker startup in its timeout and abandons late workers',async()=>{
+  let online=true, selections=0, startupTimeout;
+  const worker={url:()=>workerUrl,evaluate:async()=>{if(!online) selections++;}};
+  const shell=await chromiumHost({
+    serviceWorkers:()=>online?[worker]:[],
+    waitForEvent:async(_,options)=>{
+      startupTimeout=options.timeout;
+      await new Promise(resolve=>setTimeout(resolve,60));
+      return worker;
+    },
+  });
+  online=false;
+  try {
+    await assert.rejects(shell.selectTab({nativePage:{targetId:'test'}},20),{code:'extension_worker_timeout'});
+    await new Promise(resolve=>setTimeout(resolve,80));
+    assert.ok(startupTimeout>0 && startupTimeout<=20);
+    assert.equal(selections,0);
+  } finally {shell.stop();}
+});
+
+test('a late target lookup cannot activate a tab after the caller times out',async()=>{
+  const targets=Promise.withResolvers();
+  const activated=[];
+  const {runInNewContext}=await import('node:vm');
+  const chrome={
+    debugger:{getTargets:()=>targets.promise},
+    tabs:{update:id=>activated.push(id)},
+  };
+  let lookup;
+  const worker={url:()=>workerUrl,evaluate:(fn,arg)=>{
+    if (!arg?.targetId) return Promise.resolve(true);
+    // Simulate discovery finishing at the deadline in the worker's clock.
+    lookup=runInNewContext('('+fn.toString()+')(arg)',{chrome,arg,Date:{now:()=>arg.deadline}});
+    return lookup;
+  }};
+  const shell=await chromiumHost({serviceWorkers:()=>[worker]});
+  try {
+    await assert.rejects(shell.selectTab({nativePage:{targetId:'test'}},100),{code:'extension_worker_timeout'});
+    targets.resolve([{type:'page',id:'test',tabId:42}]);
+    assert.equal(await lookup,false);
+    assert.deepEqual(activated,[]);
+  } finally {shell.stop();}
+});
