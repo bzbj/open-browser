@@ -89,12 +89,16 @@ test('paired Skill clients deliver the human-edited result once and read redacte
   await assert.rejects(cli('observe',page,'bravo'),{code:'workspace_not_found'});
   const live = app.sharedContext.pages().find(p => p.url() === url + '/');
   await live.getByRole('textbox').fill('human-correction-marker');
-  const popup = await app.sharedContext.newPage();
-  await popup.goto('chrome-extension://' + extensionId + '/popup.html');
-  await popup.getByRole('button',{name:msg("Return to agent")}).click();
-  // The popup click starts an asynchronous handoff. Wait for the service
-  // to confirm control before using the new generation, without replaying it.
-  const fresh = await cli('reattachPage',{...page,waitMs:5000},'alpha');
+  // Register the waiting client before opening the desktop handoff UI.
+  // The desktop's follow-up observation must not displace the client's refs.
+  const [fresh] = await Promise.all([
+    cli('reattachPage',{...page,waitMs:5000},'alpha'),
+    (async()=>{
+      const popup = await app.sharedContext.newPage();
+      await popup.goto('chrome-extension://' + extensionId + '/popup.html');
+      await popup.getByRole('button',{name:msg("Return to agent")}).click();
+    })()
+  ]);
   assert.notEqual(fresh.controlGeneration,snap.controlGeneration);
   const submit = await act(fresh,'submit-once',[{kind:'click',ref:ref(fresh,'button')}],'alpha');
   await cli('act',submit,'alpha');
