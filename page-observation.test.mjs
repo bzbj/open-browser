@@ -95,6 +95,10 @@ test('workspace observation and scoped network permissions in Chromium', async t
     const context = service.workspaces.get(ws.workspaceId).context;
     await context.addCookies([{url:assets,name:'existing_session',value:'private'}]);
     const h = await call('open', {workspaceId: ws.workspaceId, url: root + '/fresh'});
+    // A request reaching the server does not mean Chromium has processed its response.
+    const fresh = service.workspaces.get(ws.workspaceId).pages.get(h.pageId).page;
+    await fresh.waitForFunction(url => Array.from(document.styleSheets).some(sheet => sheet.href === url), assets + '/style.css');
+    await fresh.waitForLoadState('load');
     const view = await call('observe', h);
     assert.ok(requests.includes('/style.css'));
     assert.ok(passiveHeaders.every(h => !h.cookie && !h.authorization && !h.referer));
@@ -557,4 +561,40 @@ test('waiting on guarded actions and workflows does not change identity or repea
   assert.equal((await call('act',flow)).state,'completed');
   assert.equal((await call('act',{...flow,waitMs:100})).state,'completed');
   assert.match((await call('observe',page)).text,/Add\s+2/);
+});
+
+test('a stale direct read rejects before the client observes the replacement document', async t => {
+  const server = createServer((req,res) => res.writeHead(200, {'content-type':'text/html'})
+    .end(req.url === '/next' ? '<button>Current</button>' : '<button>Previous</button>'));
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const browser = await launchBrowser(), service = new BrowserService(browser);
+  t.after(async () => {
+    await service.shutdown();
+    await browser.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const call = (method,params) => service.call(method,params,'read-race');
+  const {workspaceId,pageId} = await call('open',{name:'Redirect',url:origin+'/start'});
+  const tab = service.workspaces.get(workspaceId).pages.get(pageId);
+  const initial = tab.documentId;
+  const adapter = service.nativeAdapter;
+  const read = adapter.observeControls.bind(adapter);
+  const reads = t.mock.method(adapter,'observeControls');
+  reads.mock.mockImplementationOnce(async (...args) => {
+    const result = await read(...args);
+    assert.equal(result.elements[0].name,'Previous');
+    await tab.page.goto(origin+'/next');
+    await tab.page.waitForLoadState('load');
+    return result;
+  });
+  await assert.rejects(call('observe',{workspaceId,pageId}),{code:'stale_observation'});
+  assert.equal(reads.mock.callCount(),1,'do not silently cross documents');
+  const view = await call('observe',{workspaceId,pageId});
+  assert.equal(reads.mock.callCount(),2);
+  assert.notEqual(view.documentId,initial);
+  assert.equal(view.documentId,tab.documentId);
+  assert.deepEqual(view.elements.map(e=>e.name),['Current']);
 });
