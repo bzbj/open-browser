@@ -102,7 +102,9 @@ test('an existing profile replaces its cached listWorkspaces worker on first lau
     ? [{workspaceId:'past', name:'Saved run', state:'completed'}] : []);
   const page = await current.context.newPage();
   await page.goto('chrome-extension://' + extensionId + '/newtab.html#standalone');
-  await page.locator('#history article, #notice:not([hidden])').waitFor();
+  // The console polls every 5 s. Allow a refresh plus scheduling time on
+  // busy builders, but fail on a visible worker error as soon as it appears.
+  await page.locator('#history article, #notice:not([hidden])').waitFor({timeout: 12_000});
   assert.equal(await page.evaluate(() => document.getElementById('notice').textContent), '');
   assert.match(await page.locator('#history').innerText(), /Saved run/);
   assert.equal(await page.evaluate(async () => (await chrome.runtime.sendMessage({
