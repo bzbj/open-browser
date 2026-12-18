@@ -142,6 +142,27 @@ test('restoreApprovedTabs bounds identify timeout, wakes deferred match, and res
   assert.equal(adopted[2].restoredPageId,'page-1');
   assert.deepEqual(activations,[]);
   assert.deepEqual(consumed,[]);
+
+  // Restored pages can arrive before their native group. A replaced entry
+  // is eligible for human recovery only while the group stays unique.
+  const row={task:'human',page:'p',owner:'local',name:'Login',origin,entry:'0'.repeat(64),humanOnly:1};
+  const fixture={...registry,db:{prepare:sql=>({
+    all:()=>sql.includes('FROM human_resume')?[row]:[],run:()=>{}
+  })}};
+  engine.tabRecovery={managed:true,dropHuman:{run(){}}};
+  const attempts=[];
+  engine.create=async (_meta,_owner,id)=>{
+    attempts.push(id);
+    throw Error('stop at workspace creation');
+  };
+  let calls=0;
+  await restoreApprovedTabs(engine,fixture,async()=>[++calls===1?null:'t-match']);
+  assert.deepEqual(attempts,['human']);
+  calls=0;
+  await restoreApprovedTabs(engine,fixture,async()=>[++calls===1?'t-match':null]);
+  assert.deepEqual(attempts,['human'],'a vanished group cannot authorize recovery');
+  assert.equal(adopted.length,3,'no agent adoption via group fallback');
+
 });
 
 test('Chromium session restore recovers a deep-background approved tab within readiness budget', { timeout: 45_000 }, async t => {

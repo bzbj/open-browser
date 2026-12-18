@@ -298,25 +298,45 @@ export async function restoreApprovedTabs(engine, registry, humanGroupTargets) {
   for (const row of rows) counts.set(row.task, (counts.get(row.task) || 0) + 1);
   const humanRows = rows.filter(row => counts.get(row.task) === 1 &&
     (row.humanOnly || (row.policy && row.mode === 'human')));
-  const groupTargets = humanGroupTargets && humanRows.some(row => missing.includes(row))
-    ? await humanGroupTargets(humanRows.map(({name,agentName})=>({name,agentName}))).catch(()=>[])
-    : [];
-  const groupFor = new Map(humanRows.map((row,i) => [row,groupTargets[i]]).filter(([,id])=>id));
+  const groupFor = new Map();
   if (missing.length) {
-    const deadline = Date.now() + (groupTargets.some(Boolean) ? 9000 : 2500);
+    const lookup = humanGroupTargets && humanRows.some(row => missing.includes(row));
+    const tasks = humanRows.map(({name,agentName})=>({name,agentName}));
+    const started = Date.now();
+    let scanUntil = started + 2500;
+    // Chromium may restore groups after their tabs. Refresh the mapping
+    // within the same scan budget and discard vanished or ambiguous groups.
+    const refreshGroups = async () => {
+      if (!lookup) return;
+      groupFor.clear();
+      const remaining = scanUntil - Date.now();
+      if (remaining <= 0) return;
+      let timer;
+      try {
+        const targets = await Promise.race([
+          humanGroupTargets(tasks),
+          new Promise(resolve => { timer=setTimeout(()=>resolve([]),remaining); }),
+        ]);
+        humanRows.forEach((row,i)=>{ if (targets[i]) groupFor.set(row,targets[i]); });
+        scanUntil = started + (missing.some(row => groupFor.has(row)) ? 9000 : 2500);
+      } catch { /* Exact entry matches remain usable without the worker. */ }
+      finally { clearTimeout(timer); }
+    };
+    await refreshGroups();
     for (const wait of [200, 400, 800, 1200, 1600, 2000, 2000]) {
-      if (Date.now() + wait >= deadline) break;
+      if (Date.now() + wait >= scanUntil) break;
       await delay(wait);
       await Promise.all(engine.sharedContext.pages().map(async page => {
         const info = await page.refreshInfo?.().catch(()=>null);
         const origin = URL.parse(info?.url ?? page.url())?.origin;
         if (!missing.some(row => row.origin === origin)) return;
-        const identity = await identify(page, {timeoutMs:Math.min(1000,Math.max(1,deadline-Date.now()))}).catch(()=>null);
+        const identity = await identify(page, {timeoutMs:Math.min(1000,Math.max(1,scanUntil-Date.now()))}).catch(()=>null);
         if (!identity) return;
         const index = candidates.findIndex(item => item.page === page);
         if (index < 0) candidates.push(identity);
         else candidates[index] = identity;
       }));
+      await refreshGroups();
       if (missing.every(row => candidates.some(item =>
         item.origin === row.origin && (item.entry === row.entry ||
           (groupFor.has(row) && item.targetId === groupFor.get(row)))))) break;
