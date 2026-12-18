@@ -95,6 +95,10 @@ test('workspace observation and scoped network permissions in Chromium', async t
     const context = service.workspaces.get(ws.workspaceId).context;
     await context.addCookies([{url:assets,name:'existing_session',value:'private'}]);
     const h = await call('open', {workspaceId: ws.workspaceId, url: root + '/fresh'});
+    // A request reaching the server does not mean Chromium has processed its response.
+    const fresh = service.workspaces.get(ws.workspaceId).pages.get(h.pageId).page;
+    await fresh.waitForFunction(url => Array.from(document.styleSheets).some(sheet => sheet.href === url), assets + '/style.css');
+    await fresh.waitForLoadState('load');
     const view = await call('observe', h);
     assert.ok(requests.includes('/style.css'));
     assert.ok(passiveHeaders.every(h => !h.cookie && !h.authorization && !h.referer));

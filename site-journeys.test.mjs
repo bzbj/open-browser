@@ -40,6 +40,11 @@ test('local SSO redirects, conditional OTP and SPA result confirmation', async t
   const call = (method,args) => service.call(method,args,'local');
   const {workspaceId} = await call('createWorkspace',{name:'测试任务',allowedOrigins:[site,idp]});
   const page = await call('open',{workspaceId,url:site + '/start'});
+  // Bind the first credential request to the final document of the redirect.
+  const form = service.workspaces.get(workspaceId).pages.get(page.pageId).page;
+  await form.waitForURL(idp + '/authorize');
+  await form.locator('input[name="otp"]').waitFor();
+  await form.waitForLoadState('load');
   const snapshot = await call('observe',page);
   async function submit(s,actions) {
     const operationId = randomUUID();
