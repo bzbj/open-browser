@@ -472,7 +472,12 @@ test('keyboard workflows check the page after each action and stop on an unmet c
   const call = (method,params) => service.call(method,params,'key-workflow');
   const {workspaceId,pageId} = await call('open',{name:'Step conditions',url:origin});
   const page = {workspaceId,pageId};
-  const {documentId,controlGeneration} = await call('observe',page);
+  // A late navigation event can invalidate the first observation after open.
+  // Re-read once before creating the workflow. Never replay a key press.
+  const {documentId,controlGeneration} = await call('observe',page).catch(error => {
+    if (error.code !== 'stale_observation') throw error;
+    return call('observe',page);
+  });
   const target = name => ({role:'button',name});
   const press = name => ({kind:'press',key:'Enter',target:target(name)});
   const expect = name => ({kind:'expect',target:target(name),timeoutMs:100});
