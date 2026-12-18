@@ -65,12 +65,15 @@ test('source session reuses tabs and restores local groups with independent cont
   const {DatabaseSync}=await import('node:sqlite');
   const db=new DatabaseSync(path.join(state,'open-browser-access.sqlite'));
   try {
+    assert.equal(db.prepare("UPDATE managed_resume SET entry=? WHERE task=? AND mode='human'").run('1'.repeat(64),other.workspaceId).changes,1);
     assert.equal(db.prepare("UPDATE human_resume SET entry=? WHERE task=?").run('0'.repeat(64),manual.workspaceId).changes,1);
   } finally { db.close(); }
   app=await start();
   await checkManual();
   const list=await api.workspace({method:'getWorkspace',params:{}});
   assert.equal(list.length,3);
+  assert.equal(list.find(w=>w.workspaceId===other.workspaceId)?.pages[0].pageId,other.pageId);
+  await assert.rejects(api.observe(other),{code:'workspace_under_user_control'});
   assert.deepEqual(list.find(w=>w.workspaceId===workspaceId).pages.map(p=>p.pageId).sort(),[one.pageId,two.pageId].sort());
   assert.equal(list.find(w=>w.workspaceId===other.workspaceId).pages[0].mode,'human');
   assert.match((await api.observe(one)).text,/changed/);
