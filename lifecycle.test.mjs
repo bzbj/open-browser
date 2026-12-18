@@ -210,7 +210,13 @@ test('native Chromium distinguishes manual takeover from temporary verification 
       let frame = await current();
       while (!frame.loaderId || frame.loaderId === previous || frame.loaderId !== page.nativePage.mainLoaderId ||
              !matches(URL.parse(frame.url)) || !matches(URL.parse(page.url()))) {
-        if (performance.now() >= deadline) throw new Error('Expected main document did not commit');
+        if (performance.now() >= deadline) {
+          throw new Error('Timed out waiting for main document' +
+            ' (newLoader=' + (frame.loaderId !== previous) + ', event=' + (frame.loaderId === page.nativePage.mainLoaderId) +
+            ', frame=' + matches(URL.parse(frame.url)) + ', target=' + matches(URL.parse(page.url())) + ')');
+        }
+        // A late target update can leave the cached URL stale even after commit.
+        if (!matches(URL.parse(page.url()))) await page.refreshInfo();
         await sleep(25);
         frame = await current();
       }
@@ -218,11 +224,13 @@ test('native Chromium distinguishes manual takeover from temporary verification 
       assert.equal((await current()).loaderId, frame.loaderId);
       assert.equal(new URL(page.url()).pathname, expectedPath);
     } catch (cause) {
-      throw new Error('Offline fixture navigation failed for ' + expectedPath, {cause});
+      throw new Error('Offline fixture navigation failed for ' + expectedPath + ': ' + cause.message, {cause});
     }
   };
   const commit = path => navigate(path === '/offline-fixture' ? '/sorry/index' : new URL(path,origin).pathname,
     () => page.goto(origin+path));
+  // Finish the new target's initial blank document before the first intercepted request.
+  await page.waitForLoadState('load');
   // A successful first document may navigate again after open has returned.
   await commit('/local-start');
   const recoveryAction = async () => (await service.call('getRecoverySummary',{workspaceId},'owner')).pages[0].nextAction;
