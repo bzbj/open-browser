@@ -219,6 +219,32 @@ test('two Chromium workspaces download distinct PDFs with the same filename, aut
   await Promise.all([click(active,'Large export'),cancellation]);
   await sdk.workspace({method:'closeWorkspace', params:{workspaceId:active.workspaceId}});
 
+  // Hold the site's asynchronous callback until after the first empty poll.
+  // A completed click does not necessarily mean the file is ready.
+  const queued = await make('queued');
+  await queued.tab.evaluate(()=>{
+    const button = document.createElement('button');
+    button.textContent = 'Queue report';
+    button.onclick = () => {
+      window.queueClicks = (window.queueClicks || 0) + 1;
+      window.releaseReport = () => document.querySelector('a').click();
+    };
+    document.body.append(button);
+  });
+  await click(queued,'Queue report');
+  assert.deepEqual(await get(queued),[]);
+  await queued.tab.evaluate(()=>window.releaseReport());
+  const delivered = await ready(queued);
+  assert.equal(delivered.pageId,queued.page.pageId);
+  const output = await sdk.files({method:'readOutput',params:{
+    workspaceId:queued.workspaceId,outputId:delivered.outputId,limit:64*1024,
+  }});
+  assert.deepEqual(Buffer.from(output.data,'base64'),reports.get('queued'));
+  assert.equal(await queued.tab.evaluate(()=>window.queueClicks),1);
+  assert.equal(downloads.get('queued'),1);
+  assert.equal((await get(queued)).length,1);
+  await sdk.workspace({method:'closeWorkspace',params:{workspaceId:queued.workspaceId}});
+
   const late = await make('late');
   let lateDownloads = 0;
   late.tab.on('download',()=>lateDownloads++);
