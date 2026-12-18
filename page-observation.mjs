@@ -108,12 +108,24 @@ export function inspectDocument(options = {}) {
     }
     return false;
   });
-  const front=painted.findLast(el=>{
+  const receivesHit=el=>{
     const r=el.getBoundingClientRect();
     const hit=el.getRootNode().elementFromPoint((Math.max(0,r.left)+Math.min(innerWidth,r.right))/2,
       (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2);
     return hit && (el===hit || el.contains(hit));
-  }) ?? painted.at(-1);
+  };
+  let front=painted.findLast(receivesHit) ?? painted.at(-1);
+  // A modal's date picker may be mounted outside it. Follow only the focused
+  // control's explicit dialog relation, never all overlays in the document.
+  if (front && visible(front)) {
+    const owner=front.getRootNode().activeElement;
+    if (owner && front.contains(owner) && visible(owner) && !disabled(owner) &&
+        owner.matches('[role="combobox"][aria-expanded="true"][aria-haspopup="dialog"][aria-controls]')) {
+      const popup=owner.getRootNode().getElementById(owner.getAttribute('aria-controls'));
+      if (popup?.matches('[role="dialog"]') && !popup.contains(front) && visible(popup) &&
+          !collapsed.has(popup) && receivesHit(popup)) front=popup;
+    }
+  }
   const target = options.foregroundTarget ?? options.frameOwner;
   if (target) {
     if (options.frameOwner) {
@@ -224,7 +236,7 @@ export function inspectDocument(options = {}) {
     if (monthHints.get(table) && !el.matches(current)) return;
     return date;
   }
-  const selector=radioLike+','+dateLike+',[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="option"],[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],[role="slider"],[role="spinbutton"],[role="treeitem"],[role="gridcell"],[role="searchbox"],[role="combobox"],[role="listbox"],a[href],button,input,textarea,select,label,[role="button"],[role="link"],[contenteditable="true"]' +
+  const selector=radioLike+','+dateLike+',[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="option"],[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],[role="slider"],[role="spinbutton"],[role="treeitem"],[role="gridcell"],[role="searchbox"],[role="combobox"],[role="listbox"],a[href],a:not([role]),button,input,textarea,select,label,[role="button"],[role="link"],[contenteditable="true"]' +
     (locator ? ',h1,h2,h3,h4,h5,h6,[role="heading"]' : '');
   const offset=options.elementOffset===undefined?0:options.elementOffset;
   const limit=options.limit??180;
@@ -402,7 +414,15 @@ export function inspectDocument(options = {}) {
     let role;
     // Match Chromium's accessibility role for checkable buttons and inputs.
     if (['switch','checkbox','radio'].includes(explicitRole)) role = explicitRole;
-    else if (el.matches('a,[role="link"]')) role = 'link';
+    else if (el.matches('a[href],[role="link"]')) role = 'link';
+    else if (el.matches('a:not([role])')) {
+      // Script actions often use a short anchor inside a much wider grid cell.
+      // Keep the click on the anchor itself, never infer a navigation URL.
+      if (el.isContentEditable || el.matches('[disabled],[data-disabled]:not([data-disabled="false"])') ||
+          getComputedStyle(el).cursor !== 'pointer' || getComputedStyle(el).pointerEvents === 'none' ||
+          el.querySelector('button,input,select,textarea,[role="button"],[role="link"]')) continue;
+      role = 'button';
+    }
     else if (el.matches('button,[role="button"],input[type="submit"],input[type="button"]')) role = 'button';
     else if (el.matches('select')) role = 'combobox';
     else if (el.matches('h1,h2,h3,h4,h5,h6,[role="heading"]')) role = 'heading';

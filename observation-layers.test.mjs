@@ -34,6 +34,59 @@ test('layered observations separate background context, exact controls, clipping
   const browser=await launchBrowser({headless:true}),svc=new BrowserService(browser);
   t.after(async()=>{await svc.shutdown();await browser.close();server.closeAllConnections();server.close();});
   const call=(method,params)=>svc.call(method,params,'test');
+  await t.test('pointer anchors without href expose the row action at its own hit target',async()=>{
+    const {workspaceId}=await call('createWorkspace',{name:'row actions'});
+    const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/actions'});
+    const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    await tab.page.evaluate(()=>{
+      document.body.innerHTML=`<div role="gridcell" style="width:300px">
+        <a style="cursor:pointer"><span>Fetch</span></a></div>
+        <a>Plain</a><a style="cursor:pointer" aria-disabled="true">Inactive</a>
+        <a style="cursor:pointer" data-open-browser-private>Private</a>
+        <a href="/help">Help</a>`;
+      document.querySelector('a').onclick=e=>{if(e.isTrusted)window.fg++};
+    });
+    const view=await call('observe',handle);
+    assert.deepEqual(view.elements.filter(e=>e.role!=='gridcell').map(e=>[e.role,e.name]),
+      [['button','Fetch'],['link','Help']]);
+    const action=view.elements.find(e=>e.role==='button');
+    await call('act',{...handle,documentId:view.documentId,controlGeneration:view.controlGeneration,
+      operationId:randomUUID(),actions:[{kind:'click',ref:action.ref}],waitMs:3000});
+    await svc.workspaces.get(workspaceId).tail;
+    assert.equal(await tab.page.evaluate(()=>window.fg),1);
+    await call('closeWorkspace',{workspaceId});
+  });
+  await t.test('an expanded combobox can open a separate dialog above the current modal',async()=>{
+    const {workspaceId}=await call('createWorkspace',{name:'picker'});
+    const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/picker'});
+    const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    await tab.page.evaluate(()=>{
+      document.body.innerHTML=`<button>Background</button>
+        <div role="dialog" aria-modal="true" style="position:fixed;inset:0">
+          <input role="combobox" aria-label="Range" aria-expanded="true" aria-controls="picker" aria-haspopup="dialog">
+        </div>
+        <div role="dialog" id="picker" style="position:absolute;top:90px;left:10px">
+          <button>Last week</button></div>`;
+      document.querySelector('input').focus();
+      document.querySelector('#picker button').onclick=()=>window.fg++;
+    });
+    const view=await call('observe',handle);
+    assert.deepEqual(view.elements.map(e=>e.name),['Last week']);
+    await call('act',{...handle,documentId:view.documentId,controlGeneration:view.controlGeneration,
+      operationId:randomUUID(),actions:[{kind:'click',ref:view.elements[0].ref}],waitMs:3000});
+    await svc.workspaces.get(workspaceId).tail;
+    assert.equal(await tab.page.evaluate(()=>window.fg),1);
+    for(const mode of ['closed','covered','private']){
+      await tab.page.evaluate(mode=>{
+        const input=document.querySelector('input'),picker=document.querySelector('#picker');
+        input.focus();input.setAttribute('aria-expanded',String(mode!=='closed'));
+        picker.style.zIndex=mode==='covered'?'-1':'1';
+        picker.toggleAttribute('data-open-browser-private',mode==='private');
+      },mode);
+      assert.deepEqual((await call('observe',handle)).elements.map(e=>e.name),['Range']);
+    }
+    await call('closeWorkspace',{workspaceId});
+  });
   await t.test('custom radio groups and calendar dates exclude disabled and adjacent cells',async()=>{
     const {workspaceId}=await call('createWorkspace',{name:'calendar'});
     const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/calendar'});
