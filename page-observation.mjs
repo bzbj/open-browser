@@ -115,15 +115,24 @@ export function inspectDocument(options = {}) {
     return hit && (el===hit || el.contains(hit));
   };
   let front=painted.findLast(receivesHit) ?? painted.at(-1);
-  // A modal's date picker may be mounted outside it. Follow only the focused
-  // control's explicit dialog relation, never all overlays in the document.
+  // A portaled picker can take focus from its combobox after the first
+  // selection. Keep the same explicit relation while focus is on either side.
   if (front && visible(front)) {
-    const owner=front.getRootNode().activeElement;
-    if (owner && front.contains(owner) && visible(owner) && !disabled(owner) &&
-        owner.matches('[role="combobox"][aria-expanded="true"][aria-haspopup="dialog"][aria-controls]')) {
-      const popup=owner.getRootNode().getElementById(owner.getAttribute('aria-controls'));
-      if (popup?.matches('[role="dialog"]') && !popup.contains(front) && visible(popup) &&
-          !collapsed.has(popup) && receivesHit(popup)) front=popup;
+    const root=front.getRootNode(), focus=root.activeElement;
+    const selector='[role="combobox"][aria-expanded="true"][aria-haspopup="dialog"][aria-controls]';
+    let owners=[];
+    if (front.contains(focus)) {
+      if (focus.matches(selector)) owners=[focus];
+    } else if (focus?.closest('[role="dialog"]')) {
+      owners=front.querySelectorAll(selector);
+    }
+    for (const owner of owners) {
+      const popup=root.getElementById(owner.getAttribute('aria-controls'));
+      if (!popup?.matches('[role="dialog"]') || popup.contains(front) ||
+          (owner!==focus && !popup.contains(focus)) || !visible(owner) || disabled(owner) ||
+          !visible(popup) || collapsed.has(popup) || !receivesHit(popup)) continue;
+      front=popup;
+      break;
     }
   }
   const target = options.foregroundTarget ?? options.frameOwner;
@@ -418,9 +427,12 @@ export function inspectDocument(options = {}) {
     else if (el.matches('a:not([role])')) {
       // Script actions often use a short anchor inside a much wider grid cell.
       // Keep the click on the anchor itself, never infer a navigation URL.
-      if (el.isContentEditable || el.matches('[disabled],[data-disabled]:not([data-disabled="false"])') ||
-          getComputedStyle(el).cursor !== 'pointer' || getComputedStyle(el).pointerEvents === 'none' ||
-          el.querySelector('button,input,select,textarea,[role="button"],[role="link"]')) continue;
+      // A decorative anchor can inherit the pointer from an enclosing
+      // action. Leave that action (including its disabled state) in charge.
+      const action='button,input,select,textarea,a[href],[role="button"],[role="link"]';
+      if (el.isContentEditable || getComputedStyle(el).cursor !== 'pointer' ||
+          getComputedStyle(el).pointerEvents === 'none' || el.querySelector(action) ||
+          composedMatch(el,action+',[disabled],[data-disabled]:not([data-disabled="false"])')) continue;
       role = 'button';
     }
     else if (el.matches('button,[role="button"],input[type="submit"],input[type="button"]')) role = 'button';

@@ -56,6 +56,23 @@ test('layered observations separate background context, exact controls, clipping
     assert.equal(await tab.page.evaluate(()=>window.fg),1);
     await call('closeWorkspace',{workspaceId});
   });
+  await t.test('a pointer anchor inside an existing action is not a second button',async()=>{
+    const {workspaceId}=await call('createWorkspace',{name:'nested actions'});
+    const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/nested'});
+    const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    await tab.page.evaluate(()=>{
+      document.body.innerHTML=`<button style="cursor:pointer"><span><a>Export</a></span></button>
+        <div role="button" style="cursor:pointer"><a>Save</a></div>
+        <button disabled style="cursor:pointer"><a>Disabled</a></button>
+        <fieldset disabled><a style="cursor:pointer">Unavailable</a></fieldset>
+        <div data-disabled><a style="cursor:pointer">Blocked</a></div>`;
+    });
+    const locate=name=>call('observe',{...handle,locator:{role:'button',name}});
+    for(const name of ['Export','Save']) assert.equal((await locate(name)).match.status,'unique',name);
+    for(const name of ['Disabled','Unavailable','Blocked']) assert.equal((await locate(name)).match.status,'missing',name);
+    assert.deepEqual((await call('observe',handle)).elements.map(e=>e.name),['Export','Save']);
+    await call('closeWorkspace',{workspaceId});
+  });
   await t.test('an expanded combobox can open a separate dialog above the current modal',async()=>{
     const {workspaceId}=await call('createWorkspace',{name:'picker'});
     const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/picker'});
@@ -66,23 +83,34 @@ test('layered observations separate background context, exact controls, clipping
           <input role="combobox" aria-label="Range" aria-expanded="true" aria-controls="picker" aria-haspopup="dialog">
         </div>
         <div role="dialog" id="picker" style="position:absolute;top:90px;left:10px">
-          <button>Last week</button></div>`;
+          <button>Start date</button><button>End date</button><button>Apply</button></div>
+        <div role="dialog" style="position:absolute;top:150px"><button>Unrelated</button></div>`;
       document.querySelector('input').focus();
-      document.querySelector('#picker button').onclick=()=>window.fg++;
+      document.querySelector('#picker').onclick=e=>{if(e.isTrusted)window.fg++};
     });
-    const view=await call('observe',handle);
-    assert.deepEqual(view.elements.map(e=>e.name),['Last week']);
-    await call('act',{...handle,documentId:view.documentId,controlGeneration:view.controlGeneration,
-      operationId:randomUUID(),actions:[{kind:'click',ref:view.elements[0].ref}],waitMs:3000});
-    await svc.workspaces.get(workspaceId).tail;
-    assert.equal(await tab.page.evaluate(()=>window.fg),1);
+    const dates=['Start date','End date','Apply'];
+    for(const name of dates){
+      assert.deepEqual((await call('observe',handle)).elements.map(e=>e.name),dates);
+      const view=await call('observe',{...handle,locator:{role:'button',name}});
+      assert.equal(view.match.status,'unique');
+      await call('act',{...handle,documentId:view.documentId,controlGeneration:view.controlGeneration,
+        operationId:randomUUID(),actions:[{kind:'click',ref:view.elements[0].ref}],waitMs:3000});
+      await svc.workspaces.get(workspaceId).tail;
+      assert.equal(await tab.page.evaluate(()=>document.activeElement.textContent),name);
+    }
+    assert.equal(await tab.page.evaluate(()=>window.fg),3);
+    await tab.page.evaluate(()=>document.querySelector('#picker + div button').focus());
+    assert.deepEqual((await call('observe',handle)).elements.map(e=>e.name),['Range']);
     for(const mode of ['closed','covered','private']){
       await tab.page.evaluate(mode=>{
         const input=document.querySelector('input'),picker=document.querySelector('#picker');
-        input.focus();input.setAttribute('aria-expanded',String(mode!=='closed'));
+        input.focus();
+        input.setAttribute('aria-expanded',String(mode!=='closed'));
         picker.style.zIndex=mode==='covered'?'-1':'1';
         picker.toggleAttribute('data-open-browser-private',mode==='private');
       },mode);
+      assert.deepEqual((await call('observe',handle)).elements.map(e=>e.name),['Range']);
+      await tab.page.evaluate(()=>document.querySelector('#picker button').focus());
       assert.deepEqual((await call('observe',handle)).elements.map(e=>e.name),['Range']);
     }
     await call('closeWorkspace',{workspaceId});
