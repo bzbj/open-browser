@@ -1,3 +1,4 @@
+import {NativeCdpPage} from './native-cdp-driver.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
@@ -195,7 +196,7 @@ test('layered observations separate background context, exact controls, clipping
     }
     await call('closeWorkspace',{workspaceId});
   });
-  for(const kind of ['visible','custom','scroll','fixed','clip']) await t.test(kind,async()=>{
+  for(const kind of ['visible','custom','scroll','fixed','clip']) await t.test(kind,async sub=>{
     const {workspaceId}=await call('createWorkspace',{name:kind});
     const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/'+kind});
     const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
@@ -230,6 +231,7 @@ test('layered observations separate background context, exact controls, clipping
     const reader=await call('observeReadOnly',{...handle,expand:['background','geometry']});
     assert.equal(reader.elements[0].ref,undefined);
     const {nextCursor}=await call('listEvents',{workspaceId,cursorOnly:true});
+    const commands=kind==='clip' ? sub.mock.method(NativeCdpPage.prototype,'send') : null;
     const operationId=randomUUID();
     await call('act',{...handle,documentId:expanded.documentId,controlGeneration:expanded.controlGeneration,
       operationId,actions:[{kind:'click',ref:button.ref}]});
@@ -237,6 +239,8 @@ test('layered observations separate background context, exact controls, clipping
     if(kind==='clip') {
       assert.notEqual(r.state,'completed');
       assert.ok(!files.includes(kind));
+      assert.ok(!commands.mock.calls.some(c=>c.arguments[0]==='Emulation.setDeviceMetricsOverride'),
+        'a clipped button must not resize the viewport');
     }else{
       assert.equal(r.state,'completed',r.error);
       const ev=await call('waitForEvent',{...handle,after:nextCursor,kind:'download',timeoutMs:2500});
