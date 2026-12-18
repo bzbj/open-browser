@@ -198,21 +198,24 @@ test('native Chromium distinguishes manual takeover from temporary verification 
     return route.fulfill({status:url.pathname==='/sorry/index' ? 429 : 200,
       contentType:'text/html',body:'<title>Local fixture</title>' + (url.pathname==='/search'?'<main id=search>Offline result</main>':'')});
   });
-  // Listen before starting navigation and handle both promises immediately.
-  // Slow browser startup must not leave a rejected event wait unobserved.
   const navigate = async (expectedPath, action) => {
-    // A frame commit precedes document readiness. Do not issue the next
-    // navigation against an initial blank page or an unfinished redirect.
-    const signal = AbortSignal.timeout(15000);
-    const committed = async () => {
-      while (true) {
-        const [frame] = await once(page,'framenavigated',{signal});
-        if (frame === page.mainFrame() && new URL(page.url()).pathname === expectedPath) return;
-      }
-    };
+    // The target URL can lag behind the frame event. Read the committed
+    // main document, not a mutable URL sampled by a one-shot listener.
+    const current = async () => (await page.nativePage.frameTree()).frame;
+    const previous = (await current()).loaderId;
+    const deadline = performance.now() + 15000;
+    const matches = url => url?.origin === origin && url.pathname === expectedPath;
     try {
-      await Promise.all([committed(), action()]);
+      await action();
+      let frame = await current();
+      while (!frame.loaderId || frame.loaderId === previous || frame.loaderId !== page.nativePage.mainLoaderId ||
+             !matches(URL.parse(frame.url)) || !matches(URL.parse(page.url()))) {
+        if (performance.now() >= deadline) throw new Error('Expected main document did not commit');
+        await sleep(25);
+        frame = await current();
+      }
       await page.waitForLoadState('load');
+      assert.equal((await current()).loaderId, frame.loaderId);
       assert.equal(new URL(page.url()).pathname, expectedPath);
     } catch (cause) {
       throw new Error('Offline fixture navigation failed for ' + expectedPath, {cause});

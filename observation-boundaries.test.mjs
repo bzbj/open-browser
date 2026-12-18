@@ -261,10 +261,16 @@ test('setChecked activates once per change and never reports a cancelled click a
 test('navigation waits persist the commit type and cannot reuse a previous commit', async t => {
   const origin = await site(t, () => `<button onclick="history.pushState({},'', '/spa')">Route</button>
     <button onclick="location.assign('/next')">Navigate</button>`);
-  const {call, ws, handle, observe, store} = await setup(t, origin);
+  const {call, ws, handle, observe, store, page} = await setup(t, origin);
   const wait = {kind:'wait', navigation:'commit', timeoutMs:1500};
   for (const [name, expected] of [['Route','same_document'], ['Route','not_committed'], ['Navigate','document_committed']]) {
-    const view = await observe();
+    // A late initial commit can invalidate the first read. Only refresh
+    // before the first click, on the same fixture page and expected URL.
+    const view = await observe().catch(error => {
+      if (error.code !== 'stale_observation' || expected !== 'same_document' ||
+          ws.pages.get(handle.pageId)?.page !== page || page.url() !== origin + '/') throw error;
+      return observe();
+    });
     const actions = [{kind:'click', ref:view.elements.find(el => el.name === name).ref}, wait];
     if (expected === 'not_committed') actions.push({...wait, timeoutMs:150});
     const params = {...handle, documentId:view.documentId, controlGeneration:view.controlGeneration, operationId:randomUUID()};
