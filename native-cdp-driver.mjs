@@ -340,6 +340,20 @@ export class NativeCdpPage extends EventEmitter {
           if (!hit) {
             const dialog=this.closest('dialog:modal,[role="dialog"],[role="alertdialog"]');
             if (dialog && self===top && (rect.bottom>innerHeight || rect.right>innerWidth)) {
+              // Enlarging the viewport cannot reveal a point clipped by a
+              // parent box. Avoid changing page layout for an impossible hit.
+              for (let child=this; child.parentElement; child=child.parentElement) {
+                // Out-of-flow descendants can escape ancestor clipping.
+                if (['absolute','fixed'].includes(getComputedStyle(child).position)) break;
+                const parent=child.parentElement, style=getComputedStyle(parent);
+                if (style.overflowClipMargin && style.overflowClipMargin!=='0px') break;
+                if (style.overflowX==='clip' || style.overflowY==='clip') {
+                  const box=parent.getBoundingClientRect();
+                  if ((style.overflowX==='clip' && (point.x<box.left || point.x>=box.right)) ||
+                      (style.overflowY==='clip' && (point.y<box.top || point.y>=box.bottom))) return {miss:true};
+                }
+                if (parent===dialog) break;
+              }
               return {resize:{width:Math.ceil(Math.max(innerWidth,rect.right+20)),
                 height:Math.ceil(Math.max(innerHeight,rect.bottom+20))}};
             }

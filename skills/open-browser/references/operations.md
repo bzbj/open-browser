@@ -98,12 +98,12 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 
 当 `observe` 返回 `blockedRequests` 或 `getWorkspace` 返回 `blockedOrigins` 时，先核对来源和资源类型。用户或 Agent 取得当前工作区控制权后，可用 `grantOrigin` 传入最新 `controlGeneration`、完整 `origin` 和 `scope`。`resource` 只放行图片、字体、样式和媒体，`navigation` 才允许文档和脚本等完整站点能力。授权后重新 `observe` 或重新执行原操作。
 
-<!-- source-sha256: a6be058546da490dee5211e5a1b003aefa445e6fb59837ad5846a14405e3b06a -->
+<!-- source-sha256: 22764cde6b15c97f88d10a37071b6fa642febbe822b5588825eea7cbabc32671 -->
 
 ### 自定义日期范围
 
 页面上没有原生单选框时，检查 `role: radio` 和 `checked`。日历控件可用 `role: gridcell` 与完整日期（如 `2026-12-08`）定位，避免只按日号误选相邻月份。只使用本次观察返回的唯一引用。向后移动日期范围时，若开始日期受旧结束日期限制，先选结束日期。核对两个日期和新表格再取数。
 
-后台标签页的动画可能暂停在透明状态。点击后找不到日期时，先切换到原工作区的该标签使其可见，等动画完成并重新观察。勿反复点击同一开关或根据屏幕坐标猜测日期。
+后台标签页的动画可能暂停在透明状态。点击后找不到日期时，先在浏览器窗口内选中原工作区的该标签，无需把浏览器切到系统前台，等动画完成并重新观察。勿反复点击同一开关或根据屏幕坐标猜测日期。
 
 观察结果的 `overview.visibility` 为 `hidden` 且控件因后台动画不能使用时，用 `workspace` 的 `reattachPage` 传原 `workspaceId`、`pageId` 和 `activate: {documentId, controlGeneration}`，后两个值取自最新观察。确认返回 `visible`，等待动画结束并重新观察。默认不切换标签，不接管人工控制的页面。

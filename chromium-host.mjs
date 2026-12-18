@@ -22,21 +22,27 @@ function extensionError(code, message, cause) {
   return Object.assign(new Error(message, cause ? { cause } : undefined), { code });
 }
 
-async function evaluateWorker(host, pageFunction, arg) {
+function workerTimeoutError() {
+  return extensionError('extension_worker_timeout',
+    t("The extension service worker timed out. Check the extension and try again."));
+}
+
+async function withWorkerTimeout(operation, timeoutMs) {
   let timer;
   try {
     return await Promise.race([
-      host.evaluate(pageFunction, arg),
+      operation,
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(extensionError(
-          'extension_worker_timeout',
-          t("The extension service worker timed out. Check the extension and try again."),
-        )), WORKER_EVAL_TIMEOUT_MS);
+        timer = setTimeout(() => reject(workerTimeoutError()), timeoutMs);
       }),
     ]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+function evaluateWorker(host, pageFunction, arg) {
+  return withWorkerTimeout(host.evaluate(pageFunction, arg), WORKER_EVAL_TIMEOUT_MS);
 }
 
 // No page bindings, shared secret or loopback listener. Only our packaged
@@ -45,12 +51,13 @@ export async function chromiumHost(context) {
   // A translated Intel renderer can take longer to register its first worker.
   const workerTimeout = process.platform === 'darwin' && process.arch === 'x64' ? 60_000 : 10_000;
   const findWorker = () => context.serviceWorkers().find(isHost);
-  const worker = async () => {
+  const worker = async timeoutMs => {
     const current = findWorker();
     if (current) return current;
     try {
-      return await context.waitForEvent('serviceworker', { predicate: isHost, timeout: workerTimeout });
+      return await context.waitForEvent('serviceworker', { predicate: isHost, timeout: timeoutMs ?? workerTimeout });
     } catch (cause) {
+      if (timeoutMs !== undefined && cause?.code === 'timeout') throw workerTimeoutError();
       throw extensionError('extension_unavailable', t("The workspace extension is offline. Restart Open Browser or reload the extension."), cause);
     }
   };
@@ -220,6 +227,28 @@ export async function chromiumHost(context) {
           return targets.find(t => t.type === 'page' && t.tabId === tabs[0].id)?.id ?? null;
         }));
       }, tasks);
+    },
+    // CDP Page.bringToFront and Target.activateTarget also raise the macOS
+    // window. Select only the tab, even when another app owns keyboard focus.
+    async selectTab(page, timeoutMs = WORKER_EVAL_TIMEOUT_MS) {
+      const targetId = page.nativePage?.targetId;
+      if (!targetId) throw new Error('target_not_found');
+      // One budget covers worker startup, target discovery and selection.
+      // Timing out the host promise alone cannot stop a late tabs.update.
+      const deadline = Date.now() + timeoutMs;
+      const select = async () => {
+        const host = await worker(timeoutMs);
+        if (Date.now() >= deadline) throw workerTimeoutError();
+        const selected = await host.evaluate(async ({targetId,deadline}) => {
+          const target = (await chrome.debugger.getTargets()).find(t => t.type === 'page' && t.id === targetId);
+          if (!Number.isInteger(target?.tabId)) throw new Error('target_not_found');
+          if (Date.now() >= deadline) return false;
+          await chrome.tabs.update(target.tabId, {active:true});
+          return true;
+        }, {targetId,deadline});
+        if (!selected) throw workerTimeoutError();
+      };
+      return withWorkerTimeout(select(), timeoutMs);
     },
     async groupTab(page, workspaceId, name, mode, agentName, pageId, controlGeneration, preserveGroup, groupMode) {
       const session = await context.newCDPSession(page);

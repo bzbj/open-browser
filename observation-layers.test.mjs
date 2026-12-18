@@ -1,3 +1,4 @@
+import {NativeCdpPage} from './native-cdp-driver.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
@@ -34,6 +35,87 @@ test('layered observations separate background context, exact controls, clipping
   const browser=await launchBrowser({headless:true}),svc=new BrowserService(browser);
   t.after(async()=>{await svc.shutdown();await browser.close();server.closeAllConnections();server.close();});
   const call=(method,params)=>svc.call(method,params,'test');
+  await t.test('pointer anchors without href expose the row action at its own hit target',async()=>{
+    const {workspaceId}=await call('createWorkspace',{name:'row actions'});
+    const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/actions'});
+    const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    await tab.page.evaluate(()=>{
+      document.body.innerHTML=`<div role="gridcell" style="width:300px">
+        <a style="cursor:pointer"><span>Fetch</span></a></div>
+        <a>Plain</a><a style="cursor:pointer" aria-disabled="true">Inactive</a>
+        <a style="cursor:pointer" data-open-browser-private>Private</a>
+        <a href="/help">Help</a>`;
+      document.querySelector('a').onclick=e=>{if(e.isTrusted)window.fg++};
+    });
+    const view=await call('observe',handle);
+    assert.deepEqual(view.elements.filter(e=>e.role!=='gridcell').map(e=>[e.role,e.name]),
+      [['button','Fetch'],['link','Help']]);
+    const action=view.elements.find(e=>e.role==='button');
+    await call('act',{...handle,documentId:view.documentId,controlGeneration:view.controlGeneration,
+      operationId:randomUUID(),actions:[{kind:'click',ref:action.ref}],waitMs:3000});
+    await svc.workspaces.get(workspaceId).tail;
+    assert.equal(await tab.page.evaluate(()=>window.fg),1);
+    await call('closeWorkspace',{workspaceId});
+  });
+  await t.test('a pointer anchor inside an existing action is not a second button',async()=>{
+    const {workspaceId}=await call('createWorkspace',{name:'nested actions'});
+    const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/nested'});
+    const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    await tab.page.evaluate(()=>{
+      document.body.innerHTML=`<button style="cursor:pointer"><span><a>Export</a></span></button>
+        <div role="button" style="cursor:pointer"><a>Save</a></div>
+        <button disabled style="cursor:pointer"><a>Disabled</a></button>
+        <fieldset disabled><a style="cursor:pointer">Unavailable</a></fieldset>
+        <div data-disabled><a style="cursor:pointer">Blocked</a></div>`;
+    });
+    const locate=name=>call('observe',{...handle,locator:{role:'button',name}});
+    for(const name of ['Export','Save']) assert.equal((await locate(name)).match.status,'unique',name);
+    for(const name of ['Disabled','Unavailable','Blocked']) assert.equal((await locate(name)).match.status,'missing',name);
+    assert.deepEqual((await call('observe',handle)).elements.map(e=>e.name),['Export','Save']);
+    await call('closeWorkspace',{workspaceId});
+  });
+  await t.test('an expanded combobox can open a separate dialog above the current modal',async()=>{
+    const {workspaceId}=await call('createWorkspace',{name:'picker'});
+    const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/picker'});
+    const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
+    await tab.page.evaluate(()=>{
+      document.body.innerHTML=`<button>Background</button>
+        <div role="dialog" aria-modal="true" style="position:fixed;inset:0">
+          <input role="combobox" aria-label="Range" aria-expanded="true" aria-controls="picker" aria-haspopup="dialog">
+        </div>
+        <div role="dialog" id="picker" style="position:absolute;top:90px;left:10px">
+          <button>Start date</button><button>End date</button><button>Apply</button></div>
+        <div role="dialog" style="position:absolute;top:150px"><button>Unrelated</button></div>`;
+      document.querySelector('input').focus();
+      document.querySelector('#picker').onclick=e=>{if(e.isTrusted)window.fg++};
+    });
+    const dates=['Start date','End date','Apply'];
+    for(const name of dates){
+      assert.deepEqual((await call('observe',handle)).elements.map(e=>e.name),dates);
+      const view=await call('observe',{...handle,locator:{role:'button',name}});
+      assert.equal(view.match.status,'unique');
+      await call('act',{...handle,documentId:view.documentId,controlGeneration:view.controlGeneration,
+        operationId:randomUUID(),actions:[{kind:'click',ref:view.elements[0].ref}],waitMs:3000});
+      await svc.workspaces.get(workspaceId).tail;
+      assert.equal(await tab.page.evaluate(()=>document.activeElement.textContent),name);
+    }
+    assert.equal(await tab.page.evaluate(()=>window.fg),3);
+    await tab.page.evaluate(()=>document.querySelector('#picker + div button').focus());
+    assert.deepEqual((await call('observe',handle)).elements.map(e=>e.name),['Range']);
+    for(const mode of ['closed','covered','private']){
+      await tab.page.evaluate(mode=>{
+        const input=document.querySelector('input'),picker=document.querySelector('#picker');
+        input.focus();
+        input.setAttribute('aria-expanded',String(mode!=='closed'));
+        picker.style.zIndex=mode==='covered'?'-1':'1';
+        picker.toggleAttribute('data-open-browser-private',mode==='private');
+      },mode);
+      assert.deepEqual((await call('observe',handle)).elements.map(e=>e.name),['Range']);
+      await tab.page.evaluate(()=>document.querySelector('#picker button').focus());
+      assert.deepEqual((await call('observe',handle)).elements.map(e=>e.name),['Range']);
+    }
+    await call('closeWorkspace',{workspaceId});
+  });
   await t.test('custom radio groups and calendar dates exclude disabled and adjacent cells',async()=>{
     const {workspaceId}=await call('createWorkspace',{name:'calendar'});
     const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/calendar'});
@@ -114,7 +196,7 @@ test('layered observations separate background context, exact controls, clipping
     }
     await call('closeWorkspace',{workspaceId});
   });
-  for(const kind of ['visible','custom','scroll','fixed','clip']) await t.test(kind,async()=>{
+  for(const kind of ['visible','custom','scroll','fixed','clip']) await t.test(kind,async sub=>{
     const {workspaceId}=await call('createWorkspace',{name:kind});
     const handle=await call('open',{workspaceId,url:'http://127.0.0.1:'+server.address().port+'/'+kind});
     const tab=svc.workspaces.get(workspaceId).pages.get(handle.pageId);
@@ -149,6 +231,7 @@ test('layered observations separate background context, exact controls, clipping
     const reader=await call('observeReadOnly',{...handle,expand:['background','geometry']});
     assert.equal(reader.elements[0].ref,undefined);
     const {nextCursor}=await call('listEvents',{workspaceId,cursorOnly:true});
+    const commands=kind==='clip' ? sub.mock.method(NativeCdpPage.prototype,'send') : null;
     const operationId=randomUUID();
     await call('act',{...handle,documentId:expanded.documentId,controlGeneration:expanded.controlGeneration,
       operationId,actions:[{kind:'click',ref:button.ref}]});
@@ -156,6 +239,8 @@ test('layered observations separate background context, exact controls, clipping
     if(kind==='clip') {
       assert.notEqual(r.state,'completed');
       assert.ok(!files.includes(kind));
+      assert.ok(!commands.mock.calls.some(c=>c.arguments[0]==='Emulation.setDeviceMetricsOverride'),
+        'a clipped button must not resize the viewport');
     }else{
       assert.equal(r.state,'completed',r.error);
       const ev=await call('waitForEvent',{...handle,after:nextCursor,kind:'download',timeoutMs:2500});

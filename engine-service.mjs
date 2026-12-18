@@ -117,7 +117,7 @@ function observationScope(params = {}) {
 }
 
 export class BrowserService {
-  constructor(browser, { concurrency = 4, lowMemoryMiB = Number(process.env.OPEN_BROWSER_LOW_MEMORY_MIB || 0), idleTimeoutMs = 30 * 60_000, sharedContext, groupTab, onActivity, onActionTarget,
+  constructor(browser, { concurrency = 4, lowMemoryMiB = Number(process.env.OPEN_BROWSER_LOW_MEMORY_MIB || 0), idleTimeoutMs = 30 * 60_000, sharedContext, groupTab, selectTab, onActivity, onActionTarget,
     journalPath, tabRecovery, releaseTab, setInputGuard, withAgentInput, inputGuardMode, nativeAdapter, readOnlyObserver = readDocumentSummary } = {}) {
     if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16) fail('invalid_concurrency');
     if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs <= 0) fail('invalid_idle_timeout');
@@ -125,6 +125,7 @@ export class BrowserService {
     this.browser = browser;
     this.sharedContext = sharedContext;
     this.groupTab = groupTab;
+    this.selectTab = selectTab;
     this.releaseTab = releaseTab;
     this.withAgentInput = withAgentInput;
     this.inputGuardMode = inputGuardMode;
@@ -353,6 +354,10 @@ export class BrowserService {
             ws.controlWaiters.add(resume);
           });
         }
+        // Control can become available before the desktop has read its
+        // handoff snapshot. Publish the waiting client's actor-bound refs last.
+        const pending = this.tab(ws, params.pageId).returnObservations;
+        if (pending?.size) await Promise.all(pending);
         return this.refreshBoundPage(ws, params.pageId, params.activate);
       }
       case 'prepareUpload': {
@@ -510,15 +515,22 @@ export class BrowserService {
           if (taken.length > 1) fail('page_not_found');
           target = taken[0];
         }
-        const state = await returnToAgent(this, ws, params.controlGeneration, target);
-        if (params.pageId === undefined) return state;
+        if (params.pageId === undefined) return returnToAgent(this, ws, params.controlGeneration, target);
+        const tab = this.tab(ws, params.pageId);
+        const {promise, resolve} = Promise.withResolvers();
+        (tab.returnObservations ??= new Set()).add(promise);
         try {
-          const observation = await this.refreshBoundPage(ws, params.pageId);
-          return {...state, observation};
-        } catch (error) {
-          // Control already changed. Report a page-specific failure separately
-          // so the caller can recover without replaying the handoff.
-          return {...state, pageError:{pageId:params.pageId,code:publicError(error)}};
+          const state = await returnToAgent(this, ws, params.controlGeneration, target);
+          try {
+            const observation = await this.refreshBoundPage(ws, params.pageId);
+            return {...state, observation};
+          } catch (error) {
+            // Control already changed. Report the page failure without replaying the handoff.
+            return {...state, pageError:{pageId:params.pageId,code:publicError(error)}};
+          }
+        } finally {
+          tab.returnObservations.delete(promise);
+          resolve();
         }
       }
       case 'closeWorkspace':
@@ -667,7 +679,8 @@ export class BrowserService {
           if (ws.credentialRequests.has(pageId)) fail('credential_required');
         };
         check();
-        await tab.page.bringToFront();
+        if (this.selectTab) await this.selectTab(tab.page);
+        else await tab.page.bringToFront();
         check();
       }
       return this.observe(ws, tab);

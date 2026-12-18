@@ -53,6 +53,7 @@ async function isPageVisible(page, timeoutMs = 400) {
 }
 
 async function activatePage(engine, page, timeoutMs = 1500) {
+  if (engine.selectTab) return engine.selectTab(page, timeoutMs);
   const targetId = page?.nativePage?.targetId;
   const connection = engine?.sharedContext?.host?.connection;
   if (targetId && connection) {
@@ -291,37 +292,62 @@ export async function restoreApprovedTabs(engine, registry, humanGroupTargets) {
   // Agent grants still require an exact browser-generated entry key.
   const missing = rows.filter(row => !candidates.some(
     item => item.origin === row.origin && item.entry === row.entry));
-  // A redirect can replace the history entry entirely. Only a unique
-  // one-tab human group can recover an association, never an agent grant.
-  const humanRows = rows.filter(row => row.humanOnly);
-  const groupTargets = missing.some(row=>row.humanOnly) && humanGroupTargets
-    ? await humanGroupTargets(humanRows.map(({name,agentName})=>({name,agentName}))).catch(()=>[])
-    : [];
+  // A login redirect may replace a history entry. Only a single human
+  // checkpoint with a unique native group may fall back to group identity.
+  const counts = new Map();
+  for (const row of rows) counts.set(row.task, (counts.get(row.task) || 0) + 1);
+  const humanRows = rows.filter(row => counts.get(row.task) === 1 &&
+    (row.humanOnly || (row.policy && row.mode === 'human')));
+  const groupFor = new Map();
   if (missing.length) {
-    const deadline = Date.now() + (groupTargets.some(Boolean) ? 9000 : 2500);
+    const lookup = humanGroupTargets && humanRows.some(row => missing.includes(row));
+    const tasks = humanRows.map(({name,agentName})=>({name,agentName}));
+    const started = Date.now();
+    let scanUntil = started + 2500;
+    // Chromium may restore groups after their tabs. Refresh the mapping
+    // within the same scan budget and discard vanished or ambiguous groups.
+    const refreshGroups = async () => {
+      if (!lookup) return;
+      groupFor.clear();
+      const remaining = scanUntil - Date.now();
+      if (remaining <= 0) return;
+      let timer;
+      try {
+        const targets = await Promise.race([
+          humanGroupTargets(tasks),
+          new Promise(resolve => { timer=setTimeout(()=>resolve([]),remaining); }),
+        ]);
+        humanRows.forEach((row,i)=>{ if (targets[i]) groupFor.set(row,targets[i]); });
+        scanUntil = started + (missing.some(row => groupFor.has(row)) ? 9000 : 2500);
+      } catch { /* Exact entry matches remain usable without the worker. */ }
+      finally { clearTimeout(timer); }
+    };
+    await refreshGroups();
     for (const wait of [200, 400, 800, 1200, 1600, 2000, 2000]) {
-      if (Date.now() + wait >= deadline) break;
+      if (Date.now() + wait >= scanUntil) break;
       await delay(wait);
       await Promise.all(engine.sharedContext.pages().map(async page => {
         const info = await page.refreshInfo?.().catch(()=>null);
         const origin = URL.parse(info?.url ?? page.url())?.origin;
         if (!missing.some(row => row.origin === origin)) return;
-        const identity = await identify(page, {timeoutMs:Math.min(1000,Math.max(1,deadline-Date.now()))}).catch(()=>null);
+        const identity = await identify(page, {timeoutMs:Math.min(1000,Math.max(1,scanUntil-Date.now()))}).catch(()=>null);
         if (!identity) return;
         const index = candidates.findIndex(item => item.page === page);
         if (index < 0) candidates.push(identity);
         else candidates[index] = identity;
       }));
+      await refreshGroups();
       if (missing.every(row => candidates.some(item =>
         item.origin === row.origin && (item.entry === row.entry ||
-          (row.humanOnly && item.targetId === groupTargets[humanRows.indexOf(row)]))))) break;
+          (groupFor.has(row) && item.targetId === groupFor.get(row)))))) break;
     }
   }
   const claimed = new Set();
   for (const row of rows) {
     const matches = candidates.filter(item => item?.origin === row.origin && item.entry === row.entry);
-    if (row.policy) {
-      registry.db.prepare('DELETE FROM managed_resume WHERE page=?').run(row.page);
+    const groupFallback = !matches.length && groupFor.has(row);
+    if (row.policy) registry.db.prepare('DELETE FROM managed_resume WHERE page=?').run(row.page);
+    if (row.policy && !groupFallback) {
       if (matches.length !== 1 || claimed.has(matches[0].page) || registry.hasDelegates(row.task)) continue;
       const match = matches[0];
       try {
@@ -339,12 +365,13 @@ export async function restoreApprovedTabs(engine, registry, humanGroupTargets) {
       } catch { /* A changed or missing document stays an ordinary browser tab. */ }
       continue;
     }
-    if (row.humanOnly) {
-      engine.tabRecovery.dropHuman.run(row.task);
-      const targetId = groupTargets[humanRows.indexOf(row)];
-      if (!matches.length && targetId) {
-        matches.push(...candidates.filter(item => item.origin === row.origin && item.targetId === targetId));
-      }
+    if (row.humanOnly) engine.tabRecovery.dropHuman.run(row.task);
+    if (groupFallback) {
+      // Never transfer agent control or network policy via a group, and
+      // never steal a page that exactly matches a different checkpoint.
+      const targetId = groupFor.get(row);
+      matches.push(...candidates.filter(item => item.origin === row.origin && item.targetId === targetId &&
+        !rows.some(other => other.origin === item.origin && other.entry === item.entry)));
     }
     if (matches.length !== 1 || claimed.has(matches[0].page) || registry.hasDelegates(row.task) ||
         engine.workspaces.has(row.task)) {
@@ -356,7 +383,7 @@ export async function restoreApprovedTabs(engine, registry, humanGroupTargets) {
     try {
       await engine.create({name:row.name,agentName:row.agentName},row.owner,row.task);
       ws = engine.workspaces.get(row.task);
-      if (row.humanOnly) {
+      if (row.humanOnly || groupFallback) {
         const current = await identify(match.page, {timeoutMs:wakeIdentifyTimeoutMs});
         if (current?.entry !== match.entry || current.origin !== row.origin || current.targetId !== match.targetId) throw Error('navigation_changed');
         const {restoreHumanTab} = await import('./tab-adoption.mjs');

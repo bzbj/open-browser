@@ -196,7 +196,7 @@ export async function startApplication({ headless = false, mode = 'service', onS
       console.error('[startup]',process.arch,'shell',Math.round(process.uptime()*1000),'ms since service launch');
     nativeAdapter = await createNativeCdpAdapter(browser, {portFile: nativeHost.portFile});
     const effectiveObserver = readOnlyObserver || ((tab, origins, options) => nativeAdapter.observe(tab, origins, options));
-    engine = new BrowserService(browser, { concurrency: 4, sharedContext, nativeAdapter, tabRecovery:sharedContext && new TabRecovery(registry, resumeManaged), readOnlyObserver: effectiveObserver, journalPath: path.join(stateDir, 'open-browser-receipts.sqlite'), releaseTab: shell?.releaseTab, setInputGuard: shell?.setInputGuard, withAgentInput: shell?.withAgentInput, inputGuardMode: shell?.inputGuardMode, groupTab: shell?.groupTab, onActivity: shell?.onActivity,
+    engine = new BrowserService(browser, { concurrency: 4, sharedContext, nativeAdapter, tabRecovery:sharedContext && new TabRecovery(registry, resumeManaged), readOnlyObserver: effectiveObserver, journalPath: path.join(stateDir, 'open-browser-receipts.sqlite'), releaseTab: shell?.releaseTab, setInputGuard: shell?.setInputGuard, withAgentInput: shell?.withAgentInput, inputGuardMode: shell?.inputGuardMode, groupTab: shell?.groupTab, selectTab: shell?.selectTab, onActivity: shell?.onActivity,
       onActionTarget: shell?.onActionTarget });
     if (sharedContext) await restoreApprovedTabs(engine, registry, shell?.humanGroupTargets);
     const call = async (method, params = {}) => {

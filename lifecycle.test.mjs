@@ -200,16 +200,31 @@ test('native Chromium distinguishes manual takeover from temporary verification 
   });
   // Listen before starting navigation and handle both promises immediately.
   // Slow browser startup must not leave a rejected event wait unobserved.
-  const navigate = action => Promise.all([
-    once(page,'framenavigated',{signal:AbortSignal.timeout(15000)}),
-    action(),
-  ]);
-  const commit = path => navigate(() => page.goto(origin+path));
+  const navigate = async (expectedPath, action) => {
+    // A frame commit precedes document readiness. Do not issue the next
+    // navigation against an initial blank page or an unfinished redirect.
+    const signal = AbortSignal.timeout(15000);
+    const committed = async () => {
+      while (true) {
+        const [frame] = await once(page,'framenavigated',{signal});
+        if (frame === page.mainFrame() && new URL(page.url()).pathname === expectedPath) return;
+      }
+    };
+    try {
+      await Promise.all([committed(), action()]);
+      await page.waitForLoadState('load');
+      assert.equal(new URL(page.url()).pathname, expectedPath);
+    } catch (cause) {
+      throw new Error('Offline fixture navigation failed for ' + expectedPath, {cause});
+    }
+  };
+  const commit = path => navigate(path === '/offline-fixture' ? '/sorry/index' : new URL(path,origin).pathname,
+    () => page.goto(origin+path));
   // A successful first document may navigate again after open has returned.
   await commit('/local-start');
   const recoveryAction = async () => (await service.call('getRecoverySummary',{workspaceId},'owner')).pages[0].nextAction;
   assert.equal(await recoveryAction(),'reattachPage');
-  await navigate(() => page.evaluate(() => { location.replace('/offline-fixture'); }));
+  await navigate('/sorry/index', () => page.evaluate(() => { location.replace('/offline-fixture'); }));
   assert.equal(redirects,1);
   assert.equal(await page.title(),'Local fixture');
   await tick();
