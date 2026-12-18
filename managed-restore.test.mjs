@@ -33,6 +33,10 @@ test('source session reuses tabs and restores local groups with independent cont
     const {documentId,controlGeneration}=await api.observe(handle);
     return {...handle,activate:{documentId,controlGeneration}};
   };
+  // A desktop reattach must work without raising the browser window.
+  const original = app.sharedContext.pages().find(page => page.url() === origin+'/changed');
+  assert.ok(original);
+  t.mock.method(original, 'bringToFront', () => assert.fail('reattach raised the window'));
   const fresh=await focus(one);
   const reattach=params=>api.workspace({method:'reattachPage',params});
   await assert.rejects(reattach({...one,activate:{documentId,controlGeneration}}),{code:'stale_document'});

@@ -98,6 +98,6 @@ Use `listOperations` and `listEvents` after completion. Use `exportWorkspaceHist
 
 Look for a radio control and its checked state. Use the complete ISO date as the name of a gridcell when the calendar provides it. Resolve a unique fresh reference to avoid selecting a duplicate in an adjacent month. When advancing a range constrained by its previous end, set the end first. Verify both dates and the refreshed table.
 
-A hidden tab may pause a calendar animation while its opacity is still zero. Bring the original tab to the foreground and observe again once the animation finishes. Avoid toggling the picker repeatedly or guessing date coordinates.
+A hidden tab may pause a calendar animation while its opacity is still zero. Select the original tab within its browser window and observe again once the animation finishes. Avoid toggling the picker repeatedly or guessing date coordinates.
 
 When `overview.visibility` is `hidden` and a background animation blocks a control, use workspace → `reattachPage` with the original workspaceId, pageId and `activate: {documentId, controlGeneration}` from the latest observation. Check for `visible` and observe again after the animation. By default reattachment does not switch tabs. Human-controlled pages stay under human control.

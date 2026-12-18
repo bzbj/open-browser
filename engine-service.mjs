@@ -117,7 +117,7 @@ function observationScope(params = {}) {
 }
 
 export class BrowserService {
-  constructor(browser, { concurrency = 4, lowMemoryMiB = Number(process.env.OPEN_BROWSER_LOW_MEMORY_MIB || 0), idleTimeoutMs = 30 * 60_000, sharedContext, groupTab, onActivity, onActionTarget,
+  constructor(browser, { concurrency = 4, lowMemoryMiB = Number(process.env.OPEN_BROWSER_LOW_MEMORY_MIB || 0), idleTimeoutMs = 30 * 60_000, sharedContext, groupTab, selectTab, onActivity, onActionTarget,
     journalPath, tabRecovery, releaseTab, setInputGuard, withAgentInput, inputGuardMode, nativeAdapter, readOnlyObserver = readDocumentSummary } = {}) {
     if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16) fail('invalid_concurrency');
     if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs <= 0) fail('invalid_idle_timeout');
@@ -125,6 +125,7 @@ export class BrowserService {
     this.browser = browser;
     this.sharedContext = sharedContext;
     this.groupTab = groupTab;
+    this.selectTab = selectTab;
     this.releaseTab = releaseTab;
     this.withAgentInput = withAgentInput;
     this.inputGuardMode = inputGuardMode;
@@ -667,7 +668,8 @@ export class BrowserService {
           if (ws.credentialRequests.has(pageId)) fail('credential_required');
         };
         check();
-        await tab.page.bringToFront();
+        if (this.selectTab) await this.selectTab(tab.page);
+        else await tab.page.bringToFront();
         check();
       }
       return this.observe(ws, tab);

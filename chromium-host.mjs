@@ -22,7 +22,7 @@ function extensionError(code, message, cause) {
   return Object.assign(new Error(message, cause ? { cause } : undefined), { code });
 }
 
-async function evaluateWorker(host, pageFunction, arg) {
+async function evaluateWorker(host, pageFunction, arg, timeoutMs = WORKER_EVAL_TIMEOUT_MS) {
   let timer;
   try {
     return await Promise.race([
@@ -31,7 +31,7 @@ async function evaluateWorker(host, pageFunction, arg) {
         timer = setTimeout(() => reject(extensionError(
           'extension_worker_timeout',
           t("The extension service worker timed out. Check the extension and try again."),
-        )), WORKER_EVAL_TIMEOUT_MS);
+        )), timeoutMs);
       }),
     ]);
   } finally {
@@ -220,6 +220,17 @@ export async function chromiumHost(context) {
           return targets.find(t => t.type === 'page' && t.tabId === tabs[0].id)?.id ?? null;
         }));
       }, tasks);
+    },
+    // CDP Page.bringToFront and Target.activateTarget also raise the macOS
+    // window. Select only the tab, even when another app owns keyboard focus.
+    async selectTab(page, timeoutMs) {
+      const targetId = page.nativePage?.targetId;
+      if (!targetId) throw new Error('target_not_found');
+      await evaluateWorker(await worker(), async id => {
+        const target = (await chrome.debugger.getTargets()).find(t => t.type === 'page' && t.id === id);
+        if (!Number.isInteger(target?.tabId)) throw new Error('target_not_found');
+        await chrome.tabs.update(target.tabId, {active:true});
+      }, targetId, timeoutMs);
     },
     async groupTab(page, workspaceId, name, mode, agentName, pageId, controlGeneration, preserveGroup, groupMode) {
       const session = await context.newCDPSession(page);

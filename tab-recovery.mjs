@@ -53,6 +53,7 @@ async function isPageVisible(page, timeoutMs = 400) {
 }
 
 async function activatePage(engine, page, timeoutMs = 1500) {
+  if (engine.selectTab) return engine.selectTab(page, timeoutMs);
   const targetId = page?.nativePage?.targetId;
   const connection = engine?.sharedContext?.host?.connection;
   if (targetId && connection) {
