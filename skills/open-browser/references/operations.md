@@ -98,7 +98,7 @@ PDF 查看器页面会在观察结果中返回 `document`。`status:loading` 表
 
 当 `observe` 返回 `blockedRequests` 或 `getWorkspace` 返回 `blockedOrigins` 时，先核对来源和资源类型。用户或 Agent 取得当前工作区控制权后，可用 `grantOrigin` 传入最新 `controlGeneration`、完整 `origin` 和 `scope`。`resource` 只放行图片、字体、样式和媒体，`navigation` 才允许文档和脚本等完整站点能力。授权后重新 `observe` 或重新执行原操作。
 
-<!-- source-sha256: 22764cde6b15c97f88d10a37071b6fa642febbe822b5588825eea7cbabc32671 -->
+<!-- source-sha256: 9e5f6b4957fb9794adfe3e25066e47668319d8a33b49d4031957beb6ea5fe159 -->
 
 ### 自定义日期范围
 
