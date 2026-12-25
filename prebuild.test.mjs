@@ -6,6 +6,29 @@ import {copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile} from 'node:f
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {trackDownloadFrames} from './native-browser-features.mjs';
+import {findInstalledMacApp} from './installed-mac.mjs';
+import {chromiumBuild} from './chromium-metadata.mjs';
+
+test('source launch, Console and control bar use the same architecture-specific Mac app', () => {
+  const home = '/Users/test account';
+  const files = new Set();
+  const lookup = arch => findInstalledMacApp({arch, home, exists:file => files.has(file)});
+  const install = (app, arch) => {
+    const code = path.join(app, 'Contents/Resources/app');
+    const engine = path.join(code, '.open-browser/engine');
+    const consoleDir = path.join(code, 'browser-extension/console');
+    files.add(path.join(engine, chromiumBuild('darwin', arch).manifest));
+    files.add(path.join(consoleDir, 'manifest.json'));
+    return {app, engine, consoleDir};
+  };
+  const arm = install('/Applications/open-browser.app', 'arm64');
+  assert.equal(lookup('x64'), undefined);
+  const intel = install(home + '/Applications/open-browser.app/Contents/Resources/open-browser-x64.app', 'x64');
+  assert.deepEqual(lookup('x64'), intel);
+  assert.deepEqual(lookup('arm64'), arm);
+  files.delete(path.join(intel.consoleDir, 'manifest.json'));
+  assert.equal(lookup('x64'), undefined);
+});
 
 test('removed iframe downloads expire, stay session-local and cannot cross a document change',()=>{
   let time = 0;
@@ -48,6 +71,8 @@ test('a failing prebuild check prevents the next build step',async t=>{
   t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:5}));
   await mkdir(path.join(dir,'desktop'));
   await copyFile(new URL('./desktop/prebuild.mjs',import.meta.url),path.join(dir,'desktop/prebuild.mjs'));
+  for (const file of ['installed-mac.mjs', 'chromium-metadata.mjs'])
+    await copyFile(new URL(file,import.meta.url),path.join(dir,file));
   await writeFile(path.join(dir,'desktop/verify-version.mjs'),"console.log('fixture-version-check');process.exitCode=1;");
   const run = () => spawnSync(process.execPath,['--input-type=module','-e',
     "await import('./desktop/prebuild.mjs'); console.log('compiler-started')"],{cwd:dir,encoding:'utf8'});

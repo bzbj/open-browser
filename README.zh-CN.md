@@ -41,6 +41,8 @@ node --test service.integration.test.mjs
 
 **打开稳定桌面浏览器**，运行 `npm start`。开发构建使用 `npm run start:dev`，它会隔离开发状态目录、PID、socket、回执和 macOS 应用标识。macOS 首次启动会构建签名应用，需要 Xcode 命令行工具和 Developer ID Application 证书。公开发布 GitHub DMG 和 ZIP 时，配置 notarytool 钥匙串配置或 CI 凭据，运行 `npm run build:release-macos:arm64` 或 `npm run build:release-macos:x64`，再运行 `npm run release:verify-macos`。Windows、Linux 支持从源码启动和 x64 便携包。仅需无头服务时运行 `node service.mjs --headless`。[各平台构建、系统依赖与校验](Docs/跨平台试用与发行.md)
 
+**macOS Stable 源码版手动浏览。** 安装正式版引擎后，运行 `npm run stable:manual` 打开独立窗口。登录 Gmail 可双击 `desktop/Gmail.command` 或运行 `npm run stable:gmail`。请在新窗口中手动登录。此窗口不启用远程调试或 Agent 控制扩展，登录状态独立保存在 `~/.open-browser/manual-browser-profile/`，不会同步到 Agent 窗口。若 Google 仍拒绝登录，请使用 Safari。
+
 **macOS Dev 手动浏览。** 在访达中按住 Option 启动 Dev，或在安装到用户应用目录后运行 `open -n ~/Applications/open-browser-dev.app --args --manual`。手动窗口不启动 Agent 服务或控制扩展，Cookie 和历史记录单独保存在 `~/.open-browser/dev/manual-browser-profile/`。这里的标签不能交给 Agent。需要交接任务时，正常启动 Dev。网站仍可要求本人验证。
 
 默认的 Agent 模式使用原生 CDP 控制 Chromium。它通过 `DevToolsActivePort` 直接连接 Chromium，原生驱动负责语义观察、表单动作、视觉截图与输入、target 恢复和生命周期事件。`native-browser-host.mjs` 直接启动 Chromium 并管理协议会话。
@@ -131,6 +133,22 @@ MCP 客户端使用 stdio。下面的示例假设已把应用移到 `/Applicatio
 桌面资料默认保存在 `~/.open-browser/open-browser-profile-v2/`（macOS）或 `~/.open-browser/open-browser-profile/`（Windows、Linux）。macOS 新建的桌面资料使用系统钥匙串。稳定版和开发版分别使用 `open-browser Keychain` 和 `open-browser Dev Safe`。旧版原生启动器创建的无标记资料沿用原来的模拟钥匙串模式。切换模式可能导致浏览器无法读取已保存的 Cookie。备份或迁移时请保留整个资料目录（含隐藏文件）和原钥匙串。构建机可以通过 `OPEN_BROWSER_SIGN_IDENTITY` 选择签名证书。macOS 公证凭据从 `OPEN_BROWSER_NOTARY_PROFILE` 或 CI 提供的 API Key、Apple ID 变量读取。[构建校验](desktop/brand-keychain.py)
 
 </details>
+
+### 读取表格、列表、正文和表单
+
+读取数据时向 observe 传页面句柄和 `extract:{"mode":"table"}`，也支持 list、article、form。弹窗后的页面用 scope:"background"。检查 data.next，将它和原 mode、scope、index 组合续读。一次性批量操作用 act workflow version 2。检查 pages、stopReason，及时用 files → exportDataset 导出。
+
+默认 scope 为 active，有弹窗时优先读取弹窗。background 排除弹窗，all 按文档顺序查找。index 从 0 开始，选择一个可见的 table、ul/ol、article/main 或 form。普通表单值、业务编号、URL 片段按页面内容提取。密码框、凭据库中的值和显式私密区域仍受保护。
+
+每块最多 100 行、4000 个单元格和 24000 个字符。next 是下一个零基行、列和字符位置。用新位置替换旧位置，未提供的列和偏移按零处理。跨块的同一单元格按顺序拼接。页面发生变化后应重新读取。
+
+```json
+{"kind":"paginate","extract":{"mode":"table","index":0},"next":{"role":"button","name":"Next"},"maxPages":5}
+```
+
+上例是工作流末尾的一步。v2 支持 fill、select 和 setChecked。翻页每批 2 至 10 页，整个批次展开后最多 32 步。truncated 表示需要续读当前页，unconfirmed 表示未确认下一页，已采集的数据仍可读取。检查实际页数，避免把部分结果当作全集。
+
+在同页回执失效前调用 files 的 exportDataset，传 workspaceId、pageId、原 act 的 operationId 和 format（json 或 csv）。用 output.id 调用 readOutput。JSON 保留页面和行结构。CSV 每行首列是页序号，可能被表格软件解释为公式的文本会加前置单引号。导出只含已采集的数据。
 
 ## 交付结果、账号和客户端权限
 

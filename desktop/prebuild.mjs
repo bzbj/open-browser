@@ -5,6 +5,7 @@ import {existsSync, mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {findInstalledMacApp} from '../installed-mac.mjs';
 
 const root = fileURLToPath(new URL('../',import.meta.url));
 const state = mkdtempSync(path.join(tmpdir(),'ob-prebuild-'));
@@ -23,7 +24,7 @@ try {
     'page-observation.test.mjs','observation-boundaries.test.mjs','observation-layers.test.mjs','access-registry.test.mjs',
   ];
   const mac = process.platform === 'darwin';
-  const installed = mac && existsSync('/Applications/open-browser.app');
+  const installed = mac && findInstalledMacApp();
   if (installed) env.OPEN_BROWSER_STABLE_SOURCE = '1';
   if (!mac || installed) {
     suites.push('downloads.test.mjs','downloads-origin.test.mjs','managed-popup.test.mjs',

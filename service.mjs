@@ -14,7 +14,7 @@ import { agentMethods } from './api-contract.mjs';
 import { BrowserService } from './engine-service.mjs';
 import { desktopWorkspaces, workspaceSyncView } from './workspace-state.mjs';
 import { autoInstallSkillLinks } from './skill-links.mjs';
-import { socketPath, stateDir, tokenPath, adminTokenPath, pidPath } from './paths.mjs';
+import { wakeExisting, socketPath, stateDir, tokenPath, adminTokenPath, pidPath } from './paths.mjs';
 import { errorEnvelope } from './error-envelope.mjs';
 import { createNativeCdpAdapter } from './native-cdp-adapter.mjs';
 import { createNativeBrowserSurface, launchNativeBrowser } from './native-browser-host.mjs';
@@ -82,7 +82,13 @@ export async function startApplication({ headless = false, mode = 'service', onS
   let pidWritten = false;
 
   async function openControlWindow() {
-    if (shell) return shell.show();
+    if (shell) {
+      try { return await shell.show(); }
+      catch (error) {
+        console.error('[desktop.open]', errorCode(error));
+        throw error;
+      }
+    }
     if (mode === 'native') { onShow?.(); return; }
     if (mode !== 'web') throw Object.assign(new Error('desktop_unavailable'), { code: 'desktop_unavailable' });
     if (showing) return showing;
@@ -256,7 +262,15 @@ export async function startApplication({ headless = false, mode = 'service', onS
     pidWritten = true;
     ready = true;
     shell?.start(hostCall, onBar, () => desktopWorkspaces(engine.workspaces, workspaceSyncView));
-    browser.once('disconnected', () => { void close(); });
+    let disconnected = false;
+    nativeHost.process?.once('exit', (exitCode, signal) => {
+      if (disconnected || !closing) console.error('[browser.exit]', JSON.stringify({exitCode,signal}));
+    });
+    browser.once('disconnected', () => {
+      disconnected = !closing;
+      if (disconnected) console.error('[browser.disconnected]');
+      void close();
+    });
     return { close, closed, openControlWindow, studio, page, hostCall, sharedContext,
       clickBar: frame => shell?.clickBar(frame, hostCall) };
   } catch (error) {
@@ -267,15 +281,28 @@ export async function startApplication({ headless = false, mode = 'service', onS
 
 async function main() {
   let active;
-  process.on('SIGUSR2', () => { void active?.openControlWindow().catch(() => {}); });
+  let pendingShow = false;
+  process.on('SIGUSR2', () => {
+    if (!active) pendingShow = true;
+    else void active.openControlWindow().catch(error => console.error('[SIGUSR2]', errorCode(error)));
+  });
   const native = process.argv.includes('--native-host');
   const desktopBar = !native && process.argv.includes('--chromium') && process.argv.includes('--desktop-bar');
+  // A newly launched bundle may share the profile with a source owner.
+  const foreground = desktopBar && !process.argv.includes('--headless') && process.env.OPEN_BROWSER_BACKGROUND_START !== '1';
+  if (desktopBar && await wakeExisting(1000, {show:foreground})) return;
   const send = frame => process.stdout.write(JSON.stringify(frame) + '\n');
   const app = await startApplication({ headless: process.argv.includes('--headless'),
     mode: native ? 'native' : process.argv.includes('--chromium') ? 'chromium' : 'service',
     onBar: desktopBar ? bar => send({ event: 'desktop.bar', bar, locale }) : undefined,
     onShow: () => send({ event: 'desktop.open' }) });
   active = app;
+  if (pendingShow || (foreground && !app.sharedContext.pages().length)) {
+    await app.openControlWindow().catch(error => {
+      console.error('[desktop.start]', errorCode(error));
+      if (desktopBar) send({event:'desktop.open.failed'});
+    });
+  }
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { void app.close(); });
   if (native || desktopBar) {
     const channel = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -284,6 +311,8 @@ async function main() {
         try {
           if (Buffer.byteLength(line) > 4096) return;
           const frame = JSON.parse(line);
+          if (frame?.event === 'desktop.open')
+            await app.openControlWindow().catch(() => send({event:'desktop.open.failed'}));
           if (frame?.event === 'desktop.bar.click') await app.clickBar(frame);
         } catch { /* An obsolete click has no effect on control ownership. */ }
         return;

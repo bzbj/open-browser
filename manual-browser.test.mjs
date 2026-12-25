@@ -15,6 +15,8 @@ test('manual launches share only their own directory and never start an agent se
   assert.deepEqual(args.filter(x=>x.startsWith('--user-data-dir=')),['--user-data-dir='+profile]);
   assert.deepEqual(args.filter(x=>!x.startsWith('--')),['chrome://newtab/']);
   assert.doesNotMatch(args.join(' '),/remote-debugging|enable-automation|load-extension|mock-keychain|password-store|headless|user-agent/i);
+  const gmail = await manualBrowserArgs(root,{gmail:true});
+  assert.deepEqual(gmail,[...args.slice(0,-1),'https://mail.google.com/']);
   await writeFile(path.join(profile,'sentinel'),'manual');
   assert.deepEqual(await manualBrowserArgs(root),args);
   assert.equal(await readFile(path.join(profile,'sentinel'),'utf8'),'manual');
@@ -26,9 +28,9 @@ test('manual launches share only their own directory and never start an agent se
   }
 });
 
-test('manual launcher rejects Stable and command-line navigation before opening a window', () => {
+test('manual launcher rejects implicit Stable launches and command-line navigation before opening a window', () => {
   const script = fileURLToPath(new URL('./manual-browser.mjs',import.meta.url));
-  for (const [profile,args] of [['stable',[]],['dev',['https://example.invalid/']]]) {
+  for (const [profile,args] of [['stable',[]],['stable',['--gmail','https://example.invalid/']],['dev',['https://example.invalid/']]]) {
     const result = spawnSync(process.execPath,[script,...args],{
       env:{...process.env,OPEN_BROWSER_BUILD_PROFILE:profile},encoding:'utf8'});
     assert.equal(result.status,1);

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { buildProfile, localDevelopmentBuild, stableSourceBuild } from './build-profile.mjs';
 import { stateDir } from './paths.mjs';
 import { chromiumBuild } from './chromium-metadata.mjs';
+import { findInstalledMacApp } from './installed-mac.mjs';
 import { engineExecutable } from './runtime.mjs';
 
 const run = promisify(execFile);
@@ -24,8 +25,9 @@ export const persistentExtensionDir = extensionDir;
 // Keep it separate from the workspace extension and its control permissions.
 // Keep the acknowledged Console at the same unpacked location when switching
 // between the installed Mac app and a source service using its Stable profile.
-const consoleDir = mac && stableSourceBuild
-  ? '/Applications/open-browser.app/Contents/Resources/app/browser-extension/console'
+const installedApp = mac && (localDevelopmentBuild || stableSourceBuild) ? findInstalledMacApp() : undefined;
+const consoleDir = installedApp && stableSourceBuild
+  ? installedApp.consoleDir
   : path.join(extensionDir, 'console');
 export const persistentExtensions = [extensionDir, consoleDir].join(',');
 
@@ -106,8 +108,9 @@ async function macPersistentEngine() {
   const bundled = path.normalize(here).endsWith(path.sep + appCode + path.sep);
   const devEngine = isDevelopmentBuild && !localDevelopmentBuild;
   const installed = localDevelopmentBuild || stableSourceBuild;
-  const outer = installed ? '/Applications/open-browser.app' : bundled ? path.resolve(here, '../../..') : path.join(here, 'dist', isDevelopmentBuild ? 'open-browser-dev.app' : process.arch === 'x64' ? 'open-browser-x64.app' : 'open-browser.app');
+  const outer = installed ? installedApp?.app : bundled ? path.resolve(here, '../../..') : path.join(here, 'dist', isDevelopmentBuild ? 'open-browser-dev.app' : process.arch === 'x64' ? 'open-browser-x64.app' : 'open-browser.app');
   try {
+    if (!outer) throw new Error('No installed Open Browser app matches ' + process.arch);
     const engineDir = await realpath(path.join(outer, appCode, '.open-browser', 'engine'));
     const build = chromiumBuild();
     const manifest = JSON.parse(await readFile(path.join(engineDir, build.manifest), 'utf8'));

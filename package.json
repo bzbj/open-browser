@@ -35,6 +35,8 @@
   },
   "scripts": {
     "start": "node desktop/start.mjs",
+    "stable:manual": "OPEN_BROWSER_BUILD_PROFILE=stable OPEN_BROWSER_STABLE_SOURCE=1 node manual-browser.mjs --manual",
+    "stable:gmail": "OPEN_BROWSER_BUILD_PROFILE=stable OPEN_BROWSER_STABLE_SOURCE=1 node manual-browser.mjs --gmail",
     "stable:source": "node desktop/start-source.mjs stable",
     "dev": "node desktop/start-source.mjs dev",
     "start:dev": "node desktop/start-profile.mjs dev",

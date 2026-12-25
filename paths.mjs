@@ -18,7 +18,7 @@ export { buildProfile };
 export const {stateDir, socketPath, tokenPath, pidPath} = pathsForProfile(profileId);
 export const adminTokenPath = path.join(stateDir, 'open-browser-admin.token');
 
-export async function wakeExisting(timeoutMs = 1000) {
+export async function wakeExisting(timeoutMs = 1000, {show = true} = {}) {
   try {
     const {readFile} = await import('node:fs/promises');
     const {connect} = await import('node:net');
@@ -32,7 +32,26 @@ export async function wakeExisting(timeoutMs = 1000) {
       probe.once('error', () => resolve(false));
     });
     if (!active) return false;
-    process.kill(pid, 'SIGUSR2');
-    return true;
   } catch { return false; }
+  if (!show) return true;
+
+  // Once a live owner was found, a failed acknowledgement must never
+  // launch another service or replay a potentially delivered request.
+  const {request} = await import('node:http');
+  const {readFile} = await import('node:fs/promises');
+  const token = (await readFile(tokenPath, 'utf8')).trim();
+  return new Promise((resolve, reject) => {
+    const failure = () => reject(Object.assign(new Error('desktop_open_failed'), {code:'desktop_open_failed'}));
+    const req = request({socketPath, path:'/v1/call', method:'POST', agent:false,
+      signal:AbortSignal.timeout(10000), headers:{authorization:'Bearer ' + token}}, async res => {
+      try {
+        let body = '';
+        for await (const chunk of res) body += chunk;
+        if (res.statusCode === 200 && JSON.parse(body).result === true) resolve(true);
+        else failure();
+      } catch { failure(); }
+    });
+    req.on('error', failure);
+    req.end(JSON.stringify({method:'desktop.open'}));
+  });
 }

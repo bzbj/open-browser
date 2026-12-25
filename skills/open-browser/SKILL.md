@@ -17,3 +17,5 @@ After an unexpected exit, reopen the same profile. Check workspace → getWorksp
 Use credentialRef for passwords. Hand off once for personal verification. On takeover await manual return.
 
 [Examples, tabs, keys and files](references/operations.en.md) · [Recovery](references/recovery.en.md)
+
+For data, send observe the page handle and `extract:{"mode":"table"}` (also list, article, form). Use scope:"background" behind dialogs. Combine data.next with the original mode, scope and index to resume. For one-off batches use act workflow version 2. Check pages and stopReason, then promptly call files → exportDataset.

@@ -19,3 +19,5 @@ description: 通过本机 MCP 或 CLI 操作 Chromium，打开网页、接收授
 [示例、标签、按键和文件](references/operations.md) · [恢复](references/recovery.md)
 
 <!-- source-sha256: eebda692f86bb30828b72e0c4b31e69974706762707bf38aa78e218d7fe2f5d2 -->
+
+读取数据时向 observe 传页面句柄和 `extract:{"mode":"table"}`，也支持 list、article、form。弹窗后的页面用 scope:"background"。检查 data.next，将它和原 mode、scope、index 组合续读。一次性批量操作用 act workflow version 2。检查 pages、stopReason，及时用 files → exportDataset 导出。

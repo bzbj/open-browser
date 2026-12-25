@@ -30,6 +30,24 @@ export class OutputStore {
 
   async publishFile(workspaceId, source, name, mimeType = 'application/octet-stream') {
     const bytes = (await stat(source)).size;
+    return this.publish(workspaceId,name,mimeType,bytes,file=>copyFile(source,file));
+  }
+
+  async publishDataset(workspaceId,format,records,rows,check) {
+    if(!['json','csv'].includes(format)) fail('invalid_params');
+    const cell=value=>{
+      const text=String(value ?? '');
+      const prefix=/^[\s\p{Cf}]*[=+@-]|^[\t\r\n]/u.test(text) ? "'" : '';
+      return '"'+prefix+text.replaceAll('"','""')+'"';
+    };
+    const data=format==='json' ? JSON.stringify(records)+'\n' :
+      '\uFEFF'+rows.map(row=>row.map(cell).join(',')).join('\r\n')+'\r\n';
+    const mime=format==='json'?'application/json':'text/csv';
+    return this.publish(workspaceId,'dataset.'+format,mime,Buffer.byteLength(data),
+      file=>writeFile(file,data,{mode:0o600}),check);
+  }
+
+  async publish(workspaceId,name,mimeType,bytes,writePart,check) {
     if (!Number.isSafeInteger(bytes) || bytes > maxOutputBytes) fail('output_too_large');
     const outputId = randomUUID();
     const directory = this.directory(workspaceId, outputId);
@@ -37,15 +55,17 @@ export class OutputStore {
     try {
       const filename = safePart(name);
       const dataPath = path.join(directory, 'part-0');
-      await copyFile(source, dataPath);
+      await writePart(dataPath);
       await chmod(dataPath, 0o600);
       const manifest = { id: outputId, expiresAt: Date.now() + retentionMs,
         parts: [{ name: filename, mimeType, bytes }] };
       const manifestPath = path.join(directory, 'manifest.json');
       const temporaryManifest = manifestPath + '.' + randomUUID() + '.tmp';
       await writeFile(temporaryManifest, JSON.stringify(manifest) + '\n', { mode: 0o600 });
+      check?.();
       await rename(temporaryManifest, manifestPath);
       await chmod(directory, 0o700);
+      check?.();
       return manifest;
     } catch (error) {
       await rm(directory, { recursive: true, force: true });
